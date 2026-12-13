@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+.phase0-tmp-*/
+*.sock
+*.lock
+*.lock.db*
+.env

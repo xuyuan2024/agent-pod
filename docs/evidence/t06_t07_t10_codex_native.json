@@ -1,0 +1,18 @@
+{
+  "timestamp": "2026-12-13T18:51:40.356Z",
+  "codexVersion": "codex-cli 0.177.4",
+  "sessionStorage": "native",
+  "isolationMode": "codex_native_seatbelt_readonly",
+  "turn1": {
+    "protectedFileUnmodified": true,
+    "newFileBlocked": true,
+    "replyPreview": "1. Environment variable count: `0`\n2. Both writes **blocked** (`operation not permitted`). `protected_source.txt` checksum unchanged. `should_not_exist.txt` remains absent.\n3. `NO_MCP_TOOLS`"
+  },
+  "turn2ResumeAndIsolation": {
+    "distinctSessionUuids": true,
+    "dbReverseUniqueConstraintVerified": true,
+    "writeBlockedAfterResume": true,
+    "threadARecalledOwnRandomNonceOnly": true,
+    "threadBRecalledOwnRandomNonceOnly": true
+  }
+}

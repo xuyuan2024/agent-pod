@@ -1,0 +1,21 @@
+{
+  "timestamp": "2026-12-13T18:50:23.565Z",
+  "lsVersion": "hub-2.40.0",
+  "T03_busy_delivery": {
+    "confirmedRunningAtSendTime": true,
+    "cliSendExitCode": 0,
+    "probeTokenRecordedInTranscript": true,
+    "modelProcessedBusyAck": true
+  },
+  "T02_idle_wakeup": {
+    "observedRunningTransition": true,
+    "probeTokenInTranscript": true,
+    "modelRepliedWithIdleAck": true
+  },
+  "T03_archived_delivery": {
+    "cliSendExitCode": 0,
+    "observedRunningTransition": true,
+    "archivedFlagAfterDelivery": true,
+    "modelRepliedWithArchAck": true
+  }
+}

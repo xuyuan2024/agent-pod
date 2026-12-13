@@ -1,0 +1,13 @@
+{
+  "name": "agent-pod",
+  "version": "0.1.0",
+  "description": "Native Personal AI Team, Multi-Agent Threads, and Async Task Hub for Antigravity",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --no-warnings --test tests/*.test.mjs"
+  }
+}

@@ -1,0 +1,229 @@
+export const WORKBENCH_URI = 'ui://agent-pod/workbench.html';
+
+export function renderWorkbenchHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      background: var(--color-background-primary, #ffffff);
+      color: var(--color-text-primary, #1a1a1a);
+      font-size: 13px;
+    }
+    .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; border-bottom: 1px solid var(--color-border-primary, rgba(128,128,128,0.2)); padding-bottom: 10px; }
+    .tabs { display: flex; gap: 6px; }
+    .tab { padding: 5px 11px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; background: transparent; color: inherit; font-size: 12.5px; }
+    .tab.active { background: var(--color-background-secondary, rgba(128,128,128,0.14)); border-color: var(--color-border-primary, rgba(128,128,128,0.25)); font-weight: 600; }
+    .card { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--color-border-secondary, rgba(128,128,128,0.18)); background: var(--color-background-secondary, #f7f8fa); margin-bottom: 10px; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .mono { font-family: monospace; font-size: 11.5px; opacity: 0.78; }
+    .full-box { white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow-y: auto; margin-top: 8px; padding: 8px; border-radius: 6px; background: var(--color-background-primary, #fff); font-size: 12px; line-height: 1.5; }
+    button.sm { cursor: pointer; padding: 3px 8px; border-radius: 5px; border: 1px solid var(--color-border-primary, rgba(128,128,128,0.3)); background: var(--color-background-primary, #fff); color: inherit; font-size: 11.5px; }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <div>
+      <strong style="font-size:14px;">Agent Pod 工作台</strong>
+      <span id="hub-meta" class="mono" style="margin-left:8px;">连接中...</span>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <div class="tabs">
+        <button class="tab active" data-tab="tasks">任务进度</button>
+        <button class="tab" data-tab="threads">对话线程 (Threads)</button>
+        <button class="tab" data-tab="agents">引擎与收件箱</button>
+      </div>
+      <button id="refresh-btn" class="sm">刷新</button>
+    </div>
+  </div>
+
+  <div id="view">正在加载工作台状态...</div>
+
+  <script>
+    (function() {
+      let initialized = false;
+      let nextId = 200;
+      let activeTab = 'tasks';
+      let overviewData = null;
+      let expandedRunText = {};
+      let inFlight = 0;
+      const pending = new Map();
+
+      function applyVars(vars) {
+        if (!vars || typeof vars !== 'object') return;
+        for (const [k, v] of Object.entries(vars)) {
+          if (typeof v === 'string') document.documentElement.style.setProperty(k, v);
+        }
+      }
+
+      function callAppTool(name, args) {
+        if (inFlight >= 2) return Promise.resolve(null);
+        inFlight++;
+        const id = nextId++;
+        return new Promise((resolve) => {
+          pending.set(id, (res) => { inFlight = Math.max(0, inFlight - 1); resolve(res); });
+          window.parent.postMessage({
+            jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args }
+          }, '*');
+          setTimeout(() => {
+            if (pending.has(id)) {
+              pending.delete(id);
+              inFlight = Math.max(0, inFlight - 1);
+              resolve(null);
+            }
+          }, 8000);
+        });
+      }
+
+      async function loadFullRun(runId) {
+        let offset = 0;
+        let acc = '';
+        while (offset !== null && acc.length < 256000) {
+          const res = await callAppTool('pod_app_read_page', { run_id: runId, offset, limit: 32000 });
+          const sc = res && res.structuredContent;
+          if (!sc) break;
+          acc += sc.chunk || '';
+          offset = sc.next_offset;
+        }
+        expandedRunText[runId] = acc || '(空输出)';
+        render();
+      }
+
+      function render() {
+        const root = document.getElementById('view');
+        root.textContent = '';
+        if (!overviewData) {
+          root.textContent = '尚未连接到 Agent Pod Hub（请确认 Sidecar 已启用）。';
+          return;
+        }
+        if (overviewData.error) {
+          root.textContent = overviewData.error;
+          return;
+        }
+        document.getElementById('hub-meta').textContent = 'PID ' + overviewData.hub_pid;
+
+        if (activeTab === 'tasks') {
+          const tasks = overviewData.recent_tasks || [];
+          if (tasks.length === 0) { root.textContent = '暂无执行任务。'; return; }
+          for (const t of tasks) {
+            const c = document.createElement('div');
+            c.className = 'card';
+            const hdr = document.createElement('div');
+            hdr.className = 'row';
+            hdr.innerHTML = '';
+            const left = document.createElement('span');
+            left.textContent = '[' + t.status + '] ' + t.mode + ' · ' + t.task_id;
+            left.style.fontWeight = '600';
+            hdr.appendChild(left);
+            if (t.status === 'RUNNING' || t.status === 'QUEUED') {
+              const btn = document.createElement('button');
+              btn.className = 'sm';
+              btn.textContent = '取消';
+              btn.onclick = async () => { await callAppTool('pod_app_cancel_task', { task_id: t.task_id }); await refresh(); };
+              hdr.appendChild(btn);
+            }
+            c.appendChild(hdr);
+
+            for (const r of (t.runs || [])) {
+              const sub = document.createElement('div');
+              sub.style.marginTop = '6px';
+              const meta = document.createElement('div');
+              meta.className = 'row mono';
+              meta.textContent = r.bot_slug + ' · ' + r.stage + ' · tools=' + r.tool_call_count + ' · ' + ((r.elapsed_ms || 0) / 1000).toFixed(1) + 's';
+              sub.appendChild(meta);
+
+              const full = expandedRunText[r.run_id];
+              const txt = full || r.result_preview || r.error_message || '';
+              if (txt) {
+                const box = document.createElement('div');
+                box.className = 'full-box';
+                box.textContent = txt;
+                sub.appendChild(box);
+              }
+              if (r.has_more && !full) {
+                const moreBtn = document.createElement('button');
+                moreBtn.className = 'sm';
+                moreBtn.style.marginTop = '6px';
+                moreBtn.textContent = '分页加载全文 (' + r.result_total_chars + ' 字)';
+                moreBtn.onclick = () => loadFullRun(r.run_id);
+                sub.appendChild(moreBtn);
+              }
+              c.appendChild(sub);
+            }
+            root.appendChild(c);
+          }
+        } else if (activeTab === 'threads') {
+          const threads = overviewData.recent_threads || [];
+          if (threads.length === 0) { root.textContent = '暂无逻辑对话线程。'; return; }
+          for (const th of threads) {
+            const c = document.createElement('div');
+            c.className = 'card';
+            c.textContent = th.title + ' (' + th.thread_id + ' · ' + th.owner_slug + ')';
+            root.appendChild(c);
+          }
+        } else {
+          for (const ag of (overviewData.agents || [])) {
+            const c = document.createElement('div');
+            c.className = 'card';
+            c.textContent = ag.agent_id + ' · ' + (ag.available ? ('已就绪 (' + ag.version + ')') : '未安装') + ' · 存储: ' + ag.session_storage + ' · 隔离: ' + ag.isolation_mode;
+            root.appendChild(c);
+          }
+        }
+      }
+
+      async function refresh() {
+        const res = await callAppTool('pod_app_overview', {});
+        if (res && res.structuredContent) {
+          overviewData = res.structuredContent;
+          render();
+        }
+      }
+
+      document.querySelectorAll('.tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          activeTab = btn.dataset.tab;
+          render();
+        });
+      });
+      document.getElementById('refresh-btn').addEventListener('click', refresh);
+
+      window.addEventListener('message', (ev) => {
+        const msg = ev.data;
+        if (!msg || msg.jsonrpc !== '2.0') return;
+        if (msg.id === 1 && msg.result && !initialized) {
+          initialized = true;
+          if (msg.result.hostContext?.styles?.variables) applyVars(msg.result.hostContext.styles.variables);
+          window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
+          refresh();
+          return;
+        }
+        if (msg.id && pending.has(msg.id)) {
+          const cb = pending.get(msg.id);
+          pending.delete(msg.id);
+          cb(msg.result || null);
+          return;
+        }
+        if (msg.method === 'ui/notifications/host-context-changed') {
+          applyVars(msg.params?.styles?.variables);
+        } else if (msg.method === 'ui/notifications/tool-result' && msg.params?.structuredContent) {
+          overviewData = msg.params.structuredContent;
+          render();
+        }
+      });
+
+      window.parent.postMessage({
+        jsonrpc: '2.0', id: 1, method: 'ui/initialize',
+        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodWorkbench', version: '0.1.0' }, appCapabilities: {} }
+      }, '*');
+    })();
+  </script>
+</body>
+</html>`;
+}

@@ -1,0 +1,11 @@
+{
+  "name": "agent-pod",
+  "displayName": "Agent Pod",
+  "version": "0.1.0",
+  "description": "Native Personal AI Team, Multi-Agent Threads, and Async Read-Only Advisor Hub for Antigravity.",
+  "suggestedPrompts": [
+    "列出当前 Agent Pod 已就绪的本地参谋引擎与隔离能力",
+    "把当前设计或代码改动提交给 @codex 做一次独立只读审查",
+    "打开 Agent Pod 工作台查看历史对话线程与任务执行进度"
+  ]
+}

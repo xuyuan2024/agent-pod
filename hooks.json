@@ -1,0 +1,17 @@
+{
+  "agent-pod-execution-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|.*agent-pod_hub.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh ./bin/run-node.sh ./src/hooks/pre_tool_use.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
