@@ -1740,7 +1740,7 @@ export class AgentPodHub {
     }
 
     for (const rec of runRecords) {
-      this.#launchSupervisorForRun({ taskId, prompt, cwd, writePolicy, ephemeral, timeoutMs, rec });
+      this.#launchSupervisorForRun({ taskId, threadId: thread.thread_id, prompt, cwd, writePolicy, ephemeral, timeoutMs, rec });
     }
 
     const waitSec = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
@@ -1772,16 +1772,20 @@ export class AgentPodHub {
     attemptId,
     errorMessage,
     targetStatus = 'FAILED',
+    requireSessionInvalidation = false,
     invalidateThreadId = null,
     invalidateBotSlug = null,
     releaseTurnKeyOnCommit = null,
   }) {
     if (!this.db) return;
+    if (requireSessionInvalidation && (!invalidateThreadId || !invalidateBotSlug)) {
+      throw new Error('Cannot commit quarantine retry without guaranteed threadId and botSlug for session invalidation');
+    }
     const now = Date.now();
     let parentStatus = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      if (invalidateThreadId && invalidateBotSlug) {
+      if (requireSessionInvalidation || (invalidateThreadId && invalidateBotSlug)) {
         this.db
           .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND bot_slug = ? AND status = 'ACTIVE'")
           .run(now, invalidateThreadId, invalidateBotSlug);
@@ -1830,7 +1834,7 @@ export class AgentPodHub {
     }
   }
 
-  #launchSupervisorForRun({ taskId, prompt, cwd, writePolicy, ephemeral, timeoutMs, rec }) {
+  #launchSupervisorForRun({ taskId, threadId, prompt, cwd, writePolicy, ephemeral, timeoutMs, rec }) {
     const { runId, attemptId, bot, adapter, resumeSessionId, lockKey, turnKey, metaPath, eventsPath, receiptPath } = rec;
     const runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
 
@@ -1893,21 +1897,16 @@ export class AgentPodHub {
             canReleaseTurnLock = true;
           }
         } catch (finErr) {
-          // On ANY DB/finalization exception, keep session & turn locks quarantined until pendingFailedRuns converges!
-          const activeRow = (() => {
-            try {
-              return this.db?.prepare('SELECT t.thread_id, tr.bot_slug FROM task_runs tr JOIN tasks t ON t.task_id = tr.task_id WHERE tr.run_id = ?').get(runId);
-            } catch {
-              return null;
-            }
-          })();
+          // On ANY DB/finalization exception, keep session & turn locks quarantined until pendingFailedRuns atomically invalidates & interrupts!
+          // Uses guaranteed in-memory `threadId` & `bot.slug` (zero extra DB lookup that could fail!).
           this.pendingFailedRuns.set(runId, {
             taskId,
             runId,
             attemptId,
             targetStatus: 'INTERRUPTED',
-            invalidateThreadId: activeRow?.thread_id || null,
-            invalidateBotSlug: activeRow?.bot_slug || bot.slug,
+            requireSessionInvalidation: true,
+            invalidateThreadId: threadId,
+            invalidateBotSlug: bot.slug,
             releaseTurnKeyOnCommit: turnKey,
             errorMessage: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 260)}); session invalidated & quarantined.`,
           });
@@ -2033,6 +2032,7 @@ export class AgentPodHub {
             runId,
             attemptId,
             targetStatus: 'INTERRUPTED',
+            requireSessionInvalidation: true,
             invalidateThreadId: current.thread_id,
             invalidateBotSlug: current.bot_slug,
             releaseTurnKeyOnCommit: turnKey,
