@@ -31,7 +31,7 @@ export function renderWorkbenchHtml() {
   <div class="top">
     <div>
       <strong style="font-size:14px;">Agent Pod 工作台</strong>
-      <span id="hub-meta" class="mono" style="margin-left:8px;">连接中...</span>
+      <span id="hub-meta" class="mono" style="margin-left:8px;">等待会话绑定...</span>
     </div>
     <div style="display:flex;gap:6px;align-items:center;">
       <div class="tabs">
@@ -43,18 +43,26 @@ export function renderWorkbenchHtml() {
     </div>
   </div>
 
-  <div id="view">正在加载工作台状态...</div>
+  <div id="view">请在当前对话中调用 pod_workbench 以加载当前会话隔离视图。</div>
 
   <script>
     (function() {
       const MAX_WORKBENCH_PREVIEW_CHARS = 256000;
       let initialized = false;
+      let trustedHostOrigin = null;
+      let currentReadToken = null;
       let nextId = 200;
       let activeTab = 'tasks';
       let overviewData = null;
       let expandedRunText = {};
+      let failedRunLoad = {};
       let inFlight = 0;
       const pending = new Map();
+
+      function postToHost(payload) {
+        const target = (trustedHostOrigin && trustedHostOrigin !== 'null') ? trustedHostOrigin : '*';
+        window.parent.postMessage(payload, target);
+      }
 
       function applyVars(vars) {
         if (!vars || typeof vars !== 'object') return;
@@ -69,9 +77,9 @@ export function renderWorkbenchHtml() {
         const id = nextId++;
         return new Promise((resolve) => {
           pending.set(id, (res) => { inFlight = Math.max(0, inFlight - 1); resolve(res); });
-          window.parent.postMessage({
+          postToHost({
             jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args }
-          }, '*');
+          });
           setTimeout(() => {
             if (pending.has(id)) {
               pending.delete(id);
@@ -83,13 +91,23 @@ export function renderWorkbenchHtml() {
       }
 
       async function loadFullRun(runId) {
+        if (!currentReadToken) return;
         let offset = 0;
         let acc = '';
         let hasRemaining = false;
+        let loadError = false;
         while (offset !== null && acc.length < MAX_WORKBENCH_PREVIEW_CHARS) {
-          const res = await callAppTool('pod_app_read_page', { run_id: runId, offset, limit: 32000 });
+          const res = await callAppTool('pod_app_read_page', {
+            run_id: runId,
+            ui_read_token: currentReadToken,
+            offset,
+            limit: 32000,
+          });
           const sc = res && res.structuredContent;
-          if (!sc || sc.error || typeof sc.chunk !== 'string') break;
+          if (!sc || sc.error || typeof sc.chunk !== 'string') {
+            loadError = true;
+            break;
+          }
           acc += sc.chunk;
           if (typeof sc.next_offset === 'number' && sc.next_offset > offset) {
             offset = sc.next_offset;
@@ -99,8 +117,14 @@ export function renderWorkbenchHtml() {
             hasRemaining = false;
           }
         }
-        if (hasRemaining && acc.length >= MAX_WORKBENCH_PREVIEW_CHARS) {
-          acc += '\\n\\n[已达工作台单次展示上限 256,000 字符，其余内容可通过 pod_task 分页读取]';
+        if (loadError) {
+          failedRunLoad[runId] = true;
+          acc += '\\n\\n[分页加载失败或中断，请点击下方重试按钮重新加载]';
+        } else {
+          delete failedRunLoad[runId];
+          if (hasRemaining && acc.length >= MAX_WORKBENCH_PREVIEW_CHARS) {
+            acc += '\\n\\n[已达工作台单次展示上限 256,000 字符，其余内容可通过 pod_task 分页读取]';
+          }
         }
         expandedRunText[runId] = acc || '(空输出)';
         render();
@@ -110,7 +134,7 @@ export function renderWorkbenchHtml() {
         const root = document.getElementById('view');
         root.textContent = '';
         if (!overviewData) {
-          root.textContent = '尚未连接到 Agent Pod Hub（请确认 Sidecar 已启用）。';
+          root.textContent = '尚未绑定会话只读视图（请在当前对话调用 pod_workbench 打开，或在终端运行 agent-pod.mjs status 查看全局状态）。';
           return;
         }
         if (overviewData.error) {
@@ -121,7 +145,7 @@ export function renderWorkbenchHtml() {
 
         if (activeTab === 'tasks') {
           const tasks = overviewData.recent_tasks || [];
-          if (tasks.length === 0) { root.textContent = '暂无执行任务。'; return; }
+          if (tasks.length === 0) { root.textContent = '当前会话暂无执行任务。'; return; }
           for (const t of tasks) {
             const c = document.createElement('div');
             c.className = 'card';
@@ -131,19 +155,6 @@ export function renderWorkbenchHtml() {
             left.textContent = '[' + t.status + '] ' + t.mode + ' · ' + t.task_id;
             left.style.fontWeight = '600';
             hdr.appendChild(left);
-            if ((t.status === 'RUNNING' || t.status === 'QUEUED') && t.ui_cancel_token) {
-              const btn = document.createElement('button');
-              btn.className = 'sm';
-              btn.textContent = '取消';
-              btn.onclick = async () => {
-                await callAppTool('pod_app_cancel_task', {
-                  task_id: t.task_id,
-                  ui_cancel_token: t.ui_cancel_token,
-                });
-                await refresh();
-              };
-              hdr.appendChild(btn);
-            }
             c.appendChild(hdr);
 
             for (const r of (t.runs || [])) {
@@ -162,11 +173,13 @@ export function renderWorkbenchHtml() {
                 box.textContent = txt;
                 sub.appendChild(box);
               }
-              if (r.has_more && !full) {
+              if ((r.has_more && !full) || failedRunLoad[r.run_id]) {
                 const moreBtn = document.createElement('button');
                 moreBtn.className = 'sm';
                 moreBtn.style.marginTop = '6px';
-                moreBtn.textContent = '分页加载全文 (' + r.result_total_chars + ' 字)';
+                moreBtn.textContent = failedRunLoad[r.run_id]
+                  ? '重试加载全文'
+                  : ('分页加载全文 (' + r.result_total_chars + ' 字)');
                 moreBtn.onclick = () => loadFullRun(r.run_id);
                 sub.appendChild(moreBtn);
               }
@@ -176,7 +189,7 @@ export function renderWorkbenchHtml() {
           }
         } else if (activeTab === 'threads') {
           const threads = overviewData.recent_threads || [];
-          if (threads.length === 0) { root.textContent = '暂无逻辑对话线程。'; return; }
+          if (threads.length === 0) { root.textContent = '当前会话暂无逻辑对话线程。'; return; }
           for (const th of threads) {
             const c = document.createElement('div');
             c.className = 'card';
@@ -227,7 +240,11 @@ export function renderWorkbenchHtml() {
       }
 
       async function refresh() {
-        const res = await callAppTool('pod_app_overview', {});
+        if (!currentReadToken) {
+          render();
+          return;
+        }
+        const res = await callAppTool('pod_app_overview', { ui_read_token: currentReadToken });
         if (res && res.structuredContent) {
           overviewData = res.structuredContent;
           render();
@@ -246,13 +263,14 @@ export function renderWorkbenchHtml() {
 
       window.addEventListener('message', (ev) => {
         if (ev.source !== window.parent) return;
+        if (trustedHostOrigin !== null && ev.origin !== trustedHostOrigin) return;
         const msg = ev.data;
         if (!msg || msg.jsonrpc !== '2.0') return;
         if (msg.id === 1 && msg.result && !initialized) {
           initialized = true;
+          trustedHostOrigin = ev.origin;
           if (msg.result.hostContext?.styles?.variables) applyVars(msg.result.hostContext.styles.variables);
-          window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
-          refresh();
+          postToHost({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
           return;
         }
         if (msg.id && pending.has(msg.id)) {
@@ -264,14 +282,18 @@ export function renderWorkbenchHtml() {
         if (msg.method === 'ui/notifications/host-context-changed') {
           applyVars(msg.params?.styles?.variables);
         } else if (msg.method === 'ui/notifications/tool-result' && msg.params?.structuredContent) {
-          overviewData = msg.params.structuredContent;
+          const sc = msg.params.structuredContent;
+          if (typeof sc.ui_read_token === 'string' && sc.ui_read_token) {
+            currentReadToken = sc.ui_read_token;
+          }
+          overviewData = sc;
           render();
         }
       });
 
       window.parent.postMessage({
         jsonrpc: '2.0', id: 1, method: 'ui/initialize',
-        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodWorkbench', version: '0.1.1' }, appCapabilities: {} }
+        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodWorkbench', version: '0.1.2' }, appCapabilities: {} }
       }, '*');
     })();
   </script>

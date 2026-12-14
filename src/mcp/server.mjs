@@ -4,14 +4,15 @@ import { truncateUtf8ByBytes } from '../core/hub.mjs';
 import { TASK_CARD_URI, renderTaskCardHtml } from './ui/task_card.mjs';
 import { WORKBENCH_URI, renderWorkbenchHtml } from './ui/workbench.mjs';
 
-const MAX_CALL_TOOL_RESULT_BYTES = 768 * 1024; // Strictly under MCP Apps' 1 MiB persistence cap
+const MAX_CALL_TOOL_RESULT_BYTES = 700 * 1024;
+const MAX_SERIALIZED_JSONRPC_BYTES = 900 * 1024; // Hard final wire limit strictly below 1 MiB MCP Apps cap!
 const hubClient = new HubRpcClient({ role: 'mcp' });
 
 const TOOLS = [
   {
     name: 'pod_agents',
     title: 'List Agent Pod Engines',
-    description: 'Lists local CLI engines (e.g. codex) with their verified isolation mode, native session storage status, and capabilities.',
+    description: 'Lists local CLI engines (e.g. codex) with their verified Seatbelt read/write isolation mode, native session storage status, and capabilities.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -72,7 +73,7 @@ const TOOLS = [
   {
     name: 'pod_thread',
     title: 'Manage Logical Threads',
-    description: 'Creates, lists, or inspects logical Agent Pod Threads and their bound Provider Sessions.',
+    description: 'Creates, lists, or inspects logical Agent Pod Threads and their bound Provider Sessions for the current conversation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -88,7 +89,7 @@ const TOOLS = [
   {
     name: 'pod_workbench',
     title: 'Agent Pod Workbench',
-    description: 'Opens the Agent Pod Workbench in the right-hand Aux Pane or Global view and returns current Hub, task, inbox, and thread summary.',
+    description: 'Opens the Agent Pod Workbench in the right-hand Aux Pane or Global view and returns conversation-scoped Hub, task, inbox, and thread summary.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -103,79 +104,85 @@ const TOOLS = [
       },
     },
   },
-  // App-only tools (hidden from LLM tool list; cancel requires per-task HMAC capability token!)
+  // App-only tools: STRICTLY READ-ONLY observability (zero write/cancel endpoints!)
   {
     name: 'pod_app_poll_task',
-    title: 'Poll Task Snapshot (App Only)',
-    description: 'Internal MCP App tool to poll task progress.',
-    inputSchema: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] },
-    _meta: { ui: { visibility: ['app'] } },
-  },
-  {
-    name: 'pod_app_read_page',
-    title: 'Read Run Output Page (App Only)',
-    description: 'Internal MCP App tool to paginate large outputs safely below 1 MiB.',
+    title: 'Poll Task Snapshot (App Only, Read-Only)',
+    description: 'Internal read-only MCP App tool to poll task progress within its authorized conversation.',
     inputSchema: {
       type: 'object',
-      properties: { run_id: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } },
-      required: ['run_id'],
+      properties: { task_id: { type: 'string' }, ui_read_token: { type: 'string' } },
+      required: ['task_id', 'ui_read_token'],
     },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'pod_app_cancel_task',
-    title: 'Cancel Task (App Only)',
-    description: 'Internal MCP App tool to cancel an active task using its HMAC UI capability token.',
+    name: 'pod_app_read_page',
+    title: 'Read Run Output Page (App Only, Read-Only)',
+    description: 'Internal read-only MCP App tool to paginate large outputs safely below 1 MiB.',
     inputSchema: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' },
-        ui_cancel_token: { type: 'string' },
+        run_id: { type: 'string' },
+        ui_read_token: { type: 'string' },
+        offset: { type: 'number' },
+        limit: { type: 'number' },
       },
-      required: ['task_id', 'ui_cancel_token'],
+      required: ['run_id', 'ui_read_token'],
     },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
     name: 'pod_app_overview',
-    title: 'Workbench Overview (App Only)',
-    description: 'Internal MCP App tool to load workbench overview.',
-    inputSchema: { type: 'object', properties: {} },
+    title: 'Workbench Overview (App Only, Read-Only)',
+    description: 'Internal read-only MCP App tool to refresh conversation-scoped workbench overview.',
+    inputSchema: {
+      type: 'object',
+      properties: { ui_read_token: { type: 'string' } },
+      required: ['ui_read_token'],
+    },
     _meta: { ui: { visibility: ['app'] } },
   },
 ];
 
-function stripUiSecretsForModel(val) {
+function stripUiTokensForModel(val) {
   if (!val || typeof val !== 'object') return val;
-  if (Array.isArray(val)) return val.map(stripUiSecretsForModel);
+  if (Array.isArray(val)) return val.map(stripUiTokensForModel);
   const out = {};
   for (const [k, v] of Object.entries(val)) {
-    if (k === 'ui_cancel_token') continue;
-    out[k] = stripUiSecretsForModel(v);
+    if (k === 'ui_read_token') continue;
+    out[k] = stripUiTokensForModel(v);
   }
   return out;
 }
 
 function buildBoundedToolResult(data, isAppOnly) {
-  const modelSafe = isAppOnly ? { ok: true } : stripUiSecretsForModel(data);
+  const modelSafe = isAppOnly ? { ok: true } : stripUiTokensForModel(data);
   let text = JSON.stringify(modelSafe, null, 2);
   let structured = data;
 
-  const totalBytes = () =>
+  const measure = () =>
     Buffer.byteLength(text, 'utf8') + Buffer.byteLength(JSON.stringify(structured), 'utf8');
 
-  if (totalBytes() > MAX_CALL_TOOL_RESULT_BYTES) {
-    text = truncateUtf8ByBytes(text, 256 * 1024).text + '\n... [truncated for MCP 1 MiB safety budget]';
-    if (totalBytes() > MAX_CALL_TOOL_RESULT_BYTES && structured && typeof structured === 'object') {
-      // Further trim previews if structuredContent itself is unusually large
+  if (measure() > MAX_CALL_TOOL_RESULT_BYTES) {
+    text = truncateUtf8ByBytes(text, 240 * 1024).text + '\n... [truncated for MCP 1 MiB safety budget]';
+    if (measure() > MAX_CALL_TOOL_RESULT_BYTES && structured && typeof structured === 'object') {
       if (Array.isArray(structured.runs)) {
         structured = {
           ...structured,
           runs: structured.runs.map((r) => ({
             ...r,
-            result_preview: truncateUtf8ByBytes(r.result_preview || '', 16 * 1024).text,
+            result_preview: truncateUtf8ByBytes(r.result_preview || '', 12 * 1024).text,
             has_more: true,
           })),
+        };
+      }
+      if (typeof structured.chunk === 'string') {
+        const c = truncateUtf8ByBytes(structured.chunk, 128 * 1024);
+        structured = {
+          ...structured,
+          chunk: c.text,
+          next_offset: (structured.offset || 0) + c.text.length,
         };
       }
     }
@@ -187,8 +194,30 @@ function buildBoundedToolResult(data, isAppOnly) {
   };
 }
 
+/**
+ * Final wire-level JSON-RPC serializer enforcing a hard < 900 KiB ceiling across ALL responses
+ * (including normal results, resources, and error payloads!).
+ */
 function sendJsonRpc(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  let serialized = JSON.stringify(obj);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_SERIALIZED_JSONRPC_BYTES) {
+    const fallbackPayload = {
+      truncated_by_wire_cap: true,
+      task_id: obj?.result?.structuredContent?.task_id || null,
+      status: obj?.result?.structuredContent?.status || null,
+      notice: 'Response exceeded 900 KiB MCP wire safety cap; fetch paginated chunks via pod_task(action="result", run_id=..., offset=...).',
+    };
+    serialized = JSON.stringify({
+      jsonrpc: '2.0',
+      id: obj?.id ?? null,
+      result: {
+        isError: Boolean(obj?.result?.isError),
+        content: [{ type: 'text', text: JSON.stringify(fallbackPayload, null, 2) }],
+        structuredContent: fallbackPayload,
+      },
+    });
+  }
+  process.stdout.write(serialized + '\n');
 }
 
 async function handleToolCall(name, args) {
@@ -207,18 +236,7 @@ async function handleToolCall(name, args) {
       if (action === 'followup') {
         return await hubClient.call('followup_task', args);
       }
-      if (action === 'result' && args.run_id) {
-        return await hubClient.call('get_run_page', {
-          run_id: args.run_id,
-          offset: args.offset || 0,
-          limit: 24000,
-        });
-      }
-      return await hubClient.call('get_task', {
-        task_id: args.task_id,
-        wait_seconds: args.wait_seconds || 0,
-        preview_chars: action === 'result' ? 16000 : 3000,
-      });
+      return await hubClient.call('read_task', args);
     }
 
     case 'pod_thread': {
@@ -226,33 +244,31 @@ async function handleToolCall(name, args) {
         return await hubClient.call('create_thread', args);
       }
       if (args.action === 'get') {
-        return await hubClient.call('get_thread', {
-          thread_id: args.thread_id,
-          limit: args.limit || 30,
-          offset: args.offset || 0,
-        });
+        return await hubClient.call('read_thread', args);
       }
-      return await hubClient.call('list_threads', { limit: args.limit || 20 });
+      return await hubClient.call('list_threads', args);
     }
 
     case 'pod_workbench':
-    case 'pod_app_overview':
-      return await hubClient.call('workbench_overview', {});
+      return await hubClient.call('workbench_overview', args);
 
     case 'pod_app_poll_task':
-      return await hubClient.call('get_task', { task_id: args.task_id, preview_chars: 3000 });
+      return await hubClient.call('get_task_ui', {
+        task_id: args.task_id,
+        ui_read_token: args.ui_read_token,
+      });
 
     case 'pod_app_read_page':
-      return await hubClient.call('get_run_page', {
+      return await hubClient.call('get_run_page_ui', {
         run_id: args.run_id,
+        ui_read_token: args.ui_read_token,
         offset: args.offset || 0,
         limit: args.limit || 16000,
       });
 
-    case 'pod_app_cancel_task':
-      return await hubClient.call('cancel_task_ui', {
-        task_id: args.task_id,
-        ui_cancel_token: args.ui_cancel_token,
+    case 'pod_app_overview':
+      return await hubClient.call('workbench_overview_ui', {
+        ui_read_token: args.ui_read_token,
       });
 
     default:
@@ -278,7 +294,7 @@ rl.on('line', async (line) => {
       result: {
         protocolVersion: msg.params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'agent-pod-hub', version: '0.1.1' },
+        serverInfo: { name: 'agent-pod-hub', version: '0.1.2' },
       },
     });
     return;
@@ -349,9 +365,10 @@ rl.on('line', async (line) => {
         result: buildBoundedToolResult(data, isAppOnly),
       });
     } catch (err) {
+      const errMsg = truncateUtf8ByBytes(String(err?.message || err), 16 * 1024).text;
       const errPayload = {
-        error: String(err?.message || err),
-        code: err?.code || 'TOOL_ERROR',
+        error: errMsg,
+        code: String(err?.code || 'TOOL_ERROR').slice(0, 80),
       };
       sendJsonRpc({
         jsonrpc: '2.0',

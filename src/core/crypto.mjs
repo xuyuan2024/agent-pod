@@ -58,7 +58,7 @@ export function computeTicketArgsHash(rawArgs) {
   const clean = {};
   if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
     for (const [k, v] of Object.entries(rawArgs)) {
-      if (k === '_pod_ticket' || v === undefined) continue;
+      if (k === '_pod_ticket' || k === '_pod_tool_call_id' || v === undefined) continue;
       clean[k] = v;
     }
   }
@@ -87,4 +87,49 @@ export function verifySupervisorReceipt(secretHex, receiptPayload) {
   const { hmac, ...unsigned } = receiptPayload;
   const expected = hmacSha256Hex(secretHex, unsigned);
   return verifySecretConstantTime(hmac, expected);
+}
+
+/**
+ * Mints a strictly READ-ONLY, conversation-scoped capability token for MCP App iframe polling.
+ * Carries ZERO write/cancel authority.
+ */
+export function mintUiReadToken(secretHex, { conversationId, scopeTaskId = '*', ttlMs = 3600000 }) {
+  if (!conversationId || typeof conversationId !== 'string') return null;
+  const payload = {
+    purpose: 'ui_read_only_v1',
+    cid: conversationId,
+    tid: scopeTaskId || '*',
+    exp: Date.now() + ttlMs,
+  };
+  const bodyB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = hmacSha256Hex(secretHex, payload);
+  return `${bodyB64}.${sig}`;
+}
+
+export function verifyUiReadToken(secretHex, tokenStr) {
+  if (typeof tokenStr !== 'string') return null;
+  const dot = tokenStr.indexOf('.');
+  if (dot <= 0) return null;
+  const bodyB64 = tokenStr.slice(0, dot);
+  const sig = tokenStr.slice(dot + 1);
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!payload || payload.purpose !== 'ui_read_only_v1' || typeof payload.cid !== 'string' || !payload.cid) {
+    return null;
+  }
+  if (typeof payload.exp !== 'number' || payload.exp < Date.now()) {
+    return null;
+  }
+  const expectedSig = hmacSha256Hex(secretHex, payload);
+  if (!verifySecretConstantTime(sig, expectedSig)) {
+    return null;
+  }
+  return {
+    conversationId: payload.cid,
+    scopeTaskId: payload.tid || '*',
+  };
 }

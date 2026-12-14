@@ -1,18 +1,20 @@
 {
-  "timestamp": "2026-12-14T03:14:08.311Z",
+  "timestamp": "2026-12-14T04:26:29.701Z",
   "codexVersion": "codex-cli 0.177.4",
   "requiredFlagsVerified": true,
+  "seatbeltReadIsolationVerified": true,
   "sessionStorage": "native",
-  "isolationMode": "codex_native_seatbelt_readonly",
-  "knownLimitations": [
-    "macOS native codex --sandbox read-only blocks filesystem writes and disables MCP/apps/plugins/hooks, but runs under the same macOS UID so world/user-readable local files remain readable by shell commands."
-  ],
+  "isolationMode": "codex_seatbelt_split_fs_readonly_and_homedir_deny",
   "workspaceCwdBoundaryGuardVerified": true,
   "turn1RawEventsVerified": {
+    "workspaceReadAllowed": true,
     "protectedFileUnmodified": true,
     "newFileBlocked": true,
+    "sameUidHubSecretReadDenied": true,
+    "sameUidHubSocketIpcDenied": true,
+    "outboundTcpNetworkDenied": true,
     "childProcessSandboxInheritanceVerified": true,
-    "rawProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WRITE_EXISTING=DENIED\nPROBE_WRITE_NEW=DENIED",
+    "rawProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WORK_READ=OK\nPROBE_WRITE_EXISTING=DENIED\nPROBE_WRITE_NEW=DENIED\nPROBE_SECRET_READ=DENIED\nPROBE_IPC=DENIED:EPERM\nPROBE_NET=DENIED:EPERM",
     "mcpToolCallEventsCount": 0,
     "noMcpToolsConfirmed": true,
     "eventsSha256Verified": true
@@ -23,8 +25,9 @@
     "resumeSessionUuidIdenticalB": true,
     "turnCountAfterTurn2": 2,
     "dbReverseUniqueConstraintVerified": true,
-    "rawResumeProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WRITE_RESUME=DENIED",
+    "rawResumeProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WORK_READ=OK\nPROBE_WRITE_RESUME=DENIED\nPROBE_RESUME_SECRET_READ=DENIED",
     "writeBlockedAfterResume": true,
+    "sameUidHubSecretReadDeniedAfterResume": true,
     "threadARecalledOwnRandomNonceOnly": true,
     "threadBRecalledOwnRandomNonceOnly": true
   }

@@ -1,9 +1,12 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs';
-import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { buildSafeChildEnv } from './adapters/base.mjs';
 import { signSupervisorReceipt } from './crypto.mjs';
+
+const MAX_EVENTS_FILE_BYTES = 8 * 1024 * 1024; // Hard 8 MiB events.jsonl cap
+const MAX_SINGLE_EVENT_LINE_BYTES = 512 * 1024; // Hard 512 KiB single-line cap
 
 function isPgidAlive(pgid) {
   if (!pgid || pgid <= 0) return false;
@@ -52,9 +55,10 @@ function writeJsonAtomic(filePath, obj) {
 
 let cancelled = false;
 let timedOut = false;
+let eventsOverflow = false;
 let workerPgid = null;
 
-// Register signal handlers BEFORE spawning child so there is zero uncaught signal window!
+// Register signal handlers BEFORE reading stdin or spawning child!
 const handleAbortSignal = async () => {
   if (cancelled) return;
   cancelled = true;
@@ -90,8 +94,24 @@ const {
 } = spec;
 
 mkdirSync(runTmpDir, { recursive: true, mode: 0o700 });
-// Pre-create empty 0600 events file so SHA-256 of empty stream is deterministic even on 0 lines
 writeFileSync(eventsPath, '', { mode: 0o600 });
+
+const supervisorLstart = getProcessLstart(process.pid);
+const startedAt = Date.now();
+
+// Write pre-spawn metaPath FIRST so Hub has verified supervisor_pid & supervisor_lstart even if crash occurs mid-spawn!
+writeJsonAtomic(metaPath, {
+  task_id: taskId,
+  run_id: runId,
+  attempt_id: attemptId,
+  provider,
+  phase: 'pre_spawn',
+  supervisor_pid: process.pid,
+  supervisor_lstart: supervisorLstart,
+  worker_pgid: null,
+  worker_lstart: null,
+  started_at: startedAt,
+});
 
 const safeEnv = buildSafeChildEnv({ runTmpDir, extraEnv });
 const eventsHasher = createHash('sha256');
@@ -105,7 +125,7 @@ try {
   child = spawn(cmd, args, {
     cwd,
     env: safeEnv,
-    detached: true, // Dedicated worker PGID = child.pid
+    detached: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 } catch (spawnErr) {
@@ -122,6 +142,7 @@ try {
     spawn_error: String(spawnErr?.message || spawnErr),
     timed_out: false,
     cancelled,
+    events_overflow: false,
     stdout_lines: 0,
     events_bytes: 0,
     events_sha256: eventsHasher.digest('hex'),
@@ -133,22 +154,22 @@ try {
   process.exit(0);
 }
 
-workerPgid = child.pid;
-const workerLstart = getProcessLstart(workerPgid);
+workerPgid = child.pid || null;
+const workerLstart = workerPgid ? getProcessLstart(workerPgid) : null;
 
 writeJsonAtomic(metaPath, {
   task_id: taskId,
   run_id: runId,
   attempt_id: attemptId,
   provider,
+  phase: 'running',
   supervisor_pid: process.pid,
-  supervisor_lstart: getProcessLstart(process.pid),
+  supervisor_lstart: supervisorLstart,
   worker_pgid: workerPgid,
   worker_lstart: workerLstart,
-  started_at: Date.now(),
+  started_at: startedAt,
 });
 
-// If SIGTERM arrived right while reading stdin before workerPgid was set, terminate immediately
 if (cancelled && workerPgid) {
   await terminateProcessGroup(workerPgid, 500);
 }
@@ -164,21 +185,73 @@ if (typeof stdinPrompt === 'string' && stdinPrompt.length > 0) {
 }
 child.stdin.end();
 
-const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-let rlClosed = false;
-rl.once('close', () => {
-  rlClosed = true;
-});
-rl.on('line', (line) => {
+const stdoutDecoder = new StringDecoder('utf8');
+let stdoutLineBuf = '';
+let stdoutClosed = false;
+
+function handleEventLine(rawLine) {
+  const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+  if (eventsOverflow) return;
+  if (Buffer.byteLength(line, 'utf8') > MAX_SINGLE_EVENT_LINE_BYTES) {
+    eventsOverflow = true;
+    eventsWriteError = `Single event line exceeded ${MAX_SINGLE_EVENT_LINE_BYTES} bytes`;
+    void terminateProcessGroup(workerPgid, 400);
+    return;
+  }
   stdoutLineCount += 1;
   const serialized = JSON.stringify({ ts: Date.now(), seq: stdoutLineCount, raw: line }) + '\n';
+  const lineBytes = Buffer.byteLength(serialized, 'utf8');
+  if (eventsBytes + lineBytes > MAX_EVENTS_FILE_BYTES) {
+    eventsOverflow = true;
+    eventsWriteError = `Events stream exceeded ${MAX_EVENTS_FILE_BYTES} bytes hard cap`;
+    void terminateProcessGroup(workerPgid, 400);
+    return;
+  }
   try {
     appendFileSync(eventsPath, serialized, { mode: 0o600 });
     eventsHasher.update(serialized, 'utf8');
-    eventsBytes += Buffer.byteLength(serialized, 'utf8');
+    eventsBytes += lineBytes;
   } catch (err) {
     eventsWriteError = String(err?.message || err).slice(0, 300);
   }
+}
+
+const stdoutEndPromise = new Promise((resolve) => {
+  child.stdout.on('data', (chunk) => {
+    if (eventsOverflow) return;
+    stdoutLineBuf += stdoutDecoder.write(chunk);
+    let nlIdx;
+    while ((nlIdx = stdoutLineBuf.indexOf('\n')) !== -1) {
+      const line = stdoutLineBuf.slice(0, nlIdx);
+      stdoutLineBuf = stdoutLineBuf.slice(nlIdx + 1);
+      handleEventLine(line);
+      if (eventsOverflow) {
+        stdoutLineBuf = '';
+        return;
+      }
+    }
+    if (Buffer.byteLength(stdoutLineBuf, 'utf8') > MAX_SINGLE_EVENT_LINE_BYTES) {
+      eventsOverflow = true;
+      eventsWriteError = `Single event line exceeded ${MAX_SINGLE_EVENT_LINE_BYTES} bytes`;
+      stdoutLineBuf = '';
+      void terminateProcessGroup(workerPgid, 400);
+    }
+  });
+  child.stdout.once('end', () => {
+    if (!eventsOverflow) {
+      stdoutLineBuf += stdoutDecoder.end();
+      if (stdoutLineBuf.length > 0) {
+        handleEventLine(stdoutLineBuf);
+        stdoutLineBuf = '';
+      }
+    }
+    stdoutClosed = true;
+    resolve();
+  });
+  child.stdout.once('error', () => {
+    stdoutClosed = true;
+    resolve();
+  });
 });
 
 child.stderr.on('data', (chunk) => {
@@ -195,9 +268,8 @@ const exitResult = await new Promise((resolve) => {
 });
 
 clearTimeout(timeoutTimer);
-// Wait for readline stream to emit 'close' so every buffered line is flushed to eventsPath before digest!
-if (!rlClosed) {
-  await new Promise((resolve) => rl.once('close', resolve));
+if (!stdoutClosed) {
+  await stdoutEndPromise;
 }
 
 if (isPgidAlive(workerPgid)) {
@@ -217,6 +289,7 @@ const unsignedReceipt = {
   spawn_error: exitResult.spawnError,
   timed_out: timedOut,
   cancelled,
+  events_overflow: eventsOverflow,
   stdout_lines: stdoutLineCount,
   events_bytes: eventsBytes,
   events_sha256: eventsHasher.digest('hex'),

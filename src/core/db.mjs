@@ -1,6 +1,17 @@
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+
+function getColumnNames(db, tableName) {
+  return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
+}
+
+function getTableSql(db, tableName) {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName);
+  return row?.sql || '';
+}
 
 export function openStateDb(dbPath) {
   const db = new DatabaseSync(dbPath);
@@ -37,7 +48,7 @@ export function openStateDb(dbPath) {
       role TEXT NOT NULL CHECK (role IN ('user', 'bot', 'system')),
       author_slug TEXT NOT NULL,
       content TEXT NOT NULL,
-      is_trusted_result INTEGER NOT NULL DEFAULT 1,
+      is_trusted_result INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_thread_messages_thread ON thread_messages(thread_id, created_at);
@@ -92,6 +103,7 @@ export function openStateDb(dbPath) {
       bot_slug TEXT NOT NULL,
       provider TEXT NOT NULL,
       attempt_id TEXT NOT NULL,
+      is_ephemeral INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL CHECK (status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
       stage TEXT NOT NULL DEFAULT 'queued',
       provider_session_id TEXT,
@@ -133,6 +145,7 @@ export function openStateDb(dbPath) {
     CREATE TABLE IF NOT EXISTS bot_inbox (
       inbox_id TEXT PRIMARY KEY,
       bot_slug TEXT NOT NULL,
+      owner_conversation_id TEXT,
       task_id TEXT,
       thread_id TEXT,
       severity TEXT NOT NULL CHECK (severity IN ('info', 'action_required', 'urgent')),
@@ -160,35 +173,173 @@ export function openStateDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_hook_tickets_expires ON hook_tickets(expires_at);
   `);
 
-  // Safe lightweight migrations for existing Phase 1 state.sqlite databases
-  const tryAlter = (sql) => {
-    try { db.exec(sql); } catch {}
-  };
-  tryAlter('ALTER TABLE threads ADD COLUMN owner_conversation_id TEXT;');
-  tryAlter('ALTER TABLE threads ADD COLUMN default_cwd TEXT;');
-  tryAlter('ALTER TABLE thread_messages ADD COLUMN is_trusted_result INTEGER NOT NULL DEFAULT 1;');
-  tryAlter('ALTER TABLE task_runs ADD COLUMN events_sha256 TEXT;');
-  // Recreate hook_tickets if upgrading from v1 schema lacking expected_action / args_sha256
-  const cols = db.prepare("PRAGMA table_info('hook_tickets')").all().map((c) => c.name);
-  if (!cols.includes('expected_action') || !cols.includes('args_sha256')) {
-    db.exec('DROP TABLE IF EXISTS hook_tickets;');
-    db.exec(`
-      CREATE TABLE hook_tickets (
-        ticket_id TEXT PRIMARY KEY,
-        conversation_id TEXT NOT NULL,
-        tool_call_id TEXT NOT NULL UNIQUE,
-        expected_action TEXT NOT NULL,
-        target_resource_id TEXT,
-        args_sha256 TEXT NOT NULL,
-        origin TEXT NOT NULL DEFAULT 'user_request',
-        expires_at INTEGER NOT NULL,
-        consumed_at INTEGER,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_hook_tickets_expires ON hook_tickets(expires_at);
-    `);
+  runMigrations(db);
+  return db;
+}
+
+function runMigrations(db) {
+  const prevRow = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
+  const prevVersion = prevRow ? Number(prevRow.value) : 0;
+
+  const tasksSql = getTableSql(db, 'tasks');
+  const needsTasksTableRebuild = !tasksSql.includes("'local_admin'");
+
+  // Disable foreign_keys ONLY outside transaction when rebuilding `tasks` table so ON DELETE CASCADE
+  // child rows (`task_runs`, `delivery_outbox`) are NOT deleted during table swap!
+  if (needsTasksTableRebuild) {
+    db.exec('PRAGMA foreign_keys = OFF;');
   }
 
-  db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
-  return db;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const threadCols = getColumnNames(db, 'threads');
+    if (!threadCols.has('owner_conversation_id')) {
+      db.exec('ALTER TABLE threads ADD COLUMN owner_conversation_id TEXT;');
+    }
+    if (!threadCols.has('default_cwd')) {
+      db.exec('ALTER TABLE threads ADD COLUMN default_cwd TEXT;');
+    }
+
+    const msgCols = getColumnNames(db, 'thread_messages');
+    if (!msgCols.has('is_trusted_result')) {
+      db.exec('ALTER TABLE thread_messages ADD COLUMN is_trusted_result INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    const runCols = getColumnNames(db, 'task_runs');
+    if (!runCols.has('events_sha256')) {
+      db.exec('ALTER TABLE task_runs ADD COLUMN events_sha256 TEXT;');
+    }
+    if (!runCols.has('is_ephemeral')) {
+      db.exec('ALTER TABLE task_runs ADD COLUMN is_ephemeral INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    const inboxCols = getColumnNames(db, 'bot_inbox');
+    if (!inboxCols.has('owner_conversation_id')) {
+      db.exec('ALTER TABLE bot_inbox ADD COLUMN owner_conversation_id TEXT;');
+    }
+
+    const ticketCols = getColumnNames(db, 'hook_tickets');
+    if (!ticketCols.has('expected_action') || !ticketCols.has('args_sha256')) {
+      db.exec('DROP TABLE IF EXISTS hook_tickets;');
+      db.exec(`
+        CREATE TABLE hook_tickets (
+          ticket_id TEXT PRIMARY KEY,
+          conversation_id TEXT NOT NULL,
+          tool_call_id TEXT NOT NULL UNIQUE,
+          expected_action TEXT NOT NULL,
+          target_resource_id TEXT,
+          args_sha256 TEXT NOT NULL,
+          origin TEXT NOT NULL DEFAULT 'user_request',
+          expires_at INTEGER NOT NULL,
+          consumed_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX idx_hook_tickets_expires ON hook_tickets(expires_at);
+      `);
+    }
+
+    if (needsTasksTableRebuild) {
+      db.exec(`
+        CREATE TABLE tasks_v3_new (
+          task_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+          mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
+          origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
+          caller_conversation_id TEXT,
+          idempotency_scope TEXT,
+          idempotency_key TEXT,
+          request_hash TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          cwd TEXT NOT NULL,
+          write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+          status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
+          error_message TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          finished_at INTEGER,
+          UNIQUE (idempotency_scope, idempotency_key)
+        );
+        INSERT INTO tasks_v3_new
+          (task_id, thread_id, mode, origin, caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at)
+        SELECT
+          task_id, thread_id, mode,
+          CASE
+            WHEN origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin') THEN origin
+            ELSE 'local_admin'
+          END,
+          caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at
+        FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_v3_new RENAME TO tasks;
+        CREATE INDEX idx_tasks_thread ON tasks(thread_id, created_at DESC);
+        CREATE INDEX idx_tasks_status ON tasks(status, updated_at DESC);
+      `);
+    }
+
+    // Deduplicate any legacy multiple ACTIVE provider_sessions before enforcing partial unique index
+    db.exec(`
+      UPDATE provider_sessions
+      SET status = 'ROTATED'
+      WHERE status = 'ACTIVE' AND rowid NOT IN (
+        SELECT MAX(rowid) FROM provider_sessions WHERE status = 'ACTIVE' GROUP BY thread_id, bot_slug
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_sessions_one_active
+        ON provider_sessions(thread_id, bot_slug) WHERE status = 'ACTIVE';
+      CREATE INDEX IF NOT EXISTS idx_bot_inbox_owner ON bot_inbox(owner_conversation_id, created_at DESC);
+    `);
+
+    if (prevVersion < 3) {
+      // P1-08: Recompute historical message trustworthiness strictly from task_runs.status = 'SUCCEEDED'!
+      db.exec(`
+        UPDATE thread_messages
+        SET is_trusted_result = CASE
+          WHEN role = 'user' THEN 1
+          WHEN role = 'bot' AND run_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM task_runs tr WHERE tr.run_id = thread_messages.run_id AND tr.status = 'SUCCEEDED'
+          ) THEN 1
+          ELSE 0
+        END;
+      `);
+
+      // Backfill owner_conversation_id on historical threads ONLY where unambiguous single caller_conversation_id exists
+      db.exec(`
+        UPDATE threads
+        SET owner_conversation_id = (
+          SELECT MIN(t.caller_conversation_id)
+          FROM tasks t
+          WHERE t.thread_id = threads.thread_id AND t.caller_conversation_id IS NOT NULL
+          GROUP BY t.thread_id
+          HAVING COUNT(DISTINCT t.caller_conversation_id) = 1
+        )
+        WHERE owner_conversation_id IS NULL;
+      `);
+
+      // Backfill owner_conversation_id on historical bot_inbox entries from linked tasks
+      db.exec(`
+        UPDATE bot_inbox
+        SET owner_conversation_id = (
+          SELECT t.caller_conversation_id FROM tasks t WHERE t.task_id = bot_inbox.task_id
+        )
+        WHERE owner_conversation_id IS NULL AND task_id IS NOT NULL;
+      `);
+    }
+
+    const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkViolations.length > 0) {
+      throw new Error(`Database migration foreign_key_check failed: ${JSON.stringify(fkViolations)}`);
+    }
+
+    db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
+    db.exec('COMMIT;');
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    if (needsTasksTableRebuild) {
+      try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+    }
+    throw err;
+  }
+
+  if (needsTasksTableRebuild) {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
 }

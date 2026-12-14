@@ -6,7 +6,6 @@ function extractAgentPodTarget(toolCall) {
   const name = toolCall?.name || '';
   const args = toolCall?.args || {};
 
-  // Case 1: Lazy-loaded MCP wrapper `call_mcp_tool`
   if (name === 'call_mcp_tool') {
     if (args?.ServerName !== 'agent-pod_hub') return null;
     return {
@@ -18,7 +17,6 @@ function extractAgentPodTarget(toolCall) {
     };
   }
 
-  // Case 2: Eager / direct namespaced MCP tool call
   const prefixes = ['mcp_agent-pod_hub_', 'agent-pod_hub_', 'agent-pod_hub/'];
   for (const p of prefixes) {
     if (name.startsWith(p)) {
@@ -34,44 +32,46 @@ function extractAgentPodTarget(toolCall) {
 }
 
 function classifyAgentPodAction(toolName, innerArgs) {
-  if (toolName === 'pod_agents' || toolName === 'pod_workbench') {
-    return { mutating: false };
+  if (toolName === 'pod_agents') {
+    return { requiresTicket: false };
+  }
+  if (toolName === 'pod_workbench') {
+    return { requiresTicket: true, expectedAction: 'workbench_overview', targetResourceId: null };
   }
   if (toolName === 'pod_submit') {
-    return { mutating: true, expectedAction: 'submit_task', targetResourceId: null };
+    return { requiresTicket: true, expectedAction: 'submit_task', targetResourceId: null };
   }
   if (toolName === 'pod_task') {
     const action = innerArgs?.action;
+    const taskId = innerArgs?.task_id ? String(innerArgs.task_id) : '';
     if (action === 'status' || action === 'result') {
-      return { mutating: false };
+      return { requiresTicket: true, expectedAction: 'read_task', targetResourceId: taskId };
     }
     if (action === 'followup') {
-      return {
-        mutating: true,
-        expectedAction: 'followup_task',
-        targetResourceId: innerArgs?.task_id ? String(innerArgs.task_id) : '',
-      };
+      return { requiresTicket: true, expectedAction: 'followup_task', targetResourceId: taskId };
     }
     if (action === 'cancel') {
-      return {
-        mutating: true,
-        expectedAction: 'cancel_task',
-        targetResourceId: innerArgs?.task_id ? String(innerArgs.task_id) : '',
-      };
+      return { requiresTicket: true, expectedAction: 'cancel_task', targetResourceId: taskId };
     }
     return { invalid: true, reason: `Unsupported pod_task action: ${String(action)}` };
   }
   if (toolName === 'pod_thread') {
     const action = innerArgs?.action;
-    if (action === 'list' || action === 'get') {
-      return { mutating: false };
+    if (action === 'list') {
+      return { requiresTicket: true, expectedAction: 'list_threads', targetResourceId: null };
+    }
+    if (action === 'get') {
+      return {
+        requiresTicket: true,
+        expectedAction: 'read_thread',
+        targetResourceId: innerArgs?.thread_id ? String(innerArgs.thread_id) : '',
+      };
     }
     if (action === 'create') {
-      return { mutating: true, expectedAction: 'create_thread', targetResourceId: null };
+      return { requiresTicket: true, expectedAction: 'create_thread', targetResourceId: null };
     }
     return { invalid: true, reason: `Unsupported pod_thread action: ${String(action)}` };
   }
-  // Default-deny any unrecognized or app-only tool invoked from model tool call
   return { invalid: true, reason: `Tool "${toolName}" is not permitted for direct LLM invocation` };
 }
 
@@ -104,7 +104,7 @@ if (classification.invalid) {
   process.exit(0);
 }
 
-if (!classification.mutating) {
+if (!classification.requiresTicket) {
   process.stdout.write(JSON.stringify({ decision: 'allow' }));
   process.exit(0);
 }
@@ -112,12 +112,11 @@ if (!classification.mutating) {
 const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '';
 const toolCallId = typeof payload.toolCall?.id === 'string' ? payload.toolCall.id.trim() : '';
 
-// Strict fail-closed requirement: never fabricate fallback IDs using Date.now()!
 if (!conversationId || !toolCallId) {
   process.stdout.write(
     JSON.stringify({
       decision: 'deny',
-      reason: 'Agent Pod requires trusted host conversationId and toolCall.id for mutating tool authorization.',
+      reason: 'Agent Pod requires trusted host conversationId and toolCall.id for authorization.',
     })
   );
   process.exit(0);
@@ -127,7 +126,7 @@ if (classification.targetResourceId !== null && !classification.targetResourceId
   process.stdout.write(
     JSON.stringify({
       decision: 'deny',
-      reason: `Agent Pod ${classification.expectedAction} requires a non-empty target task_id.`,
+      reason: `Agent Pod ${classification.expectedAction} requires a non-empty target resource ID.`,
     })
   );
   process.exit(0);
@@ -158,7 +157,11 @@ try {
     process.exit(0);
   }
 
-  const updatedInner = { ...target.innerArgs, _pod_ticket: ticketRes.ticket_id };
+  const updatedInner = {
+    ...target.innerArgs,
+    _pod_ticket: ticketRes.ticket_id,
+    _pod_tool_call_id: toolCallId,
+  };
   const overwrite = target.isWrapper
     ? { Arguments: updatedInner }
     : updatedInner;

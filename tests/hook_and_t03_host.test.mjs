@@ -46,10 +46,44 @@ function sendPlainAgentApi(convId, content) {
 }
 
 /**
- * Parses transcript.jsonl line-by-line from `startLineIndex` onward and separates
- * user-input lines from non-user (assistant/model) response lines so echoed prompt strings
- * can NEVER cause an ACK false positive!
+ * Extracts only assistant/model response text from a parsed transcript step,
+ * explicitly excluding user-input / request fields so prompt echoing can never produce a false positive.
  */
+function extractAssistantText(node, depth = 0) {
+  if (depth > 8 || node == null) return '';
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => extractAssistantText(item, depth + 1)).join('\n');
+  }
+  if (typeof node === 'object') {
+    const parts = [];
+    for (const [k, v] of Object.entries(node)) {
+      const kl = k.toLowerCase();
+      if (kl.includes('user_input') || kl.includes('userinput') || kl === 'prompt' || kl === 'request') {
+        continue;
+      }
+      if (
+        kl === 'response' ||
+        kl === 'text' ||
+        kl === 'content' ||
+        kl === 'message' ||
+        kl === 'output' ||
+        kl === 'assistant_response' ||
+        kl === 'planner_response' ||
+        kl === 'plannerresponse' ||
+        kl === 'notify_user' ||
+        kl === 'notifyuser' ||
+        kl === 'parts' ||
+        kl === 'items'
+      ) {
+        parts.push(extractAssistantText(v, depth + 1));
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
 function inspectTranscriptSinceLine(transcriptPath, startLineIndex, expectedComputedAnswer) {
   if (!existsSync(transcriptPath)) {
     return { totalLines: 0, newAssistantLines: 0, computedAnswerInAssistantStep: false };
@@ -73,7 +107,8 @@ function inspectTranscriptSinceLine(transcriptPath, startLineIndex, expectedComp
       Boolean(step?.userInput);
     if (!isUserStep) {
       newAssistantLines += 1;
-      if (raw.includes(expectedComputedAnswer)) {
+      const assistantText = extractAssistantText(step);
+      if (assistantText.includes(expectedComputedAnswer)) {
         computedAnswerInAssistantStep = true;
       }
     }
@@ -85,7 +120,7 @@ function inspectTranscriptSinceLine(transcriptPath, startLineIndex, expectedComp
   };
 }
 
-test('T02 & T03 (Phase 1.1): Non-echo computed-math verification of plain send-message on IDLE, RUNNING, and ARCHIVED conversations', async (t) => {
+test('T02 & T03 (Phase 1.2): Non-echo computed-math verification of plain send-message on IDLE, RUNNING, and ARCHIVED conversations', async (t) => {
   if (!LS_ADDR || !CSRF || !existsSync(AGENTAPI)) {
     t.skip('HOST_ENV_ABSENT: Requires active Antigravity Language Server environment to run empirical host probe');
     return;
@@ -98,13 +133,13 @@ test('T02 & T03 (Phase 1.1): Non-echo computed-math verification of plain send-m
   };
 
   try {
-    // 1. Create conversation with a multi-paragraph Turn 1 so we observe RUN_STATE_RUNNING
+    // 1. Create conversation with a multi-paragraph Turn 1 so we observe RUN_STATE_RUNNING reliably
     const createRes = await convRpc('CreateConversation', {
       projectId: PROJECT_ID,
       title: '[AgentPod-Test] T02/T03 Non-Echo Delivery Matrix',
       tags: ['agent-pod-autotest'],
       model: 'flash',
-      prompt: [{ text: 'Write a 140-word explanation of how Write-Ahead Logging works in SQLite. Call no tools.' }],
+      prompt: [{ text: 'Write a 200-word explanation of how Write-Ahead Logging and checkpointing work in SQLite. Call no tools.' }],
     });
     assert.equal(createRes.status, 200);
     convId = (createRes.data?.conversation || createRes.data)?.id;
@@ -113,28 +148,27 @@ test('T02 & T03 (Phase 1.1): Non-echo computed-math verification of plain send-m
     const transcriptPath = join(APP_DATA, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
 
     let confirmedBusy = false;
-    for (let i = 0; i < 35; i++) {
+    for (let i = 0; i < 40; i++) {
       const g = await convRpc('GetConversation', { conversationId: convId });
       const rs = (g.data?.conversation || g.data)?.state?.runState;
       if (rs === 'RUN_STATE_RUNNING') {
         confirmedBusy = true;
         break;
       }
-      await sleep(70);
+      await sleep(60);
     }
+    assert.equal(confirmedBusy, true, 'Must empirically observe RUN_STATE_RUNNING before executing T03 busy delivery probe');
 
     // Notice "437" NEVER appears anywhere in the sent prompt!
     const linesBeforeBusy = existsSync(transcriptPath)
       ? readFileSync(transcriptPath, 'utf8').split('\n').filter((l) => l.trim()).length
       : 0;
 
-    let busySendRes = null;
-    if (confirmedBusy) {
-      busySendRes = sendPlainAgentApi(
-        convId,
-        'Busy probe BUSY_P11: compute 19 multiplied by 23 and output the exact string ANS_BUSY_ followed immediately by that integer. Call no tools.'
-      );
-    }
+    const busySendRes = sendPlainAgentApi(
+      convId,
+      'Busy probe BUSY_P12: compute 19 multiplied by 23 and output the exact string ANS_BUSY_ followed immediately by that integer. Call no tools.'
+    );
+    assert.equal(busySendRes.code, 0);
 
     let settledAfterBusy = false;
     for (let i = 0; i < 160; i++) {
@@ -155,19 +189,16 @@ test('T02 & T03 (Phase 1.1): Non-echo computed-math verification of plain send-m
     const busyCheck = inspectTranscriptSinceLine(transcriptPath, linesBeforeBusy, 'ANS_BUSY_437');
     evidence.T03_busy_delivery = {
       confirmedRunningAtSendTime: confirmedBusy,
-      cliSendExitCode: busySendRes?.code ?? null,
-      computedAnswer437InAssistantStep: confirmedBusy ? busyCheck.computedAnswerInAssistantStep : 'NOT_CAPTURED_BUSY',
+      cliSendExitCode: busySendRes.code,
+      computedAnswer437InAssistantStep: busyCheck.computedAnswerInAssistantStep,
     };
-    if (confirmedBusy) {
-      assert.equal(busySendRes.code, 0);
-      assert.equal(busyCheck.computedAnswerInAssistantStep, true, 'Queued busy message must be evaluated by model to ANS_BUSY_437');
-    }
+    assert.equal(busyCheck.computedAnswerInAssistantStep, true, 'Queued busy message must be evaluated by model to ANS_BUSY_437');
 
     // 2. T02 Idle Wakeup: compute 17 * 29 = 493 ("493" NEVER appears in the prompt!)
     const linesBeforeIdle = busyCheck.totalLines;
     const idleSendRes = sendPlainAgentApi(
       convId,
-      'Idle probe IDLE_P11: compute 17 multiplied by 29 and output the exact string ANS_IDLE_ followed immediately by that integer. Call no tools.'
+      'Idle probe IDLE_P12: compute 17 multiplied by 29 and output the exact string ANS_IDLE_ followed immediately by that integer. Call no tools.'
     );
     assert.equal(idleSendRes.code, 0);
 
@@ -202,7 +233,7 @@ test('T02 & T03 (Phase 1.1): Non-echo computed-math verification of plain send-m
     const linesBeforeArch = idleCheck.totalLines;
     const archSendRes = sendPlainAgentApi(
       convId,
-      'Archived probe ARCH_P11: compute 13 multiplied by 31 and output the exact string ANS_ARCH_ followed immediately by that integer. Call no tools.'
+      'Archived probe ARCH_P12: compute 13 multiplied by 31 and output the exact string ANS_ARCH_ followed immediately by that integer. Call no tools.'
     );
     assert.equal(archSendRes.code, 0);
 

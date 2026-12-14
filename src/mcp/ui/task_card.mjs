@@ -43,16 +43,6 @@ export function renderTaskCardHtml() {
       line-height: 1.48;
       margin-top: 6px;
     }
-    button {
-      cursor: pointer;
-      border: 1px solid var(--color-border-primary, rgba(128,128,128,0.3));
-      background: var(--color-background-primary, #fff);
-      color: var(--color-text-primary, #222);
-      border-radius: 6px;
-      padding: 3px 8px;
-      font-size: 11.5px;
-    }
-    button:disabled { opacity: 0.5; cursor: default; }
   </style>
 </head>
 <body>
@@ -61,22 +51,25 @@ export function renderTaskCardHtml() {
       <span>Agent Pod · 任务执行进度</span>
       <span id="task-id" style="font-weight:400;opacity:0.68;font-family:monospace;"></span>
     </div>
-    <div style="display:flex;align-items:center;gap:6px;">
-      <span id="status-pill" class="pill st-RUNNING">初始化中</span>
-      <button id="cancel-btn" style="display:none;">取消任务</button>
-    </div>
+    <span id="status-pill" class="pill st-RUNNING">初始化中</span>
   </div>
   <div id="runs" class="runs">等待宿主传入任务结果...</div>
 
   <script>
     (function() {
       let initialized = false;
+      let trustedHostOrigin = null;
       let nextRpcId = 100;
       let currentTaskId = null;
-      let currentCancelToken = null;
+      let currentReadToken = null;
       let pollTimer = null;
       let inFlight = 0;
       const pending = new Map();
+
+      function postToHost(payload) {
+        const target = (trustedHostOrigin && trustedHostOrigin !== 'null') ? trustedHostOrigin : '*';
+        window.parent.postMessage(payload, target);
+      }
 
       function applyVars(vars) {
         if (!vars || typeof vars !== 'object') return;
@@ -91,9 +84,9 @@ export function renderTaskCardHtml() {
         const id = nextRpcId++;
         return new Promise((resolve) => {
           pending.set(id, (res) => { inFlight = Math.max(0, inFlight - 1); resolve(res); });
-          window.parent.postMessage({
+          postToHost({
             jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args }
-          }, '*');
+          });
           setTimeout(() => {
             if (pending.has(id)) {
               pending.delete(id);
@@ -109,15 +102,15 @@ export function renderTaskCardHtml() {
       function renderSnapshot(snap) {
         if (!snap || !snap.task_id) return;
         currentTaskId = snap.task_id;
-        currentCancelToken = snap.ui_cancel_token || null;
+        if (typeof snap.ui_read_token === 'string' && snap.ui_read_token) {
+          currentReadToken = snap.ui_read_token;
+        }
         document.getElementById('task-id').textContent = snap.task_id;
         const pill = document.getElementById('status-pill');
         pill.textContent = snap.status;
         pill.className = 'pill st-' + snap.status;
 
         const isRunning = snap.status === 'RUNNING' || snap.status === 'QUEUED';
-        const cancelBtn = document.getElementById('cancel-btn');
-        cancelBtn.style.display = (isRunning && currentCancelToken) ? 'inline-block' : 'none';
 
         const container = document.getElementById('runs');
         container.textContent = '';
@@ -145,11 +138,16 @@ export function renderTaskCardHtml() {
           container.appendChild(card);
         }
 
-        if (isRunning && !pollTimer) {
+        if (isRunning && currentReadToken && !pollTimer) {
           pollTimer = setInterval(async () => {
-            if (!currentTaskId) return;
-            const res = await callAppTool('pod_app_poll_task', { task_id: currentTaskId });
-            if (res && res.structuredContent) renderSnapshot(res.structuredContent);
+            if (!currentTaskId || !currentReadToken) return;
+            const res = await callAppTool('pod_app_poll_task', {
+              task_id: currentTaskId,
+              ui_read_token: currentReadToken,
+            });
+            if (res && res.structuredContent && !res.structuredContent.error) {
+              renderSnapshot(res.structuredContent);
+            }
           }, 1500);
         } else if (!isRunning && pollTimer) {
           clearInterval(pollTimer);
@@ -157,25 +155,16 @@ export function renderTaskCardHtml() {
         }
       }
 
-      document.getElementById('cancel-btn').addEventListener('click', async () => {
-        if (!currentTaskId || !currentCancelToken) return;
-        document.getElementById('cancel-btn').disabled = true;
-        const res = await callAppTool('pod_app_cancel_task', {
-          task_id: currentTaskId,
-          ui_cancel_token: currentCancelToken,
-        });
-        document.getElementById('cancel-btn').disabled = false;
-        if (res && res.structuredContent) renderSnapshot(res.structuredContent);
-      });
-
       window.addEventListener('message', (ev) => {
         if (ev.source !== window.parent) return;
+        if (trustedHostOrigin !== null && ev.origin !== trustedHostOrigin) return;
         const msg = ev.data;
         if (!msg || msg.jsonrpc !== '2.0') return;
         if (msg.id === 1 && msg.result && !initialized) {
           initialized = true;
+          trustedHostOrigin = ev.origin;
           if (msg.result.hostContext?.styles?.variables) applyVars(msg.result.hostContext.styles.variables);
-          window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
+          postToHost({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
           return;
         }
         if (msg.id && pending.has(msg.id)) {
@@ -199,7 +188,7 @@ export function renderTaskCardHtml() {
 
       window.parent.postMessage({
         jsonrpc: '2.0', id: 1, method: 'ui/initialize',
-        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodTaskCard', version: '0.1.1' }, appCapabilities: {} }
+        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodTaskCard', version: '0.1.2' }, appCapabilities: {} }
       }, '*');
     })();
   </script>

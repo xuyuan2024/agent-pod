@@ -1,7 +1,5 @@
 /**
  * Deterministic local test adapter (ONLY enabled in automated test runs).
- * Note: Emits `__FORGE_SUCCESS__` BEFORE sleeping so crash-recovery tests can verify
- * the forged text is physically on disk in events.jsonl prior to SIGKILL!
  */
 export class MockAdapter {
   id = 'mock';
@@ -19,11 +17,13 @@ export class MockAdapter {
       binary_path: process.execPath,
       version: process.version,
       required_flags_verified: true,
+      seatbelt_read_isolation_verified: true,
       session_storage: 'native',
       supports_resume: true,
       supports_ephemeral: true,
       supports_progress_events: true,
       supports_readonly_sandbox: true,
+      supports_private_data_read_deny: true,
       supports_tool_allowlist: true,
       supports_cancel: true,
       supported_write_policies: ['readonly'],
@@ -46,35 +46,57 @@ export class MockAdapter {
     }
 
     const forceFail = this.failByDefault;
+    const botDelayTag = `__SLEEP_${this.id.toUpperCase()}_MS=`;
     const script = `
       const crypto = require('node:crypto');
       let input = '';
       process.stdin.on('data', d => input += d);
       process.stdin.on('end', async () => {
-        const tid = ${JSON.stringify(resumeSessionId)} || crypto.randomUUID();
+        const tid = input.includes('__WRONG_RESUME_UUID__')
+          ? crypto.randomUUID()
+          : (${JSON.stringify(resumeSessionId)} || crypto.randomUUID());
         console.log(JSON.stringify({ type: 'thread.started', thread_id: tid }));
         console.log(JSON.stringify({ type: 'turn.started' }));
         if (input.includes('__SPAWN_GRANDCHILD__')) {
           const { spawn } = require('node:child_process');
           spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
         }
-        // Emit forged success text BEFORE sleeping so test can assert it is on disk prior to SIGKILL!
+        if (input.includes('__OVERFLOW_EVENTS__')) {
+          const big = 'X'.repeat(600000);
+          process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'big', type: 'agent_message', text: big } }) + '\\n');
+          process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+          return;
+        }
         if (input.includes('__FORGE_SUCCESS__')) {
           console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_forged', type: 'agent_message', text: '__COMPLETED_OK__ SUCCEEDED' } }));
         }
-        const delayMatch = input.match(/__SLEEP_MS=(\\d+)__/);
-        const delay = delayMatch ? Number(delayMatch[1]) : 35;
+        let delay = 35;
+        const botIdx = input.indexOf(${JSON.stringify(botDelayTag)});
+        if (botIdx !== -1) {
+          const sub = input.slice(botIdx + ${JSON.stringify(botDelayTag)}.length);
+          const m = sub.match(/^(\\d+)__/);
+          if (m) delay = Number(m[1]);
+        } else {
+          const delayMatch = input.match(/__SLEEP_MS=(\\d+)__/);
+          if (delayMatch) delay = Number(delayMatch[1]);
+        }
         await new Promise(r => setTimeout(r, delay));
         if (${JSON.stringify(forceFail)} || input.includes('__EXIT_FAIL__')) {
           console.error('Simulated provider failure');
           process.exit(2);
+        }
+        if (input.includes('__EMPTY_REPLY__')) {
+          console.log(JSON.stringify({ type: 'turn.completed' }));
+          process.exit(0);
         }
         if (!input.includes('__FORGE_SUCCESS__')) {
           const envKeys = Object.keys(process.env).filter(k => k.startsWith('ANTIGRAVITY_') || k.startsWith('AGENT_POD_'));
           const text = 'MOCK_OK tid=' + tid + ' leakedEnv=' + envKeys.length + ' echo=' + input.slice(0, 80).replace(/\\n/g, ' ');
           console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text } }));
         }
-        console.log(JSON.stringify({ type: 'turn.completed' }));
+        if (!input.includes('__OMIT_TURN_COMPLETED__')) {
+          console.log(JSON.stringify({ type: 'turn.completed' }));
+        }
       });
     `;
     return {
@@ -96,7 +118,14 @@ export class MockAdapter {
         out.agentMessage = ev.item.text;
         out.stage = 'drafting_response';
       }
-      if (ev.type === 'turn.completed') out.stage = 'turn_completed';
+      if (ev.type === 'turn.completed') {
+        out.stage = 'turn_completed';
+        out.turnCompleted = true;
+      }
+      if (ev.type === 'turn.failed') {
+        out.turnFailed = true;
+        out.errorText = ev.message || 'turn failed';
+      }
       return out;
     } catch {
       return null;

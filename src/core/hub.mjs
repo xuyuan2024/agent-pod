@@ -17,9 +17,10 @@ import {
   verifySecretConstantTime,
   canonicalJson,
   sha256Hex,
-  hmacSha256Hex,
   computeTicketArgsHash,
   verifySupervisorReceipt,
+  mintUiReadToken,
+  verifyUiReadToken,
 } from './crypto.mjs';
 import { CodexAdapter } from './adapters/codex.mjs';
 import { MockAdapter } from './adapters/mock.mjs';
@@ -28,12 +29,27 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR_SCRIPT = join(__dirname, 'supervisor.mjs');
 
 const MAX_SOCKET_FRAME_BYTES = 4 * 1024 * 1024;
+const MAX_EVENTS_READ_BYTES = 9 * 1024 * 1024; // Hard 9 MiB read ceiling (above supervisor 8 MiB cap)
+const MAX_CURSOR_REMAINDER_BYTES = 512 * 1024;
+const MAX_CURSOR_ERRORS = 20;
 const MAX_MEMBERS_PER_TASK = 6;
 const MAX_CONCURRENT_ACTIVE_RUNS = 8;
-const SNAPSHOT_PREVIEW_BYTE_BUDGET = 128 * 1024; // 128 KiB total across runs
-const THREAD_PAGE_BYTE_BUDGET = 128 * 1024; // 128 KiB total across thread messages
+const SNAPSHOT_PREVIEW_BYTE_BUDGET = 128 * 1024;
+const THREAD_PAGE_BYTE_BUDGET = 128 * 1024;
+
 const TERMINAL_TASK_STATES = new Set(['SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
 const TERMINAL_RUN_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
+
+const VALID_TICKET_ACTIONS = new Set([
+  'submit_task',
+  'followup_task',
+  'cancel_task',
+  'create_thread',
+  'read_task',
+  'list_threads',
+  'read_thread',
+  'workbench_overview',
+]);
 
 function isPidAlive(pid) {
   if (!pid || pid <= 0) return false;
@@ -68,34 +84,59 @@ function getProcessPsField(pid, field) {
   }
 }
 
+/**
+ * Fail-closed supervisor identity verification:
+ * Requires exact `--attempt-id=<attemptId>` in command line AND matching `lstart` whenever expectedLstart is recorded.
+ */
 function isVerifiedSupervisorProcess(pid, attemptId, expectedLstart = null) {
-  if (!isPidAlive(pid) || pid === process.pid) return false;
+  if (!pid || pid <= 1 || pid === process.pid || !attemptId) return false;
+  if (!isPidAlive(pid)) return false;
   const cmdline = getProcessPsField(pid, 'command');
-  if (!cmdline || !cmdline.includes('supervisor.mjs')) return false;
-  if (attemptId && !cmdline.includes(`--attempt-id=${attemptId}`)) return false;
-  if (expectedLstart) {
-    const actualLstart = getProcessPsField(pid, 'lstart');
-    if (actualLstart && actualLstart !== expectedLstart) return false;
+  if (!cmdline || !cmdline.includes('supervisor.mjs') || !cmdline.includes(`--attempt-id=${attemptId}`)) {
+    return false;
   }
+  const actualLstart = getProcessPsField(pid, 'lstart');
+  if (!actualLstart) return false;
+  if (expectedLstart && actualLstart !== expectedLstart) return false;
   return true;
 }
 
+/**
+ * Fail-closed worker process-group verification:
+ * Refuses to signal any PGID unless `expectedWorkerLstart` was recorded by supervisor meta.json.
+ * If PGID leader is alive, its `lstart` MUST exist and equal `expectedWorkerLstart`.
+ * If PGID leader exited leaving orphan descendants, POSIX prevents PID recycling of `pgid` while the group lives;
+ * we additionally verify group membership via `ps -g` and ensure Hub's own PGID is never targeted.
+ */
 function isVerifiedWorkerPgid(pgid, expectedWorkerLstart = null) {
-  if (!pgid || pgid <= 1 || pgid === process.pid) return false;
+  if (!pgid || pgid <= 1 || pgid === process.pid || !expectedWorkerLstart) return false;
   if (!isPgidAlive(pgid)) return false;
+
   if (isPidAlive(pgid)) {
-    if (expectedWorkerLstart) {
-      const actualLstart = getProcessPsField(pgid, 'lstart');
-      if (actualLstart && actualLstart !== expectedWorkerLstart) {
-        return false;
-      }
+    const actualLstart = getProcessPsField(pgid, 'lstart');
+    if (!actualLstart || actualLstart !== expectedWorkerLstart) {
+      return false;
     }
     return true;
   }
-  // If PGID leader exited while PGID is still alive, POSIX guarantees the PGID number cannot be recycled
-  // as a new PID until all orphan descendants in that process group exit. Require expectedWorkerLstart
-  // (or confirmed positive pgid recorded by supervisor meta.json) before signalling -pgid.
-  return Boolean(expectedWorkerLstart);
+
+  try {
+    const groupOut = execFileSync('/bin/ps', ['-g', String(pgid), '-o', 'pid=,pgid='], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!groupOut) return false;
+    const rows = groupOut
+      .split('\n')
+      .map((l) => l.trim().split(/\s+/).map(Number))
+      .filter((pair) => pair.length === 2 && pair[1] === pgid);
+    if (rows.length === 0) return false;
+    if (rows.some(([memberPid]) => memberPid === process.pid || memberPid <= 1)) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function fenceWorkerProcesses({
@@ -105,12 +146,8 @@ async function fenceWorkerProcesses({
   workerLstart = null,
   attemptId = null,
 }) {
-  const canKillSup = Boolean(
-    supervisorPid && isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart)
-  );
-  const canKillPgid = Boolean(
-    workerPgid && isVerifiedWorkerPgid(workerPgid, workerLstart)
-  );
+  const canKillSup = isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart);
+  const canKillPgid = isVerifiedWorkerPgid(workerPgid, workerLstart);
 
   if (canKillPgid) {
     try { process.kill(-workerPgid, 'SIGTERM'); } catch {}
@@ -122,7 +159,7 @@ async function fenceWorkerProcesses({
 
   const deadline = Date.now() + 1500;
   while (Date.now() < deadline) {
-    const pgAlive = canKillPgid ? isPgidAlive(workerPgid) : false;
+    const pgAlive = canKillPgid ? isVerifiedWorkerPgid(workerPgid, workerLstart) : false;
     const supAlive = canKillSup ? isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart) : false;
     if (!pgAlive && !supAlive) return;
     await new Promise((r) => setTimeout(r, 75));
@@ -144,39 +181,18 @@ export function truncateUtf8ByBytes(text, maxBytes) {
   }
   const buf = Buffer.from(str, 'utf8');
   let end = maxBytes;
-  // Back up over UTF-8 continuation bytes (10xxxxxx) so we never emit U+FFFD replacement chars
   while (end > 0 && (buf[end] & 0xc0) === 0x80) {
     end -= 1;
   }
   return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
 }
 
-function computeFileDigest(filePath) {
-  const hasher = createHash('sha256');
-  const fd = openSync(filePath, 'r');
-  let totalBytes = 0;
-  try {
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    while (true) {
-      const n = readSync(fd, buf, 0, buf.length, null);
-      if (n <= 0) break;
-      hasher.update(buf.subarray(0, n));
-      totalBytes += n;
-    }
-  } finally {
-    closeSync(fd);
-  }
-  return { sha256: hasher.digest('hex'), bytes: totalBytes };
-}
-
 export class AgentPodHub {
   constructor({
     dataDir,
     enableTestMock = process.env.AGENT_POD_ENABLE_TEST_MOCK === '1',
-    requireHookTicket = process.env.AGENT_POD_REQUIRE_TICKET !== '0',
   } = {}) {
     this.paths = resolveDataPaths(dataDir);
-    this.requireHookTicket = requireHookTicket;
     this.lock = new ExclusiveHubLock(this.paths.lockDbPath);
     this.db = null;
     this.server = null;
@@ -188,9 +204,10 @@ export class AgentPodHub {
     this.uiCapKey = null;
 
     this.adapters = new Map();
-    this.adapters.set('codex', new CodexAdapter());
+    this.adapters.set('codex', new CodexAdapter({ dataRoot: this.paths.dataRoot }));
     if (enableTestMock) {
-      this.adapters.set('mock', new MockAdapter());
+      this.adapters.set('mock', new MockAdapter({ idOverride: 'mock' }));
+      this.adapters.set('mock2', new MockAdapter({ idOverride: 'mock2' }));
       this.adapters.set('mock_fail', new MockAdapter({ failByDefault: true, idOverride: 'mock_fail' }));
     }
 
@@ -215,7 +232,7 @@ export class AgentPodHub {
       this.builtinBots.set('@mock2', {
         slug: '@mock2',
         name: 'Mock Advisor 2',
-        provider: 'mock',
+        provider: 'mock2',
         soul: 'Deterministic second mock advisor.',
       });
       this.builtinBots.set('@mock_fail', {
@@ -231,12 +248,12 @@ export class AgentPodHub {
     this.activeProviderSessions = new Set(); // `${provider}:${uuid}`
     this.activeThreadBotTurns = new Set(); // `${threadId}::${botSlug}`
     this.eventCursors = new Map(); // run_id -> incremental byte cursor
+    this.pendingFailedRuns = new Map(); // run_id -> retryable failure spec if DB encountered transient error
     this.systemDeliveryConversations = new Map(); // convId -> expiresAtMs
     this.progressPoller = null;
   }
 
   async start() {
-    // 1. MUST acquire OS-level exclusive fcntl lock FIRST before touching socket, secrets, or DB!
     const lockRes = this.lock.tryAcquire();
     if (!lockRes.acquired) {
       const err = new Error(`Hub singleton lock denied: ${lockRes.reason}`);
@@ -244,7 +261,6 @@ export class AgentPodHub {
       throw err;
     }
 
-    // Remove legacy single hub.token if upgrading from v0.1 Phase 1
     const legacyTokenPath = join(this.paths.runtimeDir, 'hub.token');
     if (existsSync(legacyTokenPath)) {
       try { unlinkSync(legacyTokenPath); } catch {}
@@ -258,10 +274,8 @@ export class AgentPodHub {
 
     this.db = openStateDb(this.paths.dbPath);
 
-    // 2. Recover any residual QUEUED / SPAWNING / RUNNING / RECOVERING tasks before accepting traffic
     await this.recoverInFlightTasks();
 
-    // 3. Bind authenticated Unix Domain Socket with 0600 permissions
     if (existsSync(this.paths.socketPath)) {
       try { unlinkSync(this.paths.socketPath); } catch {}
     }
@@ -288,6 +302,7 @@ export class AgentPodHub {
 
     this.progressPoller = setInterval(() => {
       try { this.#syncActiveRunEvents(); } catch {}
+      try { this.#flushPendingFailedRuns(); } catch {}
     }, 350);
     this.progressPoller.unref?.();
 
@@ -331,59 +346,146 @@ export class AgentPodHub {
     }
   }
 
-  #verifyReceiptAndEvents({ receiptPath, eventsPath, taskId, runId, attemptId }) {
-    if (!receiptPath || !existsSync(receiptPath)) {
-      return { validReceipt: null, integrityOk: false, actualSha: null, integrityError: 'Missing receipt' };
+  /**
+   * Single-read artifact verification & parsing:
+   * Reads `eventsPath` into memory ONCE (bounded by MAX_EVENTS_READ_BYTES), computes SHA-256 over
+   * that exact buffer, compares against HMAC-verified receipt, and extracts events from that exact buffer.
+   * Eliminates any TOCTOU gap between digest check and result extraction!
+   */
+  #verifyAndParseRunArtifacts({ providerId, receiptPath, eventsPath, taskId, runId, attemptId }) {
+    const emptyParsed = {
+      providerSessionId: null,
+      lastMessage: null,
+      stage: null,
+      toolCalls: 0,
+      sawTurnCompleted: false,
+      sawTurnFailed: false,
+      errors: [],
+    };
+
+    // Bounded single read of eventsPath
+    let eventsBuf = null;
+    let eventsReadError = null;
+    if (eventsPath && existsSync(eventsPath)) {
+      let fd = null;
+      try {
+        fd = openSync(eventsPath, 'r');
+        const st = fstatSync(fd);
+        if (st.size > MAX_EVENTS_READ_BYTES) {
+          eventsReadError = `Events file size ${st.size} exceeds ${MAX_EVENTS_READ_BYTES} bytes ceiling`;
+        } else {
+          eventsBuf = Buffer.allocUnsafe(st.size);
+          let off = 0;
+          while (off < st.size) {
+            const n = readSync(fd, eventsBuf, off, st.size - off, off);
+            if (n <= 0) break;
+            off += n;
+          }
+          eventsBuf = eventsBuf.subarray(0, off);
+        }
+      } catch (err) {
+        eventsReadError = String(err?.message || err);
+      } finally {
+        if (fd !== null) {
+          try { closeSync(fd); } catch {}
+        }
+      }
     }
+
+    const parsed = { ...emptyParsed, errors: [] };
+    const adapter = this.adapters.get(providerId);
+    if (adapter && eventsBuf && eventsBuf.length > 0) {
+      const content = eventsBuf.toString('utf8');
+      for (const line of content.split('\n')) {
+        if (!line.trim()) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { continue; }
+        const ev = adapter.parseEventLine(row.raw);
+        if (!ev) continue;
+        if (ev.providerSessionId) parsed.providerSessionId = ev.providerSessionId;
+        if (ev.stage) parsed.stage = ev.stage;
+        if (ev.isToolCall) parsed.toolCalls += 1;
+        if (typeof ev.agentMessage === 'string') parsed.lastMessage = ev.agentMessage;
+        if (ev.turnCompleted) parsed.sawTurnCompleted = true;
+        if (ev.turnFailed) parsed.sawTurnFailed = true;
+        if (ev.errorText && parsed.errors.length < MAX_CURSOR_ERRORS) {
+          parsed.errors.push(String(ev.errorText).slice(0, 400));
+        }
+      }
+    }
+
+    if (!receiptPath || !existsSync(receiptPath)) {
+      return { validReceipt: null, integrityOk: false, actualSha: null, integrityError: 'Missing receipt', parsed };
+    }
+
     let candidate;
     try {
       candidate = JSON.parse(readFileSync(receiptPath, 'utf8'));
     } catch {
-      return { validReceipt: null, integrityOk: false, actualSha: null, integrityError: 'Malformed receipt JSON' };
+      return { validReceipt: null, integrityOk: false, actualSha: null, integrityError: 'Malformed receipt JSON', parsed };
     }
+
     if (
       !verifySupervisorReceipt(this.receiptKey, candidate) ||
       candidate.task_id !== taskId ||
       candidate.run_id !== runId ||
       candidate.attempt_id !== attemptId
     ) {
-      return { validReceipt: null, integrityOk: false, actualSha: null, integrityError: 'Invalid receipt HMAC or identity mismatch' };
+      return {
+        validReceipt: null,
+        integrityOk: false,
+        actualSha: null,
+        integrityError: 'Invalid receipt HMAC or identity mismatch',
+        parsed,
+      };
     }
+
+    if (candidate.events_overflow) {
+      return {
+        validReceipt: candidate,
+        integrityOk: false,
+        actualSha: null,
+        integrityError: candidate.events_write_error || 'Events stream overflowed 8 MiB hard cap',
+        parsed,
+      };
+    }
+
     if (candidate.events_write_error) {
       return {
         validReceipt: candidate,
         integrityOk: false,
         actualSha: null,
         integrityError: `Supervisor reported events write failure: ${candidate.events_write_error}`,
+        parsed,
       };
     }
-    if (!eventsPath || !existsSync(eventsPath) || typeof candidate.events_sha256 !== 'string') {
+
+    if (eventsReadError || !eventsBuf || typeof candidate.events_sha256 !== 'string') {
       return {
         validReceipt: candidate,
         integrityOk: false,
         actualSha: null,
-        integrityError: 'Events file or signed events_sha256 missing',
+        integrityError: eventsReadError || 'Events file or signed events_sha256 missing',
+        parsed,
       };
     }
-    try {
-      const { sha256, bytes } = computeFileDigest(eventsPath);
-      if (sha256 !== candidate.events_sha256 || (typeof candidate.events_bytes === 'number' && bytes !== candidate.events_bytes)) {
-        return {
-          validReceipt: candidate,
-          integrityOk: false,
-          actualSha: sha256,
-          integrityError: `Events SHA-256/byte mismatch (expected ${candidate.events_sha256}/${candidate.events_bytes}, got ${sha256}/${bytes})`,
-        };
-      }
-      return { validReceipt: candidate, integrityOk: true, actualSha: sha256, integrityError: null };
-    } catch (err) {
+
+    const actualSha = createHash('sha256').update(eventsBuf).digest('hex');
+    const actualBytes = eventsBuf.length;
+    if (
+      actualSha !== candidate.events_sha256 ||
+      (typeof candidate.events_bytes === 'number' && actualBytes !== candidate.events_bytes)
+    ) {
       return {
         validReceipt: candidate,
         integrityOk: false,
-        actualSha: null,
-        integrityError: `Failed reading events file for digest check: ${err?.message || err}`,
+        actualSha,
+        integrityError: `Events SHA-256/byte mismatch (expected ${candidate.events_sha256}/${candidate.events_bytes}, got ${actualSha}/${actualBytes})`,
+        parsed,
       };
     }
+
+    return { validReceipt: candidate, integrityOk: true, actualSha, integrityError: null, parsed };
   }
 
   async recoverInFlightTasks() {
@@ -391,9 +493,7 @@ export class AgentPodHub {
       .prepare("SELECT * FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
       .all();
 
-    const affectedTasks = new Set();
     for (const run of residuals) {
-      affectedTasks.add(run.task_id);
       this.db
         .prepare("UPDATE task_runs SET status = 'RECOVERING', stage = 'recovering', updated_at = ? WHERE run_id = ? AND attempt_id = ?")
         .run(Date.now(), run.run_id, run.attempt_id);
@@ -404,11 +504,10 @@ export class AgentPodHub {
       const pgid = run.worker_pgid || meta?.worker_pgid || null;
       const workerLstart = meta?.worker_lstart || null;
 
-      const wasStillRunningAtBoot =
-        Boolean(supPid && isVerifiedSupervisorProcess(supPid, run.attempt_id, supLstart)) ||
-        Boolean(pgid && isVerifiedWorkerPgid(pgid, workerLstart));
+      const verifiedSupAlive = isVerifiedSupervisorProcess(supPid, run.attempt_id, supLstart);
+      const verifiedPgidAlive = isVerifiedWorkerPgid(pgid, workerLstart);
+      const wasStillRunningAtBoot = verifiedSupAlive || verifiedPgidAlive;
 
-      // Fence any surviving verified orphan processes FIRST!
       await fenceWorkerProcesses({
         supervisorPid: supPid,
         supervisorLstart: supLstart,
@@ -417,23 +516,22 @@ export class AgentPodHub {
         attemptId: run.attempt_id,
       });
 
-      const parsed = this.#parseFullEventsFile(run.provider, run.events_path);
-      const check = !wasStillRunningAtBoot
-        ? this.#verifyReceiptAndEvents({
-            receiptPath: run.receipt_path,
-            eventsPath: run.events_path,
-            taskId: run.task_id,
-            runId: run.run_id,
-            attemptId: run.attempt_id,
-          })
-        : { validReceipt: null, integrityOk: false, actualSha: null };
+      const verified = this.#verifyAndParseRunArtifacts({
+        providerId: run.provider,
+        receiptPath: run.receipt_path,
+        eventsPath: run.events_path,
+        taskId: run.task_id,
+        runId: run.run_id,
+        attemptId: run.attempt_id,
+      });
 
       this.#commitRunTerminalAndParent({
         taskId: run.task_id,
         runId: run.run_id,
         attemptId: run.attempt_id,
-        parsed,
-        check,
+        verified: wasStillRunningAtBoot
+          ? { ...verified, validReceipt: null, integrityOk: false }
+          : verified,
         supervisorPid: supPid,
         workerPgid: pgid,
         forcedInterruptReason: wasStillRunningAtBoot
@@ -456,28 +554,6 @@ export class AgentPodHub {
         throw err;
       }
     }
-  }
-
-  #parseFullEventsFile(providerId, eventsPath) {
-    const adapter = this.adapters.get(providerId);
-    const summary = { providerSessionId: null, lastMessage: null, stage: null, toolCalls: 0, errors: [] };
-    if (!adapter || !eventsPath || !existsSync(eventsPath)) return summary;
-    try {
-      const content = readFileSync(eventsPath, 'utf8');
-      for (const line of content.split('\n')) {
-        if (!line.trim()) continue;
-        let row;
-        try { row = JSON.parse(line); } catch { continue; }
-        const ev = adapter.parseEventLine(row.raw);
-        if (!ev) continue;
-        if (ev.providerSessionId) summary.providerSessionId = ev.providerSessionId;
-        if (ev.stage) summary.stage = ev.stage;
-        if (ev.isToolCall) summary.toolCalls += 1;
-        if (typeof ev.agentMessage === 'string') summary.lastMessage = ev.agentMessage;
-        if (ev.errorText) summary.errors.push(ev.errorText);
-      }
-    } catch {}
-    return summary;
   }
 
   #readEventsIncremental(runId, attemptId, providerId, eventsPath) {
@@ -511,7 +587,10 @@ export class AgentPodHub {
           cursor.byteOffset += n;
           const text = cursor.remainder + cursor.decoder.write(buf.subarray(0, n));
           const lines = text.split('\n');
-          cursor.remainder = lines.pop() ?? '';
+          const rem = lines.pop() ?? '';
+          cursor.remainder = Buffer.byteLength(rem, 'utf8') > MAX_CURSOR_REMAINDER_BYTES
+            ? truncateUtf8ByBytes(rem, MAX_CURSOR_REMAINDER_BYTES).text
+            : rem;
           for (const line of lines) {
             if (!line.trim()) continue;
             let row;
@@ -522,7 +601,9 @@ export class AgentPodHub {
             if (ev.stage) cursor.stage = ev.stage;
             if (ev.isToolCall) cursor.toolCalls += 1;
             if (typeof ev.agentMessage === 'string') cursor.lastMessage = ev.agentMessage;
-            if (ev.errorText) cursor.errors.push(ev.errorText);
+            if (ev.errorText && cursor.errors.length < MAX_CURSOR_ERRORS) {
+              cursor.errors.push(String(ev.errorText).slice(0, 400));
+            }
           }
         }
       }
@@ -575,23 +656,44 @@ export class AgentPodHub {
     }
   }
 
+  #flushPendingFailedRuns() {
+    if (!this.db || this.pendingFailedRuns.size === 0) return;
+    for (const [runId, spec] of [...this.pendingFailedRuns.entries()]) {
+      try {
+        this.#applyStartupFailureInDb(spec);
+        this.pendingFailedRuns.delete(runId);
+      } catch {}
+    }
+  }
+
   #commitRunTerminalAndParent({
     taskId,
     runId,
     attemptId,
-    parsed,
-    check,
+    verified,
     supervisorPid = null,
     workerPgid = null,
     forcedInterruptReason = null,
   }) {
     if (!this.db) return null;
+    const runMetaRow = this.db
+      .prepare(`
+        SELECT tr.run_id, tr.attempt_id, tr.bot_slug, tr.provider, tr.is_ephemeral, tr.resumed_from_session_id,
+               t.thread_id, t.mode
+        FROM task_runs tr
+        JOIN tasks t ON t.task_id = tr.task_id
+        WHERE tr.run_id = ? AND tr.attempt_id = ?
+      `)
+      .get(runId, attemptId);
+    if (!runMetaRow) return null;
+
     const now = Date.now();
-    const { validReceipt, integrityOk, actualSha, integrityError } = check;
+    const { validReceipt, integrityOk, actualSha, integrityError, parsed } = verified;
 
     let finalStatus;
     let errMsg = null;
     let trustedSessionId = null;
+    let finalResultText = typeof parsed.lastMessage === 'string' ? parsed.lastMessage : null;
 
     if (forcedInterruptReason || !validReceipt) {
       finalStatus = 'INTERRUPTED';
@@ -602,6 +704,9 @@ export class AgentPodHub {
     } else if (validReceipt.timed_out) {
       finalStatus = 'FAILED';
       errMsg = 'Execution timed out';
+    } else if (validReceipt.events_overflow) {
+      finalStatus = 'FAILED';
+      errMsg = validReceipt.events_write_error || 'Events output exceeded 8 MiB hard cap';
     } else if (validReceipt.spawn_error || validReceipt.exit_code !== 0) {
       finalStatus = 'FAILED';
       const detail = validReceipt.spawn_error || validReceipt.stderr_tail || (parsed.errors || []).join('; ') || '';
@@ -609,6 +714,21 @@ export class AgentPodHub {
     } else if (!integrityOk) {
       finalStatus = 'INTERRUPTED';
       errMsg = `Untrusted completion rejected: ${integrityError || 'events digest mismatch'}`;
+    } else if (parsed.sawTurnFailed || !parsed.sawTurnCompleted) {
+      finalStatus = 'FAILED';
+      errMsg = 'Provider exited 0 without a valid turn.completed event';
+    } else if (!finalResultText || !finalResultText.trim()) {
+      finalStatus = 'FAILED';
+      errMsg = 'Provider completed turn with empty final response';
+    } else if (!runMetaRow.is_ephemeral && !parsed.providerSessionId) {
+      finalStatus = 'FAILED';
+      errMsg = 'Stateful run completed without a valid provider_session_id UUID';
+    } else if (
+      runMetaRow.resumed_from_session_id &&
+      parsed.providerSessionId !== runMetaRow.resumed_from_session_id
+    ) {
+      finalStatus = 'FAILED';
+      errMsg = `Session resume UUID mismatch: expected ${runMetaRow.resumed_from_session_id}, got ${parsed.providerSessionId}`;
     } else {
       finalStatus = 'SUCCEEDED';
       trustedSessionId = parsed.providerSessionId || null;
@@ -617,15 +737,20 @@ export class AgentPodHub {
     let parentStatus = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      this.db
+      // Never COALESCE unverified incremental values into a SUCCEEDED run!
+      const persistedSessionId = finalStatus === 'SUCCEEDED'
+        ? trustedSessionId
+        : (runMetaRow.resumed_from_session_id || null);
+
+      const runUpd = this.db
         .prepare(`
           UPDATE task_runs
           SET status = ?, stage = ?,
               supervisor_pid = COALESCE(?, supervisor_pid),
               worker_pgid = COALESCE(?, worker_pgid),
-              provider_session_id = CASE WHEN ? = 'SUCCEEDED' THEN COALESCE(?, provider_session_id) ELSE provider_session_id END,
+              provider_session_id = ?,
               events_sha256 = ?,
-              result_text = COALESCE(?, result_text),
+              result_text = ?,
               error_message = ?,
               tool_call_count = ?,
               updated_at = ?,
@@ -637,10 +762,9 @@ export class AgentPodHub {
           finalStatus.toLowerCase(),
           supervisorPid || validReceipt?.supervisor_pid || null,
           workerPgid || validReceipt?.worker_pgid || null,
-          finalStatus,
-          trustedSessionId,
+          persistedSessionId,
           actualSha || null,
-          parsed.lastMessage || null,
+          finalResultText,
           errMsg,
           parsed.toolCalls || 0,
           now,
@@ -648,6 +772,30 @@ export class AgentPodHub {
           runId,
           attemptId
         );
+
+      // P1-03: Bind Provider Session & insert trusted Thread message IMMEDIATELY when THIS member finishes
+      // (before releasing this member's turn mutex!), preventing multi-member stateful session splits!
+      if (runUpd.changes === 1 && finalStatus === 'SUCCEEDED') {
+        if (trustedSessionId && runMetaRow.mode !== 'independent') {
+          this.#bindProviderSession({
+            threadId: runMetaRow.thread_id,
+            botSlug: runMetaRow.bot_slug,
+            provider: runMetaRow.provider,
+            providerSessionId: trustedSessionId,
+            now,
+          });
+        }
+        if (finalResultText) {
+          this.db
+            .prepare(`
+              INSERT OR IGNORE INTO thread_messages
+                (message_id, thread_id, task_id, run_id, role, author_slug, content, is_trusted_result, created_at)
+              VALUES (?, ?, ?, ?, 'bot', ?, ?, 1, ?)
+            `)
+            .run(`msg_${runId}`, runMetaRow.thread_id, taskId, runId, runMetaRow.bot_slug, finalResultText, now);
+        }
+        this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, runMetaRow.thread_id);
+      }
 
       parentStatus = this.#recomputeParentTaskStatusInTx(taskId, now);
       this.db.exec('COMMIT;');
@@ -664,7 +812,6 @@ export class AgentPodHub {
     const task = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
     if (!task) return null;
 
-    // One-time terminal transition invariant: if parent task is already terminal, NEVER re-apply side effects!
     if (TERMINAL_TASK_STATES.has(task.status)) {
       return task.status;
     }
@@ -700,33 +847,6 @@ export class AgentPodHub {
       .run(nextStatus, now, now, taskId);
 
     if (upd.changes === 1) {
-      // Apply terminal business side effects AT MOST ONCE!
-      for (const r of runs) {
-        if (r.status === 'SUCCEEDED') {
-          if (r.provider_session_id && task.mode !== 'independent') {
-            this.#bindProviderSession({
-              threadId: task.thread_id,
-              botSlug: r.bot_slug,
-              provider: r.provider,
-              providerSessionId: r.provider_session_id,
-              now,
-            });
-          }
-          if (r.result_text) {
-            this.db
-              .prepare(`
-                INSERT OR IGNORE INTO thread_messages
-                  (message_id, thread_id, task_id, run_id, role, author_slug, content, is_trusted_result, created_at)
-                VALUES (?, ?, ?, ?, 'bot', ?, ?, 1, ?)
-              `)
-              .run(`msg_${r.run_id}`, task.thread_id, task.task_id, r.run_id, r.bot_slug, r.result_text, now);
-          }
-        }
-      }
-
-      this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, task.thread_id);
-
-      // Durable transactional outbox (auto-wakeup OFF by default -> inbox_only)
       this.db
         .prepare(`
           INSERT OR IGNORE INTO delivery_outbox
@@ -743,7 +863,6 @@ export class AgentPodHub {
           now
         );
 
-      // Authoritative Bot Inbox entry so Workbench and Phase 2 Inbox API immediately reflect outcomes
       const primaryBot = runs[0]?.bot_slug || '@codex';
       const firstPreview = (runs.find((r) => r.status === 'SUCCEEDED')?.result_text || runs[0]?.error_message || nextStatus)
         .replace(/\s+/g, ' ')
@@ -752,18 +871,18 @@ export class AgentPodHub {
       this.db
         .prepare(`
           INSERT OR IGNORE INTO bot_inbox
-            (inbox_id, bot_slug, task_id, thread_id, severity, unread, title, summary, detail_markdown, created_at)
-          VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            (inbox_id, bot_slug, owner_conversation_id, task_id, thread_id, severity, unread, title, summary, detail_markdown, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, '', ?)
         `)
         .run(
           `ibx_${task.task_id}`,
           primaryBot,
+          task.caller_conversation_id || null,
           task.task_id,
           task.thread_id,
           severity,
           `[${nextStatus}] ${task.prompt.replace(/\s+/g, ' ').slice(0, 72)}`,
           firstPreview,
-          '',
           now
         );
     }
@@ -811,10 +930,6 @@ export class AgentPodHub {
       .run(`ps_${randomUUID().slice(0, 12)}`, threadId, botSlug, provider, providerSessionId, now, now);
   }
 
-  #computeUiCancelToken(taskId) {
-    return hmacSha256Hex(this.uiCapKey, { purpose: 'ui_cancel_task', task_id: taskId });
-  }
-
   // --- Ticket & Role Authorization ---
 
   mintHookTicket({
@@ -830,7 +945,7 @@ export class AgentPodHub {
     if (!tool_call_id || typeof tool_call_id !== 'string') {
       throw Object.assign(new Error('mintHookTicket requires non-empty host tool_call_id'), { code: 'INVALID_HOOK_REQUEST' });
     }
-    if (!['submit_task', 'followup_task', 'cancel_task', 'create_thread'].includes(expected_action)) {
+    if (!VALID_TICKET_ACTIONS.has(expected_action)) {
       throw Object.assign(new Error(`Unsupported expected_action: ${expected_action}`), { code: 'INVALID_HOOK_REQUEST' });
     }
     if (!args_sha256 || typeof args_sha256 !== 'string' || args_sha256.length !== 64) {
@@ -838,11 +953,11 @@ export class AgentPodHub {
     }
 
     const now = Date.now();
-    // Opportunistic GC of stale tickets older than 1 hour (keeps recently-expired tickets for accurate EXPIRED_HOOK_TICKET diagnostics)
     this.db.prepare('DELETE FROM hook_tickets WHERE expires_at < ?').run(now - 3600_000);
 
+    const isMutatingAction = ['submit_task', 'followup_task', 'cancel_task', 'create_thread'].includes(expected_action);
     const deliveryExpiry = this.systemDeliveryConversations.get(conversation_id);
-    if (deliveryExpiry && deliveryExpiry > now) {
+    if (isMutatingAction && deliveryExpiry && deliveryExpiry > now) {
       return {
         allow: false,
         reason: `Blocked re-entrant dispatch from system_delivery turn in conversation ${conversation_id}`,
@@ -880,10 +995,10 @@ export class AgentPodHub {
     return { ok: true };
   }
 
-  #consumeHookTicket({ ticketId, expectedAction, targetResourceId = null, rawParams }) {
+  #consumeHookTicket({ ticketId, toolCallId, expectedAction, targetResourceId = null, rawParams }) {
     if (!ticketId || typeof ticketId !== 'string') {
       throw Object.assign(
-        new Error('MISSING_HOOK_TICKET: Mutating MCP request rejected (missing trusted PreToolUse ticket; fail-closed)'),
+        new Error('MISSING_HOOK_TICKET: MCP request rejected (missing trusted PreToolUse ticket; fail-closed)'),
         { code: 'MISSING_HOOK_TICKET' }
       );
     }
@@ -898,6 +1013,9 @@ export class AgentPodHub {
     }
     if (row.expires_at < now) {
       throw Object.assign(new Error('EXPIRED_HOOK_TICKET'), { code: 'EXPIRED_HOOK_TICKET' });
+    }
+    if (!toolCallId || row.tool_call_id !== String(toolCallId)) {
+      throw Object.assign(new Error('TICKET_TOOL_CALL_ID_MISMATCH'), { code: 'TICKET_TOOL_CALL_ID_MISMATCH' });
     }
     if (row.expected_action !== expectedAction) {
       throw Object.assign(
@@ -920,8 +1038,9 @@ export class AgentPodHub {
       );
     }
 
+    const isMutatingAction = ['submit_task', 'followup_task', 'cancel_task', 'create_thread'].includes(expectedAction);
     const deliveryExpiry = this.systemDeliveryConversations.get(row.conversation_id);
-    if (deliveryExpiry && deliveryExpiry > now) {
+    if (isMutatingAction && deliveryExpiry && deliveryExpiry > now) {
       throw Object.assign(new Error('FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY'), {
         code: 'FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY',
       });
@@ -942,14 +1061,16 @@ export class AgentPodHub {
     };
   }
 
-  #buildAuthorizedMutatingContext(callerRole, expectedAction, targetResourceId, params) {
+  #buildAuthorizedContext(callerRole, expectedAction, targetResourceId, params) {
+    const isMutating = ['submit_task', 'followup_task', 'cancel_task', 'create_thread'].includes(expectedAction);
+
     if (callerRole === 'local_admin') {
-      if (params.origin === 'system_delivery') {
+      if (isMutating && params.origin === 'system_delivery') {
         throw Object.assign(new Error('FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY'), {
           code: 'FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY',
         });
       }
-      if (params.caller_conversation_id) {
+      if (isMutating && params.caller_conversation_id) {
         const exp = this.systemDeliveryConversations.get(params.caller_conversation_id);
         if (exp && exp > Date.now()) {
           throw Object.assign(new Error('FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY'), {
@@ -966,20 +1087,14 @@ export class AgentPodHub {
     }
 
     if (callerRole === 'mcp_server') {
-      if (params._pod_ticket || this.requireHookTicket) {
-        return this.#consumeHookTicket({
-          ticketId: params._pod_ticket,
-          expectedAction,
-          targetResourceId,
-          rawParams: params,
-        });
-      }
-      return {
-        callerRole: 'mcp_server',
-        origin: 'user_request',
-        conversationId: null,
-        authenticatedByHook: false,
-      };
+      // Unconditional ticket requirement for ALL mcp_server LLM operations (no env bypass!)
+      return this.#consumeHookTicket({
+        ticketId: params._pod_ticket,
+        toolCallId: params._pod_tool_call_id,
+        expectedAction,
+        targetResourceId,
+        rawParams: params,
+      });
     }
 
     throw Object.assign(new Error(`Role "${callerRole}" is not permitted to invoke "${expectedAction}"`), {
@@ -987,18 +1102,48 @@ export class AgentPodHub {
     });
   }
 
+  /**
+   * Fail-closed resource ownership check:
+   * For `mcp_server`, BOTH `ctx.conversationId` and `resourceOwnerConversationId` MUST be non-empty
+   * and strictly equal. Legacy/admin unowned (`NULL`) resources are DENIED by default!
+   */
   #assertConversationOwnership(resourceOwnerConversationId, ctx, resourceLabel) {
+    if (ctx.callerRole === 'local_admin') return;
     if (
-      ctx.callerRole === 'mcp_server' &&
-      resourceOwnerConversationId &&
-      ctx.conversationId &&
+      !ctx.conversationId ||
+      !resourceOwnerConversationId ||
       resourceOwnerConversationId !== ctx.conversationId
     ) {
       throw Object.assign(
-        new Error(`RESOURCE_OWNERSHIP_DENIED: ${resourceLabel} is owned by a different conversation`),
+        new Error(`RESOURCE_OWNERSHIP_DENIED: ${resourceLabel} is unowned or belongs to a different conversation`),
         { code: 'RESOURCE_OWNERSHIP_DENIED' }
       );
     }
+  }
+
+  #buildUiReadContext(uiReadToken, requiredTaskId = null) {
+    const verified = verifyUiReadToken(this.uiCapKey, uiReadToken);
+    if (!verified) {
+      throw Object.assign(new Error('INVALID_UI_READ_TOKEN: expired or unauthorized MCP App read capability'), {
+        code: 'INVALID_UI_READ_TOKEN',
+      });
+    }
+    if (requiredTaskId && verified.scopeTaskId !== '*' && verified.scopeTaskId !== requiredTaskId) {
+      throw Object.assign(new Error('UI_READ_SCOPE_MISMATCH: UI read token is scoped to a different task'), {
+        code: 'INVALID_UI_READ_TOKEN',
+      });
+    }
+    if (!requiredTaskId && verified.scopeTaskId !== '*') {
+      throw Object.assign(new Error('UI_READ_SCOPE_MISMATCH: task-scoped token cannot read workbench overview'), {
+        code: 'INVALID_UI_READ_TOKEN',
+      });
+    }
+    return {
+      callerRole: 'mcp_server',
+      origin: 'ui_read',
+      conversationId: verified.conversationId,
+      authenticatedByHook: false,
+    };
   }
 
   // --- Public Domain Operations ---
@@ -1045,23 +1190,42 @@ export class AgentPodHub {
     return this.db.prepare('SELECT * FROM threads WHERE thread_id = ?').get(newId);
   }
 
-  listThreads({ limit = 20 } = {}) {
+  listThreads({ limit = 20 } = {}, ctx = { callerRole: 'local_admin', conversationId: null }) {
+    const cap = Math.min(Math.max(1, Number(limit) || 20), 100);
+    if (ctx.callerRole !== 'local_admin') {
+      if (!ctx.conversationId) {
+        throw Object.assign(new Error('RESOURCE_OWNERSHIP_DENIED'), { code: 'RESOURCE_OWNERSHIP_DENIED' });
+      }
+      const rows = this.db
+        .prepare('SELECT * FROM threads WHERE owner_conversation_id = ? ORDER BY updated_at DESC LIMIT ?')
+        .all(ctx.conversationId, cap);
+      return { threads: rows };
+    }
     const rows = this.db
       .prepare('SELECT * FROM threads ORDER BY updated_at DESC LIMIT ?')
-      .all(Math.min(Math.max(1, Number(limit) || 20), 100));
+      .all(cap);
     return { threads: rows };
   }
 
-  getThreadDetail({ thread_id, limit = 30, offset = 0 }) {
+  getThreadDetail(
+    { thread_id, limit = 30, offset = 0, include_untrusted = false },
+    ctx = { callerRole: 'local_admin', conversationId: null }
+  ) {
     const thread = this.db.prepare('SELECT * FROM threads WHERE thread_id = ?').get(thread_id);
     if (!thread) {
       throw Object.assign(new Error(`Thread not found: ${thread_id}`), { code: 'THREAD_NOT_FOUND' });
     }
+    this.#assertConversationOwnership(thread.owner_conversation_id, ctx, `Thread ${thread_id}`);
+
     const startOffset = Math.max(0, Number(offset) || 0);
     const maxCount = Math.min(Math.max(1, Number(limit) || 30), 50);
-    const rawMessages = this.db
-      .prepare('SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?')
-      .all(thread_id, maxCount + 1, startOffset);
+    const rawMessages = include_untrusted
+      ? this.db
+          .prepare('SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?')
+          .all(thread_id, maxCount + 1, startOffset)
+      : this.db
+          .prepare('SELECT * FROM thread_messages WHERE thread_id = ? AND is_trusted_result = 1 ORDER BY created_at ASC LIMIT ? OFFSET ?')
+          .all(thread_id, maxCount + 1, startOffset);
 
     const messages = [];
     let usedBytes = 0;
@@ -1087,14 +1251,44 @@ export class AgentPodHub {
     }
 
     const sessions = this.db
-      .prepare('SELECT binding_id, bot_slug, provider, provider_session_id, status, turn_count, updated_at FROM provider_sessions WHERE thread_id = ?')
+      .prepare('SELECT binding_id, bot_slug, provider, provider_session_id, status, turn_count, updated_at FROM provider_sessions WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 20')
       .all(thread_id);
+
     return {
       thread,
       messages,
       next_offset: hitLimit ? startOffset + messages.length : null,
       provider_sessions: sessions,
     };
+  }
+
+  async readTaskOrRunPage(params, ctx) {
+    const taskId = params.task_id;
+    if (!taskId || typeof taskId !== 'string') {
+      throw Object.assign(new Error('read_task requires task_id'), { code: 'INVALID_PARAMS' });
+    }
+    const task = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+    if (!task) {
+      throw Object.assign(new Error(`Task not found: ${taskId}`), { code: 'TASK_NOT_FOUND' });
+    }
+    this.#assertConversationOwnership(task.caller_conversation_id, ctx, `Task ${taskId}`);
+
+    if (params.action === 'result' && params.run_id) {
+      return this.getRunOutputPage(
+        { run_id: params.run_id, expected_task_id: taskId, offset: params.offset || 0, limit: 24000 },
+        ctx
+      );
+    }
+
+    if (params.wait_seconds && Number(params.wait_seconds) > 0) {
+      await this.waitForTask(taskId, Math.min(Number(params.wait_seconds), 90) * 1000);
+    }
+
+    const previewChars = params.action === 'result' ? 16000 : (params.preview_chars || 3000);
+    const snap = this.getTaskSnapshot({ task_id: taskId, preview_chars: previewChars }, ctx, {
+      includeUiReadToken: ctx.authenticatedByHook,
+    });
+    return snap;
   }
 
   async followupTask(params, ctx) {
@@ -1212,12 +1406,13 @@ export class AgentPodHub {
         }
         return {
           deduplicated: true,
-          ...this.getTaskSnapshot({ task_id: existing.task_id }),
+          ...this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
+            includeUiReadToken: ctx.authenticatedByHook,
+          }),
         };
       }
     }
 
-    // Validate bots & adapter readiness before opening write transaction
     const memberBots = [];
     for (const slug of members) {
       const bot = this.builtinBots.get(slug);
@@ -1228,7 +1423,7 @@ export class AgentPodHub {
       const caps = adapter?.getCapabilities();
       if (!adapter || !caps?.available) {
         throw Object.assign(
-          new Error(`PROVIDER_UNAVAILABLE: provider "${bot.provider}" is missing or failed flag verification`),
+          new Error(`PROVIDER_UNAVAILABLE: provider "${bot.provider}" is missing or failed Seatbelt isolation verification`),
           { code: 'PROVIDER_UNAVAILABLE' }
         );
       }
@@ -1244,7 +1439,6 @@ export class AgentPodHub {
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      // Global concurrency quota check
       const activeCountRow = this.db
         .prepare("SELECT COUNT(*) as count FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
         .get();
@@ -1255,7 +1449,6 @@ export class AgentPodHub {
         );
       }
 
-      // Resolve or create logical Thread (with ownership enforcement!)
       thread = this.createOrGetThread(
         {
           thread_id: params.thread_id,
@@ -1267,7 +1460,6 @@ export class AgentPodHub {
         ctx
       );
 
-      // Atomic (thread_id, bot_slug) & Provider Session mutex check INSIDE BEGIN IMMEDIATE!
       const resolvedRuns = [];
       for (const { bot, adapter } of memberBots) {
         let resumeSessionId = null;
@@ -1358,8 +1550,8 @@ export class AgentPodHub {
         this.db
           .prepare(`
             INSERT INTO task_runs
-              (run_id, task_id, round_num, bot_slug, provider, attempt_id, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
-            VALUES (?, ?, 1, ?, ?, ?, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
+              (run_id, task_id, round_num, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, 1, ?, ?, ?, ?, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
           `)
           .run(
             runId,
@@ -1367,6 +1559,7 @@ export class AgentPodHub {
             item.bot.slug,
             item.bot.provider,
             attemptId,
+            ephemeral ? 1 : 0,
             item.resumeSessionId,
             item.resumeSessionId,
             rec.metaPath,
@@ -1402,7 +1595,12 @@ export class AgentPodHub {
               { code: 'IDEMPOTENCY_CONFLICT' }
             );
           }
-          return { deduplicated: true, ...this.getTaskSnapshot({ task_id: existing.task_id }) };
+          return {
+            deduplicated: true,
+            ...this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
+              includeUiReadToken: ctx.authenticatedByHook,
+            }),
+          };
         }
       }
       throw err;
@@ -1419,7 +1617,9 @@ export class AgentPodHub {
 
     return {
       deduplicated: false,
-      ...this.getTaskSnapshot({ task_id: taskId }),
+      ...this.getTaskSnapshot({ task_id: taskId }, ctx, {
+        includeUiReadToken: ctx.authenticatedByHook,
+      }),
     };
   }
 
@@ -1433,8 +1633,7 @@ export class AgentPodHub {
     }
   }
 
-  #failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, error }) {
-    this.#releaseRunLocks({ runId, lockKey, turnKey, runTmpDir });
+  #applyStartupFailureInDb({ taskId, runId, attemptId, errorMessage }) {
     if (!this.db) return;
     const now = Date.now();
     let parentStatus = null;
@@ -1448,13 +1647,29 @@ export class AgentPodHub {
               updated_at = ?, finished_at = ?
           WHERE run_id = ? AND attempt_id = ? AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED')
         `)
-        .run(`Supervisor startup error: ${String(error?.message || error).slice(0, 400)}`, now, now, runId, attemptId);
+        .run(errorMessage, now, now, runId, attemptId);
       parentStatus = this.#recomputeParentTaskStatusInTx(taskId, now);
       this.db.exec('COMMIT;');
-    } catch {
+    } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
     }
     this.#notifyWaitersIfTerminal(taskId, parentStatus);
+  }
+
+  #failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, sup = null, error }) {
+    if (sup?.pid && isVerifiedSupervisorProcess(sup.pid, attemptId, null)) {
+      try { process.kill(sup.pid, 'SIGKILL'); } catch {}
+    }
+    this.#releaseRunLocks({ runId, lockKey, turnKey, runTmpDir });
+    const errorMessage = `Supervisor startup error: ${String(error?.message || error).slice(0, 400)}`;
+    try {
+      this.#applyStartupFailureInDb({ taskId, runId, attemptId, errorMessage });
+      this.pendingFailedRuns.delete(runId);
+    } catch {
+      // Queue for automatic poller retry if SQLite was momentarily busy during error convergence!
+      this.pendingFailedRuns.set(runId, { taskId, runId, attemptId, errorMessage });
+    }
   }
 
   #launchSupervisorForRun({ taskId, prompt, cwd, writePolicy, ephemeral, timeoutMs, rec }) {
@@ -1463,10 +1678,13 @@ export class AgentPodHub {
 
     let invocation;
     let sup;
+    let settled = false;
+
     try {
       invocation = adapter.buildInvocation({
         prompt,
         cwd,
+        dataRoot: this.paths.dataRoot,
         writePolicy,
         resumeSessionId,
         ephemeral,
@@ -1482,74 +1700,63 @@ export class AgentPodHub {
           stdio: ['pipe', 'ignore', 'ignore'],
         }
       );
-    } catch (launchErr) {
-      this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, error: launchErr });
-      return;
-    }
 
-    const startedAt = Date.now();
-    this.db
-      .prepare(`
-        UPDATE task_runs
-        SET status = 'RUNNING', stage = 'starting', supervisor_pid = ?, started_at = ?, updated_at = ?
-        WHERE run_id = ? AND attempt_id = ? AND status = 'SPAWNING'
-      `)
-      .run(sup.pid || null, startedAt, startedAt, runId, attemptId);
+      // Register listeners & tracking IMMEDIATELY after spawn (before DB write) so zero unhandled gap exists!
+      this.activeSupervisors.set(runId, { child: sup, attemptId, lockKey, turnKey, runTmpDir });
 
-    this.activeSupervisors.set(runId, { child: sup, attemptId, lockKey, turnKey, runTmpDir });
+      sup.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, sup, error: err });
+      });
 
-    let settled = false;
-    sup.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, error: err });
-    });
+      sup.on('close', () => {
+        if (settled) return;
+        settled = true;
+        try {
+          // Commit session binding & terminal status BEFORE releasing `(thread_id, bot_slug)` lock!
+          this.#finalizeRunFromReceipt({ taskId, runId, attemptId, provider: bot.provider, eventsPath, receiptPath });
+        } catch (finErr) {
+          this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey: null, turnKey: null, runTmpDir: null, error: finErr });
+        } finally {
+          this.#releaseRunLocks({ runId, lockKey, turnKey, runTmpDir });
+        }
+      });
 
-    sup.on('close', () => {
-      if (settled) return;
-      settled = true;
-      this.#releaseRunLocks({ runId, lockKey, turnKey, runTmpDir });
-      try {
-        this.#finalizeRunFromReceipt({ taskId, runId, attemptId, provider: bot.provider, eventsPath, receiptPath });
-      } catch (finErr) {
-        this.#failRunOnStartupError({
-          taskId,
-          runId,
-          attemptId,
-          lockKey: null,
-          turnKey: null,
-          runTmpDir: null,
-          error: finErr,
-        });
-      }
-    });
+      const startedAt = Date.now();
+      this.db
+        .prepare(`
+          UPDATE task_runs
+          SET status = 'RUNNING', stage = 'starting', supervisor_pid = ?, started_at = ?, updated_at = ?
+          WHERE run_id = ? AND attempt_id = ? AND status = 'SPAWNING'
+        `)
+        .run(sup.pid || null, startedAt, startedAt, runId, attemptId);
 
-    const payload = {
-      taskId,
-      runId,
-      attemptId,
-      provider: bot.provider,
-      cmd: invocation.cmd,
-      args: invocation.args,
-      cwd: invocation.cwd,
-      stdinPrompt: invocation.stdinPrompt,
-      extraEnv: invocation.extraEnv,
-      runTmpDir,
-      metaPath,
-      eventsPath,
-      receiptPath,
-      receiptHmacKey: this.receiptKey,
-      timeoutMs,
-    };
+      const payload = {
+        taskId,
+        runId,
+        attemptId,
+        provider: bot.provider,
+        cmd: invocation.cmd,
+        args: invocation.args,
+        cwd: invocation.cwd,
+        stdinPrompt: invocation.stdinPrompt,
+        extraEnv: invocation.extraEnv,
+        runTmpDir,
+        metaPath,
+        eventsPath,
+        receiptPath,
+        receiptHmacKey: this.receiptKey,
+        timeoutMs,
+      };
 
-    try {
       sup.stdin.on('error', () => {});
       sup.stdin.end(JSON.stringify(payload));
       sup.unref();
-    } catch (writeErr) {
+    } catch (launchErr) {
       if (!settled) {
         settled = true;
-        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, error: writeErr });
+        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, sup, error: launchErr });
       }
     }
   }
@@ -1563,9 +1770,15 @@ export class AgentPodHub {
       return;
     }
 
-    const parsed = this.#parseFullEventsFile(provider, eventsPath);
-    const check = this.#verifyReceiptAndEvents({ receiptPath, eventsPath, taskId, runId, attemptId });
-    this.#commitRunTerminalAndParent({ taskId, runId, attemptId, parsed, check });
+    const verified = this.#verifyAndParseRunArtifacts({
+      providerId: provider,
+      receiptPath,
+      eventsPath,
+      taskId,
+      runId,
+      attemptId,
+    });
+    this.#commitRunTerminalAndParent({ taskId, runId, attemptId, verified });
   }
 
   waitForTask(taskId, maxWaitMs = 45000) {
@@ -1601,30 +1814,14 @@ export class AgentPodHub {
       throw Object.assign(new Error(`Task not found: ${taskId}`), { code: 'TASK_NOT_FOUND' });
     }
     this.#assertConversationOwnership(targetTask.caller_conversation_id, ctx, `Task ${taskId}`);
-    return await this.#performTaskCancellation(targetTask);
+    return await this.#performTaskCancellation(targetTask, ctx);
   }
 
-  async cancelTaskFromUi({ task_id, ui_cancel_token }) {
-    if (!task_id || typeof task_id !== 'string') {
-      throw Object.assign(new Error('cancel_task_ui requires task_id'), { code: 'INVALID_PARAMS' });
-    }
-    const expected = this.#computeUiCancelToken(task_id);
-    if (!verifySecretConstantTime(ui_cancel_token, expected)) {
-      throw Object.assign(new Error('INVALID_UI_CAPABILITY_TOKEN: unauthorized UI cancel request'), {
-        code: 'INVALID_UI_CAPABILITY_TOKEN',
-      });
-    }
-    const targetTask = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(task_id);
-    if (!targetTask) {
-      throw Object.assign(new Error(`Task not found: ${task_id}`), { code: 'TASK_NOT_FOUND' });
-    }
-    return await this.#performTaskCancellation(targetTask);
-  }
-
-  async #performTaskCancellation(targetTask) {
+  async #performTaskCancellation(targetTask, ctx) {
     if (TERMINAL_TASK_STATES.has(targetTask.status)) {
-      // Idempotent no-op when already terminal! Never re-triggers terminal side effects.
-      return this.getTaskSnapshot({ task_id: targetTask.task_id });
+      return this.getTaskSnapshot({ task_id: targetTask.task_id }, ctx, {
+        includeUiReadToken: Boolean(ctx?.authenticatedByHook),
+      });
     }
 
     const runs = this.db
@@ -1647,7 +1844,7 @@ export class AgentPodHub {
       });
 
       const active = this.activeSupervisors.get(r.run_id);
-      if (active) {
+      if (active && active.attemptId === r.attempt_id) {
         this.#releaseRunLocks({
           runId: r.run_id,
           lockKey: active.lockKey,
@@ -1678,10 +1875,16 @@ export class AgentPodHub {
     }
 
     this.#notifyWaitersIfTerminal(targetTask.task_id, parentStatus);
-    return this.getTaskSnapshot({ task_id: targetTask.task_id });
+    return this.getTaskSnapshot({ task_id: targetTask.task_id }, ctx, {
+      includeUiReadToken: Boolean(ctx?.authenticatedByHook),
+    });
   }
 
-  getTaskSnapshot({ task_id, preview_chars = 4000 }, { skipSync = false } = {}) {
+  getTaskSnapshot(
+    { task_id, preview_chars = 4000 },
+    ctx = { callerRole: 'local_admin', conversationId: null },
+    { skipSync = false, includeUiReadToken = false } = {}
+  ) {
     if (!skipSync) {
       this.#syncActiveRunEvents();
     }
@@ -1689,6 +1892,7 @@ export class AgentPodHub {
     if (!task) {
       throw Object.assign(new Error(`Task not found: ${task_id}`), { code: 'TASK_NOT_FOUND' });
     }
+    this.#assertConversationOwnership(task.caller_conversation_id, ctx, `Task ${task_id}`);
 
     const rawRuns = this.db
       .prepare('SELECT * FROM task_runs WHERE task_id = ? ORDER BY round_num, run_id')
@@ -1719,7 +1923,7 @@ export class AgentPodHub {
       };
     });
 
-    return {
+    const out = {
       task_id: task.task_id,
       thread_id: task.thread_id,
       mode: task.mode,
@@ -1727,21 +1931,45 @@ export class AgentPodHub {
       cwd: task.cwd,
       status: task.status,
       write_policy: task.write_policy,
-      ui_cancel_token: TERMINAL_TASK_STATES.has(task.status) ? null : this.#computeUiCancelToken(task.task_id),
       created_at: task.created_at,
       updated_at: task.updated_at,
       finished_at: task.finished_at,
       runs,
     };
+
+    if (includeUiReadToken && ctx.conversationId) {
+      out.ui_read_token = mintUiReadToken(this.uiCapKey, {
+        conversationId: ctx.conversationId,
+        scopeTaskId: task.task_id,
+      });
+    }
+
+    return out;
   }
 
-  getRunOutputPage({ run_id, offset = 0, limit = 16000 }) {
+  getRunOutputPage(
+    { run_id, expected_task_id = null, offset = 0, limit = 16000 },
+    ctx = { callerRole: 'local_admin', conversationId: null }
+  ) {
     const row = this.db
-      .prepare('SELECT run_id, task_id, bot_slug, status, result_text, error_message FROM task_runs WHERE run_id = ?')
+      .prepare(`
+        SELECT tr.run_id, tr.task_id, tr.bot_slug, tr.status, tr.result_text, tr.error_message,
+               t.caller_conversation_id
+        FROM task_runs tr
+        JOIN tasks t ON t.task_id = tr.task_id
+        WHERE tr.run_id = ?
+      `)
       .get(run_id);
     if (!row) {
       throw Object.assign(new Error(`TaskRun not found: ${run_id}`), { code: 'RUN_NOT_FOUND' });
     }
+    if (expected_task_id && row.task_id !== expected_task_id) {
+      throw Object.assign(new Error(`TaskRun ${run_id} does not belong to task ${expected_task_id}`), {
+        code: 'TICKET_RESOURCE_MISMATCH',
+      });
+    }
+    this.#assertConversationOwnership(row.caller_conversation_id, ctx, `TaskRun ${run_id}`);
+
     const full = row.result_text || '';
     const start = Math.max(0, Number(offset) || 0);
     const pageChars = Math.min(Math.max(512, Number(limit) || 16000), 48000);
@@ -1761,28 +1989,64 @@ export class AgentPodHub {
     };
   }
 
-  listTasks({ limit = 20, status = null } = {}) {
+  listTasks({ limit = 20, status = null } = {}, ctx = { callerRole: 'local_admin', conversationId: null }) {
     this.#syncActiveRunEvents();
     const cap = Math.min(Math.max(1, Number(limit) || 20), 50);
-    const tasks = status
-      ? this.db.prepare('SELECT task_id FROM tasks WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, cap)
-      : this.db.prepare('SELECT task_id FROM tasks ORDER BY created_at DESC LIMIT ?').all(cap);
+
+    let tasks;
+    if (ctx.callerRole !== 'local_admin') {
+      if (!ctx.conversationId) {
+        throw Object.assign(new Error('RESOURCE_OWNERSHIP_DENIED'), { code: 'RESOURCE_OWNERSHIP_DENIED' });
+      }
+      tasks = status
+        ? this.db
+            .prepare('SELECT task_id FROM tasks WHERE caller_conversation_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?')
+            .all(ctx.conversationId, status, cap)
+        : this.db
+            .prepare('SELECT task_id FROM tasks WHERE caller_conversation_id = ? ORDER BY created_at DESC LIMIT ?')
+            .all(ctx.conversationId, cap);
+    } else {
+      tasks = status
+        ? this.db.prepare('SELECT task_id FROM tasks WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, cap)
+        : this.db.prepare('SELECT task_id FROM tasks ORDER BY created_at DESC LIMIT ?').all(cap);
+    }
+
     return {
-      tasks: tasks.map((t) => this.getTaskSnapshot({ task_id: t.task_id, preview_chars: 600 }, { skipSync: true })),
+      tasks: tasks.map((t) =>
+        this.getTaskSnapshot({ task_id: t.task_id, preview_chars: 600 }, ctx, {
+          skipSync: true,
+          includeUiReadToken: false,
+        })
+      ),
     };
   }
 
-  getWorkbenchOverview() {
+  getWorkbenchOverview(ctx = { callerRole: 'local_admin', conversationId: null }, { includeUiReadToken = false } = {}) {
     const { agents } = this.listAgents();
-    const { tasks } = this.listTasks({ limit: 12 });
-    const { threads } = this.listThreads({ limit: 10 });
-    const inbox = this.db
-      .prepare('SELECT inbox_id, bot_slug, task_id, thread_id, severity, unread, title, summary, created_at FROM bot_inbox ORDER BY created_at DESC LIMIT 20')
-      .all();
-    const outboxStats = this.db
-      .prepare('SELECT status, COUNT(*) as count FROM delivery_outbox GROUP BY status')
-      .all();
-    return {
+    const { tasks } = this.listTasks({ limit: 12 }, ctx);
+    const { threads } = this.listThreads({ limit: 10 }, ctx);
+
+    let inbox;
+    let outboxStats;
+    if (ctx.callerRole !== 'local_admin') {
+      inbox = this.db
+        .prepare(
+          'SELECT inbox_id, bot_slug, task_id, thread_id, severity, unread, title, summary, created_at FROM bot_inbox WHERE owner_conversation_id = ? ORDER BY created_at DESC LIMIT 20'
+        )
+        .all(ctx.conversationId);
+      outboxStats = this.db
+        .prepare('SELECT status, COUNT(*) as count FROM delivery_outbox WHERE target_conversation_id = ? GROUP BY status')
+        .all(ctx.conversationId);
+    } else {
+      inbox = this.db
+        .prepare('SELECT inbox_id, bot_slug, task_id, thread_id, severity, unread, title, summary, created_at FROM bot_inbox ORDER BY created_at DESC LIMIT 20')
+        .all();
+      outboxStats = this.db
+        .prepare('SELECT status, COUNT(*) as count FROM delivery_outbox GROUP BY status')
+        .all();
+    }
+
+    const out = {
       hub_pid: process.pid,
       boot_id: this.lock.bootId,
       agents,
@@ -1791,6 +2055,15 @@ export class AgentPodHub {
       inbox,
       outbox_stats: outboxStats,
     };
+
+    if (includeUiReadToken && ctx.conversationId) {
+      out.ui_read_token = mintUiReadToken(this.uiCapKey, {
+        conversationId: ctx.conversationId,
+        scopeTaskId: '*',
+      });
+    }
+
+    return out;
   }
 
   // --- Authenticated Socket Framing & Default-Deny RPC Dispatcher ---
@@ -1873,69 +2146,121 @@ export class AgentPodHub {
       });
     }
 
-    // 2. Read-only queries permitted for both `mcp_server` and `local_admin`
-    switch (method) {
-      case 'ping':
-        return { ok: true, pid: process.pid, boot_id: this.lock.bootId, role: callerRole };
-      case 'list_agents':
-        return this.listAgents();
-      case 'get_task':
-        if (params.wait_seconds && Number(params.wait_seconds) > 0) {
-          await this.waitForTask(params.task_id, Math.min(Number(params.wait_seconds), 90) * 1000);
-        }
-        return this.getTaskSnapshot(params);
-      case 'get_run_page':
-        return this.getRunOutputPage(params);
-      case 'list_tasks':
-        return this.listTasks(params);
-      case 'list_threads':
-        return this.listThreads(params);
-      case 'get_thread':
-        return this.getThreadDetail(params);
-      case 'workbench_overview':
-        return this.getWorkbenchOverview();
+    // 2. Stateless engine metadata (no user/conversation data)
+    if (method === 'ping') {
+      return { ok: true, pid: process.pid, boot_id: this.lock.bootId, role: callerRole };
+    }
+    if (method === 'list_agents') {
+      return this.listAgents();
     }
 
-    // 3. Privileged admin-only methods
+    // 3. Admin-only methods (direct CLI / test harness holding hub.admin.token)
     if (method === 'mark_system_delivery') {
       if (callerRole !== 'local_admin') {
-        throw Object.assign(new Error('Only local_admin can mark system delivery windows'), {
-          code: 'FORBIDDEN_ROLE',
-        });
+        throw Object.assign(new Error('Only local_admin can mark system delivery windows'), { code: 'FORBIDDEN_ROLE' });
       }
       return this.markSystemDeliveryWindow(params);
     }
-
     if (method === 'mint_ticket') {
       throw Object.assign(new Error(`Role "${callerRole}" is forbidden from minting hook tickets`), {
         code: 'FORBIDDEN_ROLE',
       });
     }
-
-    // 4. UI-capability guarded task cancel (requires valid per-task HMAC ui_cancel_token)
-    if (method === 'cancel_task_ui') {
-      if (callerRole !== 'mcp_server' && callerRole !== 'local_admin') {
-        throw Object.assign(new Error('Unauthorized caller role for cancel_task_ui'), { code: 'FORBIDDEN_ROLE' });
+    if (callerRole === 'local_admin') {
+      const adminCtx = this.#buildAuthorizedContext('local_admin', method, null, params);
+      switch (method) {
+        case 'get_task':
+        case 'read_task':
+          if (params.wait_seconds && Number(params.wait_seconds) > 0) {
+            await this.waitForTask(params.task_id, Math.min(Number(params.wait_seconds), 90) * 1000);
+          }
+          return this.getTaskSnapshot(params, adminCtx);
+        case 'get_run_page':
+          return this.getRunOutputPage(params, adminCtx);
+        case 'list_tasks':
+          return this.listTasks(params, adminCtx);
+        case 'list_threads':
+          return this.listThreads(params, adminCtx);
+        case 'get_thread':
+        case 'read_thread':
+          return this.getThreadDetail(params, adminCtx);
+        case 'workbench_overview':
+          return this.getWorkbenchOverview(adminCtx);
+        case 'submit_task':
+          return await this.submitTask(params, adminCtx);
+        case 'followup_task':
+          return await this.followupTask(params, adminCtx);
+        case 'cancel_task':
+          return await this.cancelTask(params, adminCtx);
+        case 'create_thread':
+          return this.createOrGetThread(params, adminCtx);
       }
-      return await this.cancelTaskFromUi(params);
     }
 
-    // 5. Ticket-bound mutating operations
-    if (method === 'submit_task') {
-      const ctx = this.#buildAuthorizedMutatingContext(callerRole, 'submit_task', null, params);
-      return await this.submitTask(params, ctx);
+    // 4. Strictly READ-ONLY conversation-scoped MCP App iframe polling (ZERO write/cancel methods exist!)
+    if (method === 'get_task_ui') {
+      const uiCtx = this.#buildUiReadContext(params.ui_read_token, params.task_id);
+      return this.getTaskSnapshot({ task_id: params.task_id, preview_chars: 3000 }, uiCtx, {
+        includeUiReadToken: false,
+      });
     }
-    if (method === 'followup_task') {
-      const ctx = this.#buildAuthorizedMutatingContext(callerRole, 'followup_task', params.task_id, params);
-      return await this.followupTask(params, ctx);
+    if (method === 'get_run_page_ui') {
+      const runRow = this.db.prepare('SELECT task_id FROM task_runs WHERE run_id = ?').get(params.run_id);
+      if (!runRow) {
+        throw Object.assign(new Error(`TaskRun not found: ${params.run_id}`), { code: 'RUN_NOT_FOUND' });
+      }
+      const uiCtx = this.#buildUiReadContext(params.ui_read_token, runRow.task_id);
+      return this.getRunOutputPage(
+        { run_id: params.run_id, offset: params.offset || 0, limit: params.limit || 16000 },
+        uiCtx
+      );
     }
-    if (method === 'cancel_task') {
-      const ctx = this.#buildAuthorizedMutatingContext(callerRole, 'cancel_task', params.task_id, params);
-      return await this.cancelTask(params, ctx);
+    if (method === 'workbench_overview_ui') {
+      const uiCtx = this.#buildUiReadContext(params.ui_read_token, null);
+      return this.getWorkbenchOverview(uiCtx, { includeUiReadToken: false });
     }
-    if (method === 'create_thread') {
-      const ctx = this.#buildAuthorizedMutatingContext(callerRole, 'create_thread', null, params);
-      return this.createOrGetThread(params, ctx);
+
+    // 5. Hook-ticket-bound LLM operations on `mcp_server` (BOTH reads and writes!)
+    if (callerRole === 'mcp_server') {
+      switch (method) {
+        case 'submit_task': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'submit_task', null, params);
+          return await this.submitTask(params, ctx);
+        }
+        case 'followup_task': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'followup_task', params.task_id, params);
+          return await this.followupTask(params, ctx);
+        }
+        case 'cancel_task': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'cancel_task', params.task_id, params);
+          return await this.cancelTask(params, ctx);
+        }
+        case 'read_task': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'read_task', params.task_id, params);
+          return await this.readTaskOrRunPage(params, ctx);
+        }
+        case 'create_thread': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'create_thread', null, params);
+          return this.createOrGetThread(params, ctx);
+        }
+        case 'list_threads': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'list_threads', null, params);
+          return this.listThreads(params, ctx);
+        }
+        case 'read_thread': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'read_thread', params.thread_id, params);
+          return this.getThreadDetail(params, ctx);
+        }
+        case 'workbench_overview': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'workbench_overview', null, params);
+          return this.getWorkbenchOverview(ctx, { includeUiReadToken: true });
+        }
+        default:
+          throw Object.assign(
+            new Error(`Method "${method}" is forbidden or unrecognized for role "mcp_server"`),
+            { code: 'FORBIDDEN_ROLE' }
+          );
+      }
     }
 
     throw Object.assign(new Error(`Unknown Hub RPC method: ${method}`), { code: 'UNKNOWN_METHOD' });
