@@ -64,6 +64,7 @@ function renderBotJsonContent(botRow) {
 export class BotManager {
   constructor(hub) {
     this.hub = hub;
+    this.quarantinedBots = new Set(); // bot_ids quarantined after an unresolved FS compensation failure
   }
 
   get db() {
@@ -74,26 +75,79 @@ export class BotManager {
     return this.hub.paths;
   }
 
-  // --- Durable Write-Ahead FS Transaction Journal & Startup Crash Recovery (F-03) ---
-
-  #writeFsTxnJournal(journal) {
-    const fileName = `${journal.tx_id}.json`;
-    const journalPath = assertContainedInDir(join(this.paths.fsTxnDir, fileName), this.paths.fsTxnDir);
-    writeFileAtomicSecure(journalPath, JSON.stringify(journal, null, 2) + '\n', this.paths.fsTxnDir);
-    return journalPath;
-  }
-
-  #removeFsTxnJournal(journalPath) {
-    if (!journalPath) return;
-    assertContainedInDir(journalPath, this.paths.fsTxnDir);
-    try {
-      unlinkSync(journalPath);
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
+  #assertBotNotQuarantined(botId, slug) {
+    if (botId && this.quarantinedBots.has(botId)) {
+      throw Object.assign(
+        new Error(`BOT_RECOVERY_QUARANTINED: Bot ${slug || botId} is quarantined due to an unresolved filesystem compensation failure`),
+        { code: 'BOT_RECOVERY_QUARANTINED' }
+      );
     }
   }
 
-  #recordRecoveryFailureAlert(txId, botSlug, detail) {
+  // --- Durable Directory-Backed FS Transaction Journal & Unambiguous SQLite Commit Receipts (F-03) ---
+
+  /**
+   * Stores each FS transaction inside `.runtime/fs_txn/<tx_id>/`:
+   *   - `manifest.json` (< 2 KiB metadata + SHA-256 digests only — NEVER embeds huge file bodies!)
+   *   - `prev_<i>.blob` / `next_<i>.blob` (separate individual files so legal 600+ KiB MEMORY.md files NEVER exceed 1 MiB read limits!)
+   */
+  #writeFsTxnJournal(journal) {
+    const txDir = assertContainedInDir(join(this.paths.fsTxnDir, journal.tx_id), this.paths.fsTxnDir);
+    mkdirSync(txDir, { recursive: false, mode: 0o700 });
+    chmodSync(txDir, 0o700);
+
+    const fileEntries = [];
+    for (let i = 0; i < (journal.files || []).length; i++) {
+      const f = journal.files[i];
+      let prevBlob = null;
+      let prevSha = null;
+      if (f.prev_content !== null && f.prev_content !== undefined) {
+        prevBlob = `prev_${i}.blob`;
+        prevSha = sha256Hex(f.prev_content);
+        writeFileAtomicSecure(join(txDir, prevBlob), f.prev_content, this.paths.fsTxnDir);
+      }
+      const nextBlob = `next_${i}.blob`;
+      const nextSha = sha256Hex(f.next_content);
+      writeFileAtomicSecure(join(txDir, nextBlob), f.next_content, this.paths.fsTxnDir);
+
+      fileEntries.push({
+        rel_name: f.rel_name,
+        prev_blob: prevBlob,
+        prev_sha256: prevSha,
+        next_blob: nextBlob,
+        next_sha256: nextSha,
+      });
+    }
+
+    const manifest = {
+      tx_id: journal.tx_id,
+      kind: journal.kind,
+      bot_id: journal.bot_id,
+      base_revision: journal.base_revision ?? null,
+      committed_revision: journal.committed_revision,
+      old_slug: journal.old_slug,
+      new_slug: journal.new_slug || journal.old_slug,
+      is_rename: Boolean(journal.is_rename),
+      files: fileEntries,
+      created_at: journal.created_at,
+    };
+    writeFileAtomicSecure(join(txDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', this.paths.fsTxnDir);
+    return txDir;
+  }
+
+  #removeFsTxnJournal(txDir) {
+    if (!txDir) return;
+    assertContainedInDir(txDir, this.paths.fsTxnDir);
+    rmSync(txDir, { recursive: true, force: true });
+  }
+
+  #recordCommittedFsTxnInTx(txId, botId, kind, now) {
+    this.db
+      .prepare('INSERT INTO committed_fs_txns (tx_id, bot_id, kind, created_at) VALUES (?, ?, ?, ?)')
+      .run(txId, botId, kind, now);
+  }
+
+  #recordRecoveryFailureAlert(txRef, botSlug, detail) {
     try {
       this.db
         .prepare(`
@@ -104,39 +158,54 @@ export class BotManager {
         .run(
           `inb_fs_${randomUUID().slice(0, 10)}`,
           botSlug || '@system',
-          `文件系统事务恢复异常 (${txId})`,
-          'Bot 文件与 SQLite 状态恢复补偿失败，已保留暂存日志待人工排查。',
+          `文件系统事务恢复异常 (${txRef})`,
+          'Bot 文件与 SQLite 状态恢复补偿失败，已阻断不一致状态并保留暂存日志。',
           String(detail || '').slice(0, 4000),
           Date.now()
         );
-    } catch {}
+    } catch (alertErr) {
+      process.stderr.write(
+        `[agent-pod][CRITICAL] Failed writing bot_inbox recovery alert for ${txRef}: ${String(alertErr?.message || alertErr)}; detail=${String(detail)}\n`
+      );
+    }
   }
 
   /**
-   * Deterministically reconciles ONE durable FS transaction journal against SQLite authoritative state:
-   * - If SQLite committed (`bots.revision >= journal.committed_revision`): ROLL FORWARD disk state!
-   * - If SQLite did NOT commit (`bot missing` or `bots.revision < journal.committed_revision`): ROLL BACK disk state!
-   * Never silently swallows errors — throws on compensation failure while keeping the journal intact on disk!
+   * Deterministically reconciles ONE durable FS transaction directory against SQLite `committed_fs_txns`:
+   * - Authoritative commit proof is ONLY `SELECT 1 FROM committed_fs_txns WHERE tx_id = ?` (NEVER `revision >= N`!).
+   * - If COMMITTED: ROLL FORWARD directory rename and per-file `next_*.blob` contents, verifying SHA-256.
+   * - If NOT COMMITTED:
+   *     - If SQLite has moved past `base_revision` via a different newer committed transaction, ONLY roll back
+   *       if live disk STILL holds this uncommitted transaction's exact `next_sha256` (never clobbering a newer committed tx!);
+   *       otherwise discard the stale uncommitted journal cleanly after verifying live files are intact!
+   *     - Otherwise ROLL BACK directory rename and per-file `prev_*.blob` contents, verifying SHA-256!
+   * Never silently swallows errors — throws on any failure while keeping the journal intact on disk!
    */
-  reconcileSingleFsTransaction(journalPath) {
-    const raw = readFileSafeUtf8(journalPath, this.paths.fsTxnDir);
-    if (!raw) return { status: 'MISSING' };
-    const journal = JSON.parse(raw);
+  reconcileSingleFsTransaction(txDir) {
+    assertContainedInDir(txDir, this.paths.fsTxnDir);
+    const manifestPath = join(txDir, 'manifest.json');
+    const rawManifest = readFileSafeUtf8(manifestPath, this.paths.fsTxnDir);
+    if (!rawManifest) {
+      throw new Error(`CORRUPT_FS_TXN_JOURNAL: missing manifest.json in ${txDir}`);
+    }
+    const journal = JSON.parse(rawManifest);
+    if (!journal?.tx_id || !journal?.bot_id || !journal?.old_slug) {
+      throw new Error(`CORRUPT_FS_TXN_JOURNAL: malformed manifest in ${txDir}`);
+    }
 
-    const botRow = this.db
-      .prepare('SELECT bot_id, slug, revision FROM bots WHERE bot_id = ?')
-      .get(journal.bot_id);
-    const dbCommitted = Boolean(botRow && Number(botRow.revision) >= Number(journal.committed_revision));
+    const commitReceipt = this.db
+      .prepare('SELECT 1 FROM committed_fs_txns WHERE tx_id = ?')
+      .get(journal.tx_id);
+    const dbCommitted = Boolean(commitReceipt);
 
     const oldFiles = resolveBotFiles(this.paths, journal.old_slug);
     const newFiles = resolveBotFiles(this.paths, journal.new_slug || journal.old_slug);
 
     if (dbCommitted) {
-      // ROLL FORWARD: SQLite committed -> ensure directory, rename, and target files match next_content!
       if (journal.kind === 'bot_create') {
         if (lstatOrNull(newFiles.botDir) === null) {
           mkdirSync(newFiles.botDir, { recursive: true, mode: 0o700 });
-          try { chmodSync(newFiles.botDir, 0o700); } catch {}
+          chmodSync(newFiles.botDir, 0o700);
         }
         if (lstatOrNull(newFiles.checksDir) === null) mkdirSync(newFiles.checksDir, { recursive: true, mode: 0o700 });
         if (lstatOrNull(newFiles.skillsDir) === null) mkdirSync(newFiles.skillsDir, { recursive: true, mode: 0o700 });
@@ -150,19 +219,48 @@ export class BotManager {
       }
 
       for (const f of journal.files || []) {
+        const nextContent = readFileSafeUtf8(join(txDir, f.next_blob), this.paths.fsTxnDir);
+        if (nextContent === null || sha256Hex(nextContent) !== f.next_sha256) {
+          throw new Error(`CORRUPT_FS_TXN_BLOB: next blob integrity failed for ${f.rel_name}`);
+        }
         const targetPath = assertContainedInDir(join(newFiles.botDir, f.rel_name), this.paths.botsDir);
-        writeFileAtomicSecure(targetPath, f.next_content, this.paths.botsDir);
+        writeFileAtomicSecure(targetPath, nextContent, this.paths.botsDir);
         const verify = readFileSafeUtf8(targetPath, this.paths.botsDir);
-        if (sha256Hex(verify || '') !== sha256Hex(f.next_content)) {
+        if (verify === null || sha256Hex(verify) !== f.next_sha256) {
           throw new Error(`FS_ROLLFORWARD_SHA_MISMATCH: ${f.rel_name}`);
         }
       }
 
-      this.#removeFsTxnJournal(journalPath);
+      this.#removeFsTxnJournal(txDir);
       return { tx_id: journal.tx_id, action: 'ROLLED_FORWARD', bot_id: journal.bot_id };
     }
 
-    // ROLL BACK: SQLite did NOT commit -> undo any half-applied disk mutations!
+    // NOT COMMITTED in `committed_fs_txns`:
+    // Guard against stale uncommitted tx_A clobbering a later committed tx_B!
+    const currentBotRow = this.db
+      .prepare('SELECT bot_id, slug, revision FROM bots WHERE bot_id = ?')
+      .get(journal.bot_id);
+    if (
+      journal.kind !== 'bot_create' &&
+      currentBotRow &&
+      journal.base_revision !== null &&
+      Number(currentBotRow.revision) > Number(journal.base_revision)
+    ) {
+      // Another newer transaction already committed on this Bot! Verify none of tx_A's uncommitted blobs are live.
+      const curFiles = resolveBotFiles(this.paths, currentBotRow.slug);
+      for (const f of journal.files || []) {
+        const livePath = assertContainedInDir(join(curFiles.botDir, f.rel_name), this.paths.botsDir);
+        const liveContent = readFileSafeUtf8(livePath, this.paths.botsDir);
+        if (liveContent !== null && sha256Hex(liveContent) === f.next_sha256 && f.next_sha256 !== f.prev_sha256) {
+          throw new Error(
+            `FS_INTERLEAVED_CONFLICT: uncommitted ${journal.tx_id} payload still on disk while DB moved to rev ${currentBotRow.revision}`
+          );
+        }
+      }
+      this.#removeFsTxnJournal(txDir);
+      return { tx_id: journal.tx_id, action: 'DISCARDED_STALE_UNCOMMITTED', bot_id: journal.bot_id };
+    }
+
     if (journal.kind === 'bot_create') {
       if (lstatOrNull(newFiles.botDir) !== null) {
         assertPathNoSymlink(newFiles.botDir);
@@ -176,10 +274,14 @@ export class BotManager {
       if (lstatOrNull(activeDir) !== null) {
         for (const f of journal.files || []) {
           const filePath = assertContainedInDir(join(activeDir, f.rel_name), this.paths.botsDir);
-          if (f.prev_content !== null && f.prev_content !== undefined) {
-            writeFileAtomicSecure(filePath, f.prev_content, this.paths.botsDir);
+          if (f.prev_blob) {
+            const prevContent = readFileSafeUtf8(join(txDir, f.prev_blob), this.paths.fsTxnDir);
+            if (prevContent === null || sha256Hex(prevContent) !== f.prev_sha256) {
+              throw new Error(`CORRUPT_FS_TXN_BLOB: prev blob integrity failed for ${f.rel_name}`);
+            }
+            writeFileAtomicSecure(filePath, prevContent, this.paths.botsDir);
             const verify = readFileSafeUtf8(filePath, this.paths.botsDir);
-            if (sha256Hex(verify || '') !== sha256Hex(f.prev_content)) {
+            if (verify === null || sha256Hex(verify) !== f.prev_sha256) {
               throw new Error(`FS_ROLLBACK_SHA_MISMATCH: ${f.rel_name}`);
             }
           }
@@ -192,46 +294,64 @@ export class BotManager {
       }
     }
 
-    this.#removeFsTxnJournal(journalPath);
+    this.#removeFsTxnJournal(txDir);
     return { tx_id: journal.tx_id, action: 'ROLLED_BACK', bot_id: journal.bot_id };
   }
 
   /**
-   * Startup recovery sweep over `.runtime/fs_txn/*.json` (called from Hub `recoverInFlightTasks()`).
+   * Fail-closed startup recovery sweep over `.runtime/fs_txn/*`:
+   * - Propagates directory scan errors (never silently ignores I/O failures!).
+   * - Records `action_required` alerts AND throws `FS_TXN_RECOVERY_FAILED` if ANY pending journal fails to recover!
    */
   reconcilePendingFsTransactions() {
     const recovered = [];
     const failed = [];
     let entries = [];
     try {
-      entries = readdirSync(this.paths.fsTxnDir)
-        .filter((f) => f.endsWith('.json'))
-        .sort();
-    } catch {
-      return { recovered, failed };
+      entries = readdirSync(this.paths.fsTxnDir).sort();
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { recovered, failed };
+      throw Object.assign(
+        new Error(`FS_TXN_SCAN_FAILED: cannot scan ${this.paths.fsTxnDir}: ${String(err?.message || err)}`),
+        { code: 'FS_TXN_RECOVERY_FAILED', cause: err }
+      );
     }
 
-    for (const fileName of entries) {
-      const journalPath = join(this.paths.fsTxnDir, fileName);
+    for (const entryName of entries) {
+      if (entryName.startsWith('.')) continue;
+      const entryPath = join(this.paths.fsTxnDir, entryName);
       try {
-        const res = this.reconcileSingleFsTransaction(journalPath);
+        const st = lstatOrNull(entryPath);
+        if (!st) continue;
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`UNEXPECTED_FS_TXN_ENTRY: ${entryName} is not a transaction directory`);
+        }
+        const res = this.reconcileSingleFsTransaction(entryPath);
         recovered.push(res);
       } catch (err) {
-        const detail = `Failed reconciling ${fileName}: ${String(err?.message || err)}`;
-        failed.push({ fileName, error: detail });
-        this.#recordRecoveryFailureAlert(fileName, '@system', detail);
+        const detail = `Failed reconciling ${entryName}: ${String(err?.message || err)}`;
+        failed.push({ entryName, error: detail });
+        this.#recordRecoveryFailureAlert(entryName, '@system', detail);
       }
+    }
+
+    if (failed.length > 0) {
+      throw Object.assign(
+        new Error(`FS_TXN_RECOVERY_FAILED: ${failed.length} unresolved Bot filesystem transaction(s): ${failed.map((f) => f.error).join('; ')}`),
+        { code: 'FS_TXN_RECOVERY_FAILED', recovered, failed }
+      );
     }
     return { recovered, failed };
   }
 
-  #compensateOrThrow(journalPath, botSlug, originalErr) {
-    if (!journalPath) throw originalErr;
+  #compensateOrThrow(txDir, botId, botSlug, originalErr) {
+    if (!txDir) throw originalErr;
     try {
-      this.reconcileSingleFsTransaction(journalPath);
+      this.reconcileSingleFsTransaction(txDir);
     } catch (compErr) {
+      if (botId) this.quarantinedBots.add(botId);
       const detail = `Original error: ${String(originalErr?.message || originalErr)}; Compensation error: ${String(compErr?.message || compErr)}`;
-      this.#recordRecoveryFailureAlert(journalPath, botSlug, detail);
+      this.#recordRecoveryFailureAlert(txDir, botSlug, detail);
       throw Object.assign(
         new Error(`FS_COMPENSATION_FAILED: ${detail}`),
         { code: 'FS_COMPENSATION_FAILED', cause: originalErr, compensationError: compErr }
@@ -492,6 +612,7 @@ export class BotManager {
     const botJsonContent = renderBotJsonContent(syntheticRow);
 
     let journalPath = null;
+    const txId = `fstx_${now}_${randomUUID().slice(0, 8)}`;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const existingRow = this.db.prepare('SELECT 1 FROM bots WHERE slug = ?').get(slug);
@@ -503,9 +624,10 @@ export class BotManager {
       }
 
       journalPath = this.#writeFsTxnJournal({
-        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        tx_id: txId,
         kind: 'bot_create',
         bot_id: botId,
+        base_revision: 0,
         committed_revision: 1,
         old_slug: slug,
         new_slug: slug,
@@ -541,7 +663,7 @@ export class BotManager {
         );
 
       mkdirSync(files.botDir, { recursive: false, mode: 0o700 });
-      try { chmodSync(files.botDir, 0o700); } catch {}
+      chmodSync(files.botDir, 0o700);
       mkdirSync(files.checksDir, { recursive: true, mode: 0o700 });
       mkdirSync(files.skillsDir, { recursive: true, mode: 0o700 });
 
@@ -561,11 +683,12 @@ export class BotManager {
           `rev_${randomUUID().slice(0, 12)}`, botId, sha256Hex(memoryContent), memoryContent, ctx.callerRole, ctx.origin, ctx.conversationId, now
         );
 
+      this.#recordCommittedFsTxnInTx(txId, botId, 'bot_create', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      this.#compensateOrThrow(journalPath, slug, err);
+      this.#compensateOrThrow(journalPath, botId, slug, err);
     }
 
     return this.getBotDetail({ bot_id: botId }, ctx);
@@ -587,12 +710,14 @@ export class BotManager {
     let botRowId = null;
     let botSlug = null;
     let journalPath = null;
+    const txId = `fstx_${now}_${randomUUID().slice(0, 8)}`;
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const row = this.resolveBotRow(bot_id || slug);
       botRowId = row.bot_id;
       botSlug = row.slug;
+      this.#assertBotNotQuarantined(row.bot_id, row.slug);
       const botFiles = resolveBotFiles(this.paths, row.slug);
       const prevBotJson = readFileSafeUtf8(botFiles.botJsonPath, this.paths.botsDir);
 
@@ -612,9 +737,10 @@ export class BotManager {
       const nextBotJson = renderBotJsonContent(updatedPreview);
 
       journalPath = this.#writeFsTxnJournal({
-        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        tx_id: txId,
         kind: 'bot_grant',
         bot_id: row.bot_id,
+        base_revision: Number(row.revision),
         committed_revision: nextRev,
         old_slug: row.slug,
         new_slug: row.slug,
@@ -647,11 +773,12 @@ export class BotManager {
         .run(now, row.bot_id);
 
       writeFileAtomicSecure(botFiles.botJsonPath, nextBotJson, this.paths.botsDir);
+      this.#recordCommittedFsTxnInTx(txId, row.bot_id, 'bot_grant', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      this.#compensateOrThrow(journalPath, botSlug, err);
+      this.#compensateOrThrow(journalPath, botRowId, botSlug, err);
     }
 
     return this.getBotDetail({ bot_id: botRowId }, ctx);
@@ -679,6 +806,7 @@ export class BotManager {
       const row = this.resolveBotRow(params.bot_id || params.slug);
       targetBotId = row.bot_id;
       targetBotSlug = row.slug;
+      this.#assertBotNotQuarantined(row.bot_id, row.slug);
       this.assertBotWriteAccess(row, ctx);
 
       let nextSlug = row.slug;
@@ -776,7 +904,7 @@ export class BotManager {
 
       const shouldBumpSessionGen =
         nextProvider !== row.provider ||
-        nextStatus !== 'ACTIVE' ||
+        nextStatus !== row.status ||
         Boolean(soulUpdate) ||
         JSON.stringify(nextAllowedSections) !== row.allowed_user_sections_json ||
         JSON.stringify(nextGrantedSections) !== row.granted_user_sections_json;
@@ -806,11 +934,13 @@ export class BotManager {
         journalFiles.unshift({ rel_name: 'SOUL.md', prev_content: soulUpdate.prevSoul, next_content: soulUpdate.nextSoul });
       }
 
-      // F-03: Write durable journal BEFORE touching live directory/files!
+      const txId = `fstx_${now}_${randomUUID().slice(0, 8)}`;
+      // F-03: Write durable per-file blob journal BEFORE touching live directory/files!
       journalPath = this.#writeFsTxnJournal({
-        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        tx_id: txId,
         kind: 'bot_update',
         bot_id: row.bot_id,
+        base_revision: Number(row.revision),
         committed_revision: nextRev,
         old_slug: row.slug,
         new_slug: nextSlug,
@@ -884,11 +1014,12 @@ export class BotManager {
       }
 
       writeFileAtomicSecure(targetFiles.botJsonPath, nextBotJsonContent, this.paths.botsDir);
+      this.#recordCommittedFsTxnInTx(txId, row.bot_id, 'bot_update', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      this.#compensateOrThrow(journalPath, targetBotSlug, err);
+      this.#compensateOrThrow(journalPath, targetBotId, targetBotSlug, err);
     }
 
     return this.getBotDetail({ bot_id: targetBotId }, ctx);
@@ -1048,6 +1179,7 @@ export class BotManager {
     }
 
     const botRow = this.resolveBotRow(bot_id || slug);
+    this.#assertBotNotQuarantined(botRow.bot_id, botRow.slug);
     this.assertBotWriteAccess(botRow, ctx);
 
     const sourceInfo = operation === 'append'
@@ -1116,10 +1248,12 @@ export class BotManager {
         });
       }
 
+      const txId = `fstx_${now}_${randomUUID().slice(0, 8)}`;
       journalPath = this.#writeFsTxnJournal({
-        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        tx_id: txId,
         kind: 'memory_mutate',
         bot_id: botRow.bot_id,
+        base_revision: Number(latestBot.revision),
         committed_revision: nextRev,
         old_slug: botRow.slug,
         new_slug: botRow.slug,
@@ -1152,11 +1286,12 @@ export class BotManager {
           now
         );
       this.db.prepare('UPDATE bots SET revision = ?, updated_at = ? WHERE bot_id = ?').run(nextRev, now, botRow.bot_id);
+      this.#recordCommittedFsTxnInTx(txId, botRow.bot_id, 'memory_mutate', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      this.#compensateOrThrow(journalPath, botRow.slug, err);
+      this.#compensateOrThrow(journalPath, botRow.bot_id, botRow.slug, err);
     }
 
     return {
@@ -1199,6 +1334,7 @@ export class BotManager {
       });
     }
     const botRow = this.resolveBotRow(bot_id || slug);
+    this.#assertBotNotQuarantined(botRow.bot_id, botRow.slug);
     this.assertBotWriteAccess(botRow, ctx);
 
     const latestReversible = this.db
@@ -1299,10 +1435,12 @@ export class BotManager {
         });
       }
 
+      const txId = `fstx_${now}_${randomUUID().slice(0, 8)}`;
       journalPath = this.#writeFsTxnJournal({
-        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        tx_id: txId,
         kind: 'memory_undo',
         bot_id: botRow.bot_id,
+        base_revision: Number(latestBot.revision),
         committed_revision: nextRev,
         old_slug: botRow.slug,
         new_slug: botRow.slug,
@@ -1332,11 +1470,12 @@ export class BotManager {
           now
         );
       this.db.prepare('UPDATE bots SET revision = ?, updated_at = ? WHERE bot_id = ?').run(nextRev, now, botRow.bot_id);
+      this.#recordCommittedFsTxnInTx(txId, botRow.bot_id, 'memory_undo', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      this.#compensateOrThrow(journalPath, botRow.slug, err);
+      this.#compensateOrThrow(journalPath, botRow.bot_id, botRow.slug, err);
     }
 
     return {

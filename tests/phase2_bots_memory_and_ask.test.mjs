@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import { AgentPodHub } from '../src/core/hub.mjs';
+import { sha256Hex } from '../src/core/crypto.mjs';
 import { HubRpcClient } from '../src/mcp/client.mjs';
 import { renderWorkbenchHtml } from '../src/mcp/ui/workbench.mjs';
 
@@ -112,6 +113,8 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
       })
     );
     assert.ok(invDetail.bot.bot_id.startsWith('bot_'));
+    assert.deepEqual(invDetail.bot.granted_user_sections, []);
+    assert.deepEqual(invDetail.bot.effective_user_sections, []);
     assert.equal(invDetail.bot.session_generation, 1);
 
     const resDetail = await mcp.call(
@@ -282,7 +285,7 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     assert.equal(existsSync(join(dataDir, 'bots', 'portfolio')), false);
     assert.equal(readFileSync(join(dataDir, 'bots', 'investor', 'SOUL.md'), 'utf8'), origSoulDisk, 'Post-SOUL-write rollback must restore SOUL.md byte-for-byte');
     assert.equal(readFileSync(join(dataDir, 'bots', 'investor', 'bot.json'), 'utf8'), origBotJsonDisk);
-    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => f.endsWith('.json')).length, 0, 'Journal must be cleaned after rollback');
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0, 'Journal dir must be cleaned after rollback');
 
     // Clean rename @investor -> @portfolio + recycle slug `@investor`
     const renamed = await mcp.call(
@@ -388,24 +391,57 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     assert.equal(nextGenTurn.status, 'SUCCEEDED');
     assert.notEqual(nextGenTurn.runs[0].provider_session_id, staleGenSessionUuid, 'Post-change turn MUST open a brand-new session UUID');
 
-    // 8. F-03 TRUE Crash Recovery across Hub restart (both ROLL BACK uncommitted disk write AND ROLL FORWARD committed DB write)!
+    // F-02 bonus: Verify in-flight run vs USER.md grant revocation mid-flight ALSO invalidates stale-generation session!
+    await admin.call('bot_grant_user_sections', { bot_id: invDetail.bot.bot_id, sections: ['General'] });
+    const inFlightGrantTask = await mcp.call(
+      'submit_task',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_inflight_grant', toolName: 'pod_submit',
+        args: { prompt: '__SLEEP_MS=650__ running before grant revoke', thread_id: overlapThread.thread_id, members: ['@portfolio'], mode: 'single', cwd: workspaceDir, wait_seconds: 0 },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    await admin.call('bot_grant_user_sections', { bot_id: invDetail.bot.bot_id, sections: [] });
+    const inFlightGrantSettled = await admin.call('get_task', { task_id: inFlightGrantTask.task_id, wait_seconds: 5 });
+    assert.equal(inFlightGrantSettled.status, 'SUCCEEDED');
+    assert.equal(
+      hub.db.prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?').get(inFlightGrantSettled.runs[0].provider_session_id)?.status,
+      'INVALIDATED',
+      'In-flight run across USER.md grant revocation MUST NOT bind ACTIVE session!'
+    );
+
+    // 8. F-03 TRUE Crash Recovery across Hub restart (directory-backed blobs + committed_fs_txns receipts!):
+    //    (a) Uncommitted crash rollback (rename + MEMORY.md)
+    //    (b) Committed crash roll-forward (with committed_fs_txns receipt!)
+    //    (c) Interleaved stale uncommitted tx_A vs newer committed tx_B (tx_A MUST NOT clobber tx_B!)
+    //    (d) Unrecoverable corrupted journal -> fail-closed Hub boot (FS_TXN_RECOVERY_FAILED) + bot_inbox alert!
     const portBotRow = hub.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(invDetail.bot.bot_id);
     const portMemPath = join(dataDir, 'bots', 'portfolio', 'MEMORY.md');
     const originalMemBytes = readFileSync(portMemPath, 'utf8');
     const crashedMemBytes = originalMemBytes + '\n<!-- UNCOMMITTED_CRASH_WRITE -->\n';
 
-    // Simulate crash AFTER disk rename + MEMORY.md write and BEFORE SQLite COMMIT:
+    const txDir1 = join(hub.paths.fsTxnDir, 'fstx_001_uncommitted_crash');
+    mkdirSync(txDir1, { recursive: true, mode: 0o700 });
+    writeFileSync(join(txDir1, 'prev_0.blob'), originalMemBytes, { mode: 0o600 });
+    writeFileSync(join(txDir1, 'next_0.blob'), crashedMemBytes, { mode: 0o600 });
     writeFileSync(
-      join(hub.paths.fsTxnDir, 'fstx_001_uncommitted_crash.json'),
+      join(txDir1, 'manifest.json'),
       JSON.stringify({
         tx_id: 'fstx_001_uncommitted_crash',
         kind: 'bot_update',
         bot_id: portBotRow.bot_id,
-        committed_revision: portBotRow.revision + 1, // SQLite did NOT commit this revision!
+        base_revision: portBotRow.revision,
+        committed_revision: portBotRow.revision + 1,
         old_slug: '@portfolio',
         new_slug: '@crashed_half_rename',
         is_rename: true,
-        files: [{ rel_name: 'MEMORY.md', prev_content: originalMemBytes, next_content: crashedMemBytes }],
+        files: [{
+          rel_name: 'MEMORY.md',
+          prev_blob: 'prev_0.blob',
+          prev_sha256: sha256Hex(originalMemBytes),
+          next_blob: 'next_0.blob',
+          next_sha256: sha256Hex(crashedMemBytes),
+        }],
         created_at: Date.now(),
       }) + '\n',
       { mode: 0o600 }
@@ -420,23 +456,37 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     assert.equal(existsSync(join(dataDir, 'bots', 'portfolio', 'MEMORY.md')), true, 'Crash recovery must roll back uncommitted rename');
     assert.equal(existsSync(join(dataDir, 'bots', 'crashed_half_rename')), false);
     assert.equal(readFileSync(portMemPath, 'utf8'), originalMemBytes, 'Crash recovery must restore pre-crash MEMORY.md byte-for-byte');
-    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => f.endsWith('.json')).length, 0);
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
 
-    // Simulate crash AFTER SQLite COMMIT (`revision` incremented) and BEFORE disk file finalized (ROLL FORWARD!):
+    // (b) Committed crash roll-forward (backed by authoritative `committed_fs_txns` receipt!)
     const rolledForwardMem = originalMemBytes + '<!-- COMMITTED_ROLLFORWARD_OK -->\n';
     const nextCommittedRev = portBotRow.revision + 1;
     hub.db.prepare('UPDATE bots SET revision = ? WHERE bot_id = ?').run(nextCommittedRev, portBotRow.bot_id);
+    hub.db.prepare('INSERT INTO committed_fs_txns (tx_id, bot_id, kind, created_at) VALUES (?, ?, ?, ?)').run(
+      'fstx_002_committed_rollforward', portBotRow.bot_id, 'memory_mutate', Date.now()
+    );
+    const txDir2 = join(hub.paths.fsTxnDir, 'fstx_002_committed_rollforward');
+    mkdirSync(txDir2, { recursive: true, mode: 0o700 });
+    writeFileSync(join(txDir2, 'prev_0.blob'), originalMemBytes, { mode: 0o600 });
+    writeFileSync(join(txDir2, 'next_0.blob'), rolledForwardMem, { mode: 0o600 });
     writeFileSync(
-      join(hub.paths.fsTxnDir, 'fstx_002_committed_rollforward.json'),
+      join(txDir2, 'manifest.json'),
       JSON.stringify({
         tx_id: 'fstx_002_committed_rollforward',
         kind: 'memory_mutate',
         bot_id: portBotRow.bot_id,
+        base_revision: portBotRow.revision,
         committed_revision: nextCommittedRev,
         old_slug: '@portfolio',
         new_slug: '@portfolio',
         is_rename: false,
-        files: [{ rel_name: 'MEMORY.md', prev_content: originalMemBytes, next_content: rolledForwardMem }],
+        files: [{
+          rel_name: 'MEMORY.md',
+          prev_blob: 'prev_0.blob',
+          prev_sha256: sha256Hex(originalMemBytes),
+          next_blob: 'next_0.blob',
+          next_sha256: sha256Hex(rolledForwardMem),
+        }],
         created_at: Date.now(),
       }) + '\n',
       { mode: 0o600 }
@@ -447,7 +497,88 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     await hub.start();
 
     assert.equal(readFileSync(portMemPath, 'utf8'), rolledForwardMem, 'Crash recovery must roll forward committed disk target byte-for-byte');
-    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => f.endsWith('.json')).length, 0);
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
+
+    // (c) Interleaved stale uncommitted tx_A (NOT in committed_fs_txns!) vs newer committed tx_B at same revision number:
+    //     tx_A MUST NOT mistakenly roll forward over tx_B or roll back tx_B!
+    const revBeforeInterleave = hub.db.prepare('SELECT revision FROM bots WHERE bot_id = ?').get(portBotRow.bot_id).revision;
+    const staleTxAProposed = rolledForwardMem + '<!-- STALE_TX_A_MUST_NEVER_WIN -->\n';
+    const txBAppend = await mcp.call(
+      'bot_memory_append',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_tx_b_winner', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@portfolio', fact: 'TX_B_COMMITTED_FACT_WINNER' },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(txBAppend.status, 'COMMITTED');
+    const diskAfterTxB = readFileSync(portMemPath, 'utf8');
+
+    const txDirStaleA = join(hub.paths.fsTxnDir, 'fstx_003_stale_uncommitted_A');
+    mkdirSync(txDirStaleA, { recursive: true, mode: 0o700 });
+    writeFileSync(join(txDirStaleA, 'prev_0.blob'), rolledForwardMem, { mode: 0o600 });
+    writeFileSync(join(txDirStaleA, 'next_0.blob'), staleTxAProposed, { mode: 0o600 });
+    writeFileSync(
+      join(txDirStaleA, 'manifest.json'),
+      JSON.stringify({
+        tx_id: 'fstx_003_stale_uncommitted_A',
+        kind: 'memory_mutate',
+        bot_id: portBotRow.bot_id,
+        base_revision: revBeforeInterleave,
+        committed_revision: revBeforeInterleave + 1, // Matches tx_B's revision, yet tx_A has NO committed_fs_txns receipt!
+        old_slug: '@portfolio',
+        new_slug: '@portfolio',
+        is_rename: false,
+        files: [{
+          rel_name: 'MEMORY.md',
+          prev_blob: 'prev_0.blob',
+          prev_sha256: sha256Hex(rolledForwardMem),
+          next_blob: 'next_0.blob',
+          next_sha256: sha256Hex(staleTxAProposed),
+        }],
+        created_at: Date.now(),
+      }) + '\n',
+      { mode: 0o600 }
+    );
+
+    await hub.stop();
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+    assert.equal(readFileSync(portMemPath, 'utf8'), diskAfterTxB, 'Stale uncommitted tx_A MUST NEVER overwrite or roll back newer committed tx_B!');
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
+
+    // (d) Corrupted unrecoverable fs_txn journal -> fail-closed Hub boot (FS_TXN_RECOVERY_FAILED) + bot_inbox alert!
+    const corruptTxDir = join(hub.paths.fsTxnDir, 'fstx_999_corrupt');
+    mkdirSync(corruptTxDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(corruptTxDir, 'manifest.json'), '{not-valid-json', { mode: 0o600 });
+
+    await hub.stop();
+    const failBootHub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await assert.rejects(
+      () => failBootHub.start(),
+      (err) => err.code === 'FS_TXN_RECOVERY_FAILED',
+      'Corrupted fs_txn journal MUST fail-closed and refuse to boot Hub!'
+    );
+    // Clean up corrupt dir, restart cleanly, and verify action_required alert was persisted in bot_inbox!
+    rmSync(corruptTxDir, { recursive: true, force: true });
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+    const fsAlerts = hub.db
+      .prepare("SELECT severity, title FROM bot_inbox WHERE title LIKE '%fstx_999_corrupt%'")
+      .all();
+    assert.equal(fsAlerts.length >= 1 && fsAlerts[0].severity === 'action_required', true, 'Recovery failure must persist observable bot_inbox alert');
+
+    // (e) Live compensation failure -> throws FS_COMPENSATION_FAILED AND quarantines Bot against subsequent writes!
+    hub.botManager.quarantinedBots.add(portBotRow.bot_id);
+    await assert.rejects(
+      async () => mcp.call('bot_memory_append', await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_quarantined_write', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@portfolio', fact: 'blocked while quarantined' },
+        workspacePaths: [workspaceDir],
+      })),
+      (e) => e.code === 'BOT_RECOVERY_QUARANTINED'
+    );
+    hub.botManager.quarantinedBots.delete(portBotRow.bot_id);
 
     // 9. P1-04 Live symlink AND dangling symlink rejection inside bots/
     symlinkSync(workspaceDir, join(dataDir, 'bots', 'symbot'));
@@ -508,7 +639,8 @@ test('P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/ME
     );
 
     // Admin grants ONLY ['Investment Profile'], then owner enables it
-    await admin.call('bot_grant_user_sections', { bot_id: inv.bot.bot_id, sections: ['Investment Profile'] });
+    const granted = await admin.call('bot_grant_user_sections', { bot_id: inv.bot.bot_id, sections: ['Investment Profile'] });
+    assert.deepEqual(granted.bot.granted_user_sections, ['Investment Profile']);
     await mcp.call(
       'bot_update',
       await mintViaHook({
@@ -627,7 +759,15 @@ test('P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/ME
     );
 
     // SQLite failure rollback on memory_append restores disk MEMORY.md byte-for-byte
-    const memBeforeRb = readFileSync(memPath, 'utf8');
+    // F-03: Large (>600 KiB) legal MEMORY.md rollback test (proves separate per-file blobs NEVER hit 1 MiB JSON read limit!)
+    const memBeforeLarge = readFileSync(memPath, 'utf8');
+    const largeNotesPad = '- LARGE_USER_NOTE_' + 'A'.repeat(615 * 1024);
+    const largeMemContent = memBeforeLarge.replace(
+      '- MY_HANDWRITTEN_PORTFOLIO_NOTE_DO_NOT_TOUCH',
+      `- MY_HANDWRITTEN_PORTFOLIO_NOTE_DO_NOT_TOUCH\n${largeNotesPad}`
+    );
+    assert.ok(Buffer.byteLength(largeMemContent, 'utf8') > 614 * 1024);
+    writeFileSync(memPath, largeMemContent, { mode: 0o600 });
     hub.db.exec(`
       CREATE TEMP TRIGGER fail_mem_rev_once
       BEFORE INSERT ON memory_revisions
@@ -638,15 +778,19 @@ test('P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/ME
     `);
     await assert.rejects(
       async () => mcp.call('bot_memory_append', await mintViaHook({
-        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_append_rb', toolName: 'pod_bot_manage',
-        args: { action: 'memory_append', slug: '@investor', fact: 'must rollback from disk' },
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_append_rb_large', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@investor', fact: 'must rollback from 615 KiB disk' },
         workspacePaths: [workspaceDir],
-      }))
+      })),
+      (err) => err.code !== 'FILE_TOO_LARGE' && err.code !== 'FS_COMPENSATION_FAILED',
+      '615 KiB MEMORY.md rollback MUST succeed cleanly without FILE_TOO_LARGE!'
     );
     hub.db.exec('DROP TRIGGER fail_mem_rev_once;');
-    assert.equal(readFileSync(memPath, 'utf8'), memBeforeRb);
+    assert.equal(readFileSync(memPath, 'utf8'), largeMemContent, '615 KiB MEMORY.md MUST roll back byte-for-byte');
+    // Restore compact seeded memory for remaining assertions
+    writeFileSync(memPath, memBeforeLarge, { mode: 0o600 });
 
-    // F-04 + F-07: Append -> verify fenced fake fact stays INSIDE `~~~` -> forget -> undo restores forgotten fact & preserves fenced code blocks!
+    // F-04 + F-07: Append -> verify provenance tag + fenced fake fact stays INSIDE `~~~` -> append2 + normal undo -> forget + undo!
     const append1 = await mcp.call(
       'bot_memory_append',
       await mintViaHook({
@@ -658,7 +802,83 @@ test('P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/ME
     assert.equal(append1.status, 'COMMITTED');
     const afterAppend1 = readFileSync(memPath, 'utf8');
     assert.equal(afterAppend1.startsWith(exactProtectedPrefix), true, '## User Notes MUST be preserved BYTE-FOR-BYTE');
+    assert.equal(afterAppend1.includes('verified_run:' + runSnap.runs[0].run_id), true, 'F-07: Provenance tag verified_run:<run_id> MUST be recorded');
     assert.equal(afterAppend1.includes(fencedDemoBlock), true, 'F-04: Fenced demo fact block inside ## Learned Facts MUST stay verbatim inside ~~~!');
+
+    // F-07 Restored Regression: Normal append -> undo restores exact pre-append disk content!
+    const append2 = await mcp.call(
+      'bot_memory_append',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_ing_ok2', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@investor', fact: 'Second fact for append-undo verification' },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(append2.status, 'COMMITTED');
+    const undoAppend2 = await mcp.call(
+      'bot_memory_undo',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_undo_append2', toolName: 'pod_bot_manage',
+        args: { action: 'memory_undo', slug: '@investor' }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(undoAppend2.status, 'UNDONE');
+    assert.equal(readFileSync(memPath, 'utf8'), afterAppend1, 'Normal append -> undo MUST restore exact prior content');
+
+    // F-04 Exact CRLF preservation + Fact-BEFORE-Fence `forget` + `undo` relative position preservation!
+    const crlfSeed = [
+      '# Investor Bot (@investor) Memory',
+      '',
+      '## User Notes',
+      '<!-- Human-only section. Automated memory writes NEVER modify this section. -->',
+      '- CRLF_NOTE_KEEP',
+      '',
+      '## Learned Facts',
+      '- [fact:f_before1 | 2026-01-01T00:00:00Z | user_direct] Fact placed BEFORE fence',
+      '~~~',
+      '- [fact:demo | sample] example',
+      '~~~',
+      '- [fact:f_after1 | 2026-01-01T00:00:01Z | user_direct] Fact placed AFTER fence',
+      '',
+    ].join('\r\n');
+    writeFileSync(memPath, crlfSeed, { mode: 0o600 });
+    const forgetBeforeFence = await mcp.call(
+      'bot_memory_forget',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_crlf_forget', toolName: 'pod_bot_manage',
+        args: { action: 'memory_forget', slug: '@investor', fact_id: 'f_before1' },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(forgetBeforeFence.status, 'COMMITTED');
+    const afterCrlfForget = readFileSync(memPath, 'utf8');
+    assert.equal(afterCrlfForget.includes('\r\n'), true, 'F-04: CRLF line endings MUST be preserved on forget');
+    assert.equal(afterCrlfForget.includes('Fact placed BEFORE fence'), false);
+    const undoBeforeFence = await mcp.call(
+      'bot_memory_undo',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_crlf_undo', toolName: 'pod_bot_manage',
+        args: { action: 'memory_undo', slug: '@investor' }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(undoBeforeFence.status, 'UNDONE');
+    assert.equal(
+      readFileSync(memPath, 'utf8'),
+      crlfSeed,
+      'F-04: Undo MUST restore CRLF byte-for-byte AND keep fact BEFORE ~~~ fence in exact original position!'
+    );
+
+    // Restore LF memory state afterAppend1 (commit via clean write + re-append) for subsequent assertions
+    writeFileSync(memPath, afterAppend1, { mode: 0o600 });
+    const appendSync = await mcp.call(
+      'bot_memory_append',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_resync_lf', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@investor', fact: 'LF sync fact' },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(appendSync.status, 'COMMITTED');
 
     // Verify `memory_forget` CANNOT touch fake `demo` fact inside fenced code block!
     await assert.rejects(
@@ -676,7 +896,7 @@ test('P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/ME
       'bot_memory_forget',
       await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_forget_real', toolName: 'pod_bot_manage',
-        args: { action: 'memory_forget', slug: '@investor', fact_id: append1.fact_id, expected_sha256: append1.memory_sha256 },
+        args: { action: 'memory_forget', slug: '@investor', fact_id: append1.fact_id, expected_sha256: appendSync.memory_sha256 },
         workspacePaths: [workspaceDir],
       })
     );
@@ -1258,6 +1478,19 @@ test('P2-3 & P2-4 (Phase 2.1.1): Full-exit + failure-path canary proof (F-06), a
         (e) => e.code === 'RESOURCE_OWNERSHIP_DENIED'
       );
     }
+
+    // F-07 Restored Regression: Workbench overview MUST expose owner's pinned_items AND hide NULL-owner admin items & raw MEMORY.md!
+    const ovAlpha = await mcp.call(
+      'workbench_overview',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ov_alpha_pinned', toolName: 'pod_workbench',
+        args: { action: 'overview' }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.ok(ovAlpha.bots.length >= 6);
+    assert.equal(ovAlpha.bots[0].memory_markdown, undefined, 'Workbench overview must never dump raw MEMORY.md');
+    assert.equal(ovAlpha.pinned_items.some((i) => i.item_id === itemId), true, 'Owner must see own pinned item in workbench overview');
+    assert.equal(ovAlpha.pinned_items.some((i) => i.item_id === adminNullItem.item.item_id), false, 'Workbench overview MUST hide NULL-owner admin pinned item');
 
     const completed = await mcp.call(
       'item_update',

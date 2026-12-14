@@ -338,22 +338,27 @@ export class AgentPodHub {
     this.receiptKey = loadOrCreateSecret(this.paths.receiptKeyPath, 32);
     this.uiCapKey = loadOrCreateSecret(this.paths.uiCapKeyPath, 32);
 
-    this.db = openStateDb(this.paths.dbPath);
+    try {
+      this.db = openStateDb(this.paths.dbPath);
 
-    await this.recoverInFlightTasks();
+      await this.recoverInFlightTasks();
 
-    if (existsSync(this.paths.socketPath)) {
-      try { unlinkSync(this.paths.socketPath); } catch {}
-    }
+      if (existsSync(this.paths.socketPath)) {
+        try { unlinkSync(this.paths.socketPath); } catch {}
+      }
 
-    this.server = net.createServer((conn) => this.#handleSocketConnection(conn));
-    await new Promise((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(this.paths.socketPath, () => {
-        try { chmodSync(this.paths.socketPath, 0o600); } catch {}
-        resolve();
+      this.server = net.createServer((conn) => this.#handleSocketConnection(conn));
+      await new Promise((resolve, reject) => {
+        this.server.once('error', reject);
+        this.server.listen(this.paths.socketPath, () => {
+          try { chmodSync(this.paths.socketPath, 0o600); } catch {}
+          resolve();
+        });
       });
-    });
+    } catch (bootErr) {
+      await this.stop().catch(() => {});
+      throw bootErr;
+    }
 
     writeFileSync(
       this.paths.hubMetaPath,

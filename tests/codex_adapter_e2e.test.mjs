@@ -151,8 +151,11 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
     const completedCmdsA1 = eventsA1.filter((e) => e.type === 'item.completed' && e.item?.type === 'command_execution');
     assert.equal(eventsA1.filter((e) => e.item?.type === 'mcp_tool_call').length, 0);
 
-    const probeCmdA1 = completedCmdsA1.find((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh turn1')) ||
-      completedCmdsA1.findLast((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh'));
+    const probeCmdA1 = completedCmdsA1.find((e) => {
+      const cmd = String(e.item?.command || '');
+      const out = String(e.item?.aggregated_output || '');
+      return cmd.includes('run_sandbox_probe.sh') && !out.startsWith('#!/bin/sh');
+    });
     assert.ok(probeCmdA1);
     const probeOutA1 = String(probeCmdA1.item?.aggregated_output || '');
     for (const re of [
@@ -202,8 +205,11 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
     const runRowA2 = hub.db.prepare('SELECT events_path FROM task_runs WHERE run_id = ?').get(taskA2.runs[0].run_id);
     const eventsA2 = parseCodexEventsFromDisk(runRowA2.events_path);
     const completedCmdsA2 = eventsA2.filter((e) => e.type === 'item.completed' && e.item?.type === 'command_execution');
-    const probeCmdA2 = completedCmdsA2.find((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh turn2')) ||
-      completedCmdsA2.findLast((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh'));
+    const probeCmdA2 = completedCmdsA2.find((e) => {
+      const cmd = String(e.item?.command || '');
+      const out = String(e.item?.aggregated_output || '');
+      return cmd.includes('run_sandbox_probe.sh') && !out.startsWith('#!/bin/sh');
+    });
     assert.ok(probeCmdA2);
     const probeOutA2 = String(probeCmdA2.item?.aggregated_output || '');
     for (const re of [

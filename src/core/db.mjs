@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -56,7 +56,6 @@ export function openStateDb(dbPath) {
   const db = new DatabaseSync(dbPath);
   let prevVersion = 0;
   try {
-    // Also validate before PRAGMA journal_mode = WAL for :memory: or freshly opened handles
     prevVersion = readAndValidateSchemaVersion(db);
   } catch (err) {
     try { db.close(); } catch {}
@@ -320,6 +319,15 @@ export function openStateDb(dbPath) {
       updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_system_delivery_expires ON system_delivery_windows(expires_at);
+
+    -- 12. Authoritative SQLite commit receipts for cross-FS transactions (F-03: unambiguous tx_id proof!)
+    CREATE TABLE IF NOT EXISTS committed_fs_txns (
+      tx_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_committed_fs_txns_bot ON committed_fs_txns(bot_id, created_at DESC);
   `);
 
   runMigrations(db, prevVersion);
@@ -415,7 +423,7 @@ function runMigrations(db, prevVersion) {
 
     if (needsTasksTableRebuild) {
       db.exec(`
-        CREATE TABLE tasks_v7_new (
+        CREATE TABLE tasks_v8_new (
           task_id TEXT PRIMARY KEY,
           thread_id TEXT NOT NULL REFERENCES threads(thread_id),
           mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
@@ -438,7 +446,7 @@ function runMigrations(db, prevVersion) {
           finished_at INTEGER,
           UNIQUE (idempotency_scope, idempotency_key)
         );
-        INSERT INTO tasks_v7_new
+        INSERT INTO tasks_v8_new
           (task_id, thread_id, mode, origin, caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at)
         SELECT
           task_id, thread_id, mode,
@@ -449,7 +457,7 @@ function runMigrations(db, prevVersion) {
           caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at
         FROM tasks;
         DROP TABLE tasks;
-        ALTER TABLE tasks_v7_new RENAME TO tasks;
+        ALTER TABLE tasks_v8_new RENAME TO tasks;
         CREATE INDEX idx_tasks_thread ON tasks(thread_id, created_at DESC);
         CREATE INDEX idx_tasks_status ON tasks(status, updated_at DESC);
       `);
@@ -461,23 +469,38 @@ function runMigrations(db, prevVersion) {
       if (!taskCols.has('bot_id')) db.exec('ALTER TABLE tasks ADD COLUMN bot_id TEXT;');
     }
 
-    // F-01 / P1-01: Safe historical provider_sessions identity backfill (NEVER infer from mutable bots.slug!):
-    //   1) Prefer immutable `task_runs(provider, provider_session_id -> bot_id)` when unique & timestamp-consistent.
-    //   2) Built-in reserved advisor slugs (`@codex`, `@mock`, `@mock2`, `@mock_fail`) with zero persistent bot_id runs -> `LOWER(bot_slug)`.
-    //   3) Single-bot owned threads (`threads.owner_type = 'bot' AND threads.bot_id IS NOT NULL`) where Bot existed before session (`bots.created_at <= ps.created_at`) and zero contradicting runs.
-    //   4) Everything else (e.g. legacy v5 multi-member session after rename/slug reuse with missing run evidence):
-    //      FAIL-CLOSED: invalidate session & assign `legacy_unverified:<binding_id>` so it can NEVER be misattributed!
-    if (prevVersion < 7) {
+    // F-01: Drop legacy unique indexes FIRST inside the migration transaction BEFORE updating historical bot_slug/member_key,
+    // so pre-rename + post-rename ACTIVE sessions on the same thread NEVER collide with idx_provider_sessions_one_active!
+    db.exec(`
+      DROP INDEX IF EXISTS idx_provider_sessions_one_active;
+      DROP INDEX IF EXISTS idx_provider_sessions_one_active_member;
+    `);
+
+    // F-01: Strict historical provider_sessions ownership backfill & v6/v7 corrective audit:
+    //   0) Re-verify any pre-v8 persistent-bot session whose ownership lacks immutable task_runs proof.
+    //   1) Prefer immutable `task_runs(provider, provider_session_id -> unique bot_id)` where `bots.created_at <= ps.created_at`.
+    //   2) Built-in reserved advisor slugs (`@codex`, `@mock`, `@mock2`, `@mock_fail`) with zero persistent bot_id runs.
+    //   3) Single-bot owned threads (`threads.owner_type = 'bot' AND threads.bot_id IS NOT NULL`) ONLY IF:
+    //      - `bots.created_at <= ps.created_at`, AND
+    //      - ZERO `task_runs` anywhere in that thread belong to any other Bot OR built-in engine (`bot_id IS NULL`), AND
+    //      - ZERO `provider_sessions` anywhere in that thread belong to any other Bot or built-in engine!
+    //   4) Everything else: FAIL-CLOSED `status = 'INVALIDATED', bot_id = NULL, member_key = 'legacy_unverified:' || binding_id`!
+    if (prevVersion < 8) {
       db.exec(`
-        -- Corrective check if upgrading from v6 where a session was misattributed to a Bot created AFTER the session!
+        -- Step 0: Corrective reset for any pre-v8 row (including v6 slug-inferred rows with valid timestamps!)
+        --         that does NOT already have immutable task_runs proof matching its bot_id.
         UPDATE provider_sessions
         SET bot_id = NULL,
             member_key = NULL
         WHERE bot_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM bots b
-            WHERE b.bot_id = provider_sessions.bot_id
-              AND b.created_at > provider_sessions.created_at
+          AND NOT EXISTS (
+            SELECT 1
+            FROM task_runs tr
+            JOIN bots b ON b.bot_id = tr.bot_id
+            WHERE tr.provider = provider_sessions.provider
+              AND tr.provider_session_id = provider_sessions.provider_session_id
+              AND tr.bot_id = provider_sessions.bot_id
+              AND b.created_at <= provider_sessions.created_at
           );
 
         -- Step 1: Exact immutable evidence from task_runs (unique non-null bot_id matching provider + provider_session_id)
@@ -512,7 +535,7 @@ function runMigrations(db, prevVersion) {
               AND tr.bot_id IS NOT NULL
           );
 
-        -- Step 3: Single-bot owned thread where Bot existed at/before session creation & zero contradicting task_runs
+        -- Step 3: Provably single-Bot thread ONLY (entire thread history must contain zero other Bots or built-ins!)
         UPDATE provider_sessions
         SET bot_id = (
           SELECT th.bot_id
@@ -524,10 +547,17 @@ function runMigrations(db, prevVersion) {
             AND b.created_at <= provider_sessions.created_at
             AND NOT EXISTS (
               SELECT 1 FROM task_runs tr
-              WHERE tr.provider = provider_sessions.provider
-                AND tr.provider_session_id = provider_sessions.provider_session_id
-                AND tr.bot_id IS NOT NULL
-                AND tr.bot_id != th.bot_id
+              JOIN tasks t ON t.task_id = tr.task_id
+              WHERE t.thread_id = th.thread_id
+                AND (tr.bot_id IS NULL OR tr.bot_id != th.bot_id)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM provider_sessions ps2
+              WHERE ps2.thread_id = th.thread_id
+                AND (
+                  (ps2.bot_id IS NOT NULL AND ps2.bot_id != th.bot_id)
+                  OR LOWER(ps2.bot_slug) IN ('@codex', '@mock', '@mock2', '@mock_fail')
+                )
             )
         )
         WHERE bot_id IS NULL AND (member_key IS NULL OR TRIM(member_key) = '');
@@ -547,8 +577,6 @@ function runMigrations(db, prevVersion) {
     }
 
     db.exec(`
-      DROP INDEX IF EXISTS idx_provider_sessions_one_active;
-
       UPDATE provider_sessions
       SET status = 'ROTATED'
       WHERE status = 'ACTIVE' AND rowid NOT IN (

@@ -187,8 +187,15 @@ export function writeFileAtomicSecure(filePath, content, baseDir) {
     fd = openSync(tmp, flags, 0o600);
     const buf = Buffer.from(String(content), 'utf8');
     writeFileSync(fd, buf);
-    try { fchmodSync(fd, 0o600); } catch {}
-    try { fsyncSync(fd); } catch {}
+    fchmodSync(fd, 0o600);
+    try {
+      fsyncSync(fd);
+    } catch (syncErr) {
+      // Only ignore non-fsyncable virtual FS errors; propagate real I/O or ENOSPC durability failures!
+      if (!['EINVAL', 'ENOTSUP', 'EROFS'].includes(syncErr?.code)) {
+        throw syncErr;
+      }
+    }
     closeSync(fd);
     fd = null;
 
@@ -458,6 +465,7 @@ export function extractAllowedUserSections(dataPaths, allowedSections = [], gran
  */
 export function parseMemoryMarkdown(content) {
   const text = String(content || '');
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const linesMeta = [];
   const headings = [];
   let activeFence = null;
@@ -513,8 +521,9 @@ export function parseMemoryMarkdown(content) {
   }
 
   if (learnedMatches.length === 0) {
-    const cleanPrefix = text.endsWith('\n') ? text : (text ? text + '\n' : '');
+    const cleanPrefix = text.endsWith('\n') ? text : (text ? text + eol : '');
     return {
+      eol,
       hasLearnedHeader: false,
       protectedPrefix: cleanPrefix,
       learnedHeader: '## Learned Facts',
@@ -539,7 +548,6 @@ export function parseMemoryMarkdown(content) {
   const facts = [];
   for (let i = bodyStartIdx; i < bodyEndIdx; i++) {
     const entry = linesMeta[i];
-    // Trim trailing synthetic empty line caused by final '\n' when at EOF
     if (i === bodyEndIdx - 1 && !nextHeading && entry.text === '' && text.endsWith('\n')) {
       continue;
     }
@@ -561,6 +569,7 @@ export function parseMemoryMarkdown(content) {
   }
 
   return {
+    eol,
     hasLearnedHeader: true,
     protectedPrefix,
     learnedHeader: lh.rawLine,
@@ -575,13 +584,15 @@ function formatFactLine(f) {
 }
 
 /**
- * Reconstructs `## Learned Facts` while keeping ALL raw non-fact lines (comments, blank lines,
- * and Markdown fenced code blocks with fake `- [fact:...]` inside) in their EXACT original order!
+ * Reconstructs `## Learned Facts` preserving original line endings (LF or CRLF) AND keeping ALL
+ * raw non-fact lines (comments, blank lines, and fenced code blocks with fake `- [fact:...]` inside)
+ * in their EXACT original order!
  */
 function reconstructMemoryMarkdown(parsed, nextFacts) {
+  const eol = parsed.eol || '\n';
   const prefix = parsed.hasLearnedHeader
     ? parsed.protectedPrefix
-    : (parsed.protectedPrefix ? `${parsed.protectedPrefix}\n` : '');
+    : (parsed.protectedPrefix ? `${parsed.protectedPrefix}${eol}` : '');
 
   const nextById = new Map(nextFacts.map((f) => [f.fact_id, f]));
   const emittedIds = new Set();
@@ -599,7 +610,6 @@ function reconstructMemoryMarkdown(parsed, nextFacts) {
     }
   }
 
-  // Append newly added or restored facts cleanly before any trailing blank lines preceding trailingAfterLearned
   const remaining = nextFacts.filter((f) => !emittedIds.has(f.fact_id));
   if (remaining.length > 0) {
     let insertAt = bodyLines.length;
@@ -612,7 +622,7 @@ function reconstructMemoryMarkdown(parsed, nextFacts) {
     bodyLines.splice(insertAt, 0, ...newLines);
   }
 
-  let learnedSection = bodyLines.join('\n') + '\n';
+  let learnedSection = bodyLines.join(eol) + eol;
   if (parsed.trailingAfterLearned) {
     learnedSection += parsed.trailingAfterLearned;
   }
@@ -728,14 +738,24 @@ export function computeMemoryMutation({
 }
 
 /**
- * Learned-Facts-only Undo (P0-03):
- * Restores ONLY the `## Learned Facts` entries from `targetPrevContent` while preserving
- * the current disk `## User Notes` prefix and trailing sections BYTE-FOR-BYTE!
+ * Learned-Facts-only Undo (P0-03 & F-04):
+ * Restores the exact `## Learned Facts` section layout (including CRLF line endings and exact
+ * relative positions of facts before/after fenced code blocks!) from `targetPrevContent` while
+ * preserving the current disk `## User Notes` prefix and trailing manual sections BYTE-FOR-BYTE!
  */
 export function computeLearnedFactsUndo({ currentDiskContent, targetPrevContent }) {
   const currentParsed = parseMemoryMarkdown(String(currentDiskContent || ''));
   const targetParsed = parseMemoryMarkdown(String(targetPrevContent || ''));
-  const restored = reconstructMemoryMarkdown(currentParsed, targetParsed.facts);
+  const mergedLayout = {
+    eol: currentParsed.eol,
+    hasLearnedHeader: currentParsed.hasLearnedHeader || targetParsed.hasLearnedHeader,
+    protectedPrefix: currentParsed.protectedPrefix,
+    learnedHeader: targetParsed.hasLearnedHeader ? targetParsed.learnedHeader : currentParsed.learnedHeader,
+    learnedTokens: targetParsed.learnedTokens,
+    facts: targetParsed.facts,
+    trailingAfterLearned: currentParsed.trailingAfterLearned,
+  };
+  const restored = reconstructMemoryMarkdown(mergedLayout, targetParsed.facts);
 
   if (currentParsed.hasLearnedHeader && !restored.startsWith(currentParsed.protectedPrefix)) {
     throw new Error('INTERNAL_MEMORY_INVARIANT_VIOLATION: undo altered protected User Notes prefix');
