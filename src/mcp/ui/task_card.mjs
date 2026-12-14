@@ -73,6 +73,7 @@ export function renderTaskCardHtml() {
       let initialized = false;
       let nextRpcId = 100;
       let currentTaskId = null;
+      let currentCancelToken = null;
       let pollTimer = null;
       let inFlight = 0;
       const pending = new Map();
@@ -85,7 +86,7 @@ export function renderTaskCardHtml() {
       }
 
       function callAppTool(name, args) {
-        if (inFlight >= 2) return Promise.resolve(null); // Stay strictly below host's 4-call concurrency cap
+        if (inFlight >= 2) return Promise.resolve(null);
         inFlight++;
         const id = nextRpcId++;
         return new Promise((resolve) => {
@@ -108,6 +109,7 @@ export function renderTaskCardHtml() {
       function renderSnapshot(snap) {
         if (!snap || !snap.task_id) return;
         currentTaskId = snap.task_id;
+        currentCancelToken = snap.ui_cancel_token || null;
         document.getElementById('task-id').textContent = snap.task_id;
         const pill = document.getElementById('status-pill');
         pill.textContent = snap.status;
@@ -115,7 +117,7 @@ export function renderTaskCardHtml() {
 
         const isRunning = snap.status === 'RUNNING' || snap.status === 'QUEUED';
         const cancelBtn = document.getElementById('cancel-btn');
-        cancelBtn.style.display = isRunning ? 'inline-block' : 'none';
+        cancelBtn.style.display = (isRunning && currentCancelToken) ? 'inline-block' : 'none';
 
         const container = document.getElementById('runs');
         container.textContent = '';
@@ -156,14 +158,18 @@ export function renderTaskCardHtml() {
       }
 
       document.getElementById('cancel-btn').addEventListener('click', async () => {
-        if (!currentTaskId) return;
+        if (!currentTaskId || !currentCancelToken) return;
         document.getElementById('cancel-btn').disabled = true;
-        const res = await callAppTool('pod_app_cancel_task', { task_id: currentTaskId });
+        const res = await callAppTool('pod_app_cancel_task', {
+          task_id: currentTaskId,
+          ui_cancel_token: currentCancelToken,
+        });
         document.getElementById('cancel-btn').disabled = false;
         if (res && res.structuredContent) renderSnapshot(res.structuredContent);
       });
 
       window.addEventListener('message', (ev) => {
+        if (ev.source !== window.parent) return;
         const msg = ev.data;
         if (!msg || msg.jsonrpc !== '2.0') return;
         if (msg.id === 1 && msg.result && !initialized) {
@@ -193,7 +199,7 @@ export function renderTaskCardHtml() {
 
       window.parent.postMessage({
         jsonrpc: '2.0', id: 1, method: 'ui/initialize',
-        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodTaskCard', version: '0.1.0' }, appCapabilities: {} }
+        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodTaskCard', version: '0.1.1' }, appCapabilities: {} }
       }, '*');
     })();
   </script>

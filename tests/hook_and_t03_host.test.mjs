@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -11,8 +12,8 @@ const EVIDENCE_FILE = join(__dirname, '..', 'docs', 'evidence', 't02_t03_host_de
 const LS_ADDR = process.env.ANTIGRAVITY_LS_ADDRESS;
 const CSRF = process.env.ANTIGRAVITY_CSRF_TOKEN;
 const PROJECT_ID = process.env.ANTIGRAVITY_PROJECT_ID;
-const APP_DATA = process.env.ANTIGRAVITY_APP_DATA_DIR || '/Users/yang/.gemini/antigravity';
-const AGENTAPI = '/Users/yang/.gemini/antigravity/bin/agentapi';
+const APP_DATA = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
+const AGENTAPI = process.env.AGENTAPI_BIN || join(APP_DATA, 'bin', 'agentapi');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -44,57 +45,103 @@ function sendPlainAgentApi(convId, content) {
   }
 }
 
-test('T02 & T03 (Phase 0.1): Empirical plain send-message behavior on idle, genuinely RUNNING, and ARCHIVED conversations', async (t) => {
+/**
+ * Parses transcript.jsonl line-by-line from `startLineIndex` onward and separates
+ * user-input lines from non-user (assistant/model) response lines so echoed prompt strings
+ * can NEVER cause an ACK false positive!
+ */
+function inspectTranscriptSinceLine(transcriptPath, startLineIndex, expectedComputedAnswer) {
+  if (!existsSync(transcriptPath)) {
+    return { totalLines: 0, newAssistantLines: 0, computedAnswerInAssistantStep: false };
+  }
+  const lines = readFileSync(transcriptPath, 'utf8').split('\n').filter((l) => l.trim());
+  const slice = lines.slice(startLineIndex);
+  let newAssistantLines = 0;
+  let computedAnswerInAssistantStep = false;
+
+  for (const raw of slice) {
+    let step;
+    try {
+      step = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    const typeStr = String(step?.type || step?.role || step?.step_type || '').toLowerCase();
+    const isUserStep =
+      typeStr.includes('user') ||
+      Boolean(step?.user_input) ||
+      Boolean(step?.userInput);
+    if (!isUserStep) {
+      newAssistantLines += 1;
+      if (raw.includes(expectedComputedAnswer)) {
+        computedAnswerInAssistantStep = true;
+      }
+    }
+  }
+  return {
+    totalLines: lines.length,
+    newAssistantLines,
+    computedAnswerInAssistantStep,
+  };
+}
+
+test('T02 & T03 (Phase 1.1): Non-echo computed-math verification of plain send-message on IDLE, RUNNING, and ARCHIVED conversations', async (t) => {
   if (!LS_ADDR || !CSRF || !existsSync(AGENTAPI)) {
-    t.skip('INCONCLUSIVE: Not running inside an active Antigravity Language Server environment');
+    t.skip('HOST_ENV_ABSENT: Requires active Antigravity Language Server environment to run empirical host probe');
     return;
   }
 
   let convId = null;
-  const evidence = { timestamp: new Date().toISOString(), lsVersion: process.env.ANTIGRAVITY_LS_VERSION || 'unknown' };
+  const evidence = {
+    timestamp: new Date().toISOString(),
+    lsVersion: process.env.ANTIGRAVITY_LS_VERSION || 'unknown',
+  };
 
   try {
-    // 1. Create conversation with a multi-sentence generation Turn 1 so we catch it genuinely in RUN_STATE_RUNNING!
+    // 1. Create conversation with a multi-paragraph Turn 1 so we observe RUN_STATE_RUNNING
     const createRes = await convRpc('CreateConversation', {
       projectId: PROJECT_ID,
-      title: '[AgentPod-Test] T02/T03 Delivery Matrix',
+      title: '[AgentPod-Test] T02/T03 Non-Echo Delivery Matrix',
       tags: ['agent-pod-autotest'],
       model: 'flash',
-      prompt: [{ text: 'Write a 250-word explanation of how B-trees work in SQLite. Call no tools.' }],
+      prompt: [{ text: 'Write a 140-word explanation of how Write-Ahead Logging works in SQLite. Call no tools.' }],
     });
     assert.equal(createRes.status, 200);
     convId = (createRes.data?.conversation || createRes.data)?.id;
     assert.ok(convId, 'Must obtain created conversationId');
 
-    // Wait until GetConversation explicitly confirms RUN_STATE_RUNNING
+    const transcriptPath = join(APP_DATA, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+
     let confirmedBusy = false;
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 35; i++) {
       const g = await convRpc('GetConversation', { conversationId: convId });
       const rs = (g.data?.conversation || g.data)?.state?.runState;
       if (rs === 'RUN_STATE_RUNNING') {
         confirmedBusy = true;
         break;
       }
-      await sleep(80);
+      await sleep(70);
     }
 
-    // Send plain `agentapi send-message` (NO --as-user!) WHILE confirmedBusy!
+    // Notice "437" NEVER appears anywhere in the sent prompt!
+    const linesBeforeBusy = existsSync(transcriptPath)
+      ? readFileSync(transcriptPath, 'utf8').split('\n').filter((l) => l.trim()).length
+      : 0;
+
     let busySendRes = null;
     if (confirmedBusy) {
       busySendRes = sendPlainAgentApi(
         convId,
-        'Busy-queue probe token BUSY_PROBE_991: once you finish the B-tree explanation, reply with token BUSY_ACK_991 and call no tools.'
+        'Busy probe BUSY_P11: compute 19 multiplied by 23 and output the exact string ANS_BUSY_ followed immediately by that integer. Call no tools.'
       );
     }
 
-    // Wait for conversation to settle to RUN_STATE_IDLE
     let settledAfterBusy = false;
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 160; i++) {
       const g = await convRpc('GetConversation', { conversationId: convId });
       const rs = (g.data?.conversation || g.data)?.state?.runState;
       if (rs === 'RUN_STATE_IDLE') {
-        // Wait an extra 800ms to confirm it didn't just transition between queued turns
-        await sleep(800);
+        await sleep(900);
         const g2 = await convRpc('GetConversation', { conversationId: convId });
         if (((g2.data?.conversation || g2.data)?.state?.runState) === 'RUN_STATE_IDLE') {
           settledAfterBusy = true;
@@ -105,28 +152,22 @@ test('T02 & T03 (Phase 0.1): Empirical plain send-message behavior on idle, genu
     }
     assert.equal(settledAfterBusy, true, 'Conversation must settle back to RUN_STATE_IDLE');
 
-    const transcriptPath = join(APP_DATA, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
-    const transcriptAfterBusy = existsSync(transcriptPath) ? readFileSync(transcriptPath, 'utf8') : '';
+    const busyCheck = inspectTranscriptSinceLine(transcriptPath, linesBeforeBusy, 'ANS_BUSY_437');
     evidence.T03_busy_delivery = {
       confirmedRunningAtSendTime: confirmedBusy,
       cliSendExitCode: busySendRes?.code ?? null,
-      probeTokenRecordedInTranscript: transcriptAfterBusy.includes('BUSY_PROBE_991'),
-      modelProcessedBusyAck: transcriptAfterBusy.includes('BUSY_ACK_991'),
+      computedAnswer437InAssistantStep: confirmedBusy ? busyCheck.computedAnswerInAssistantStep : 'NOT_CAPTURED_BUSY',
     };
-
     if (confirmedBusy) {
-      assert.equal(busySendRes.code, 0, 'Plain send-message during RUN_STATE_RUNNING must not fail');
-      assert.equal(
-        evidence.T03_busy_delivery.probeTokenRecordedInTranscript,
-        true,
-        'Busy message payload must be recorded in target transcript'
-      );
+      assert.equal(busySendRes.code, 0);
+      assert.equal(busyCheck.computedAnswerInAssistantStep, true, 'Queued busy message must be evaluated by model to ANS_BUSY_437');
     }
 
-    // 2. T02 Idle Wakeup with content verification in transcript!
+    // 2. T02 Idle Wakeup: compute 17 * 29 = 493 ("493" NEVER appears in the prompt!)
+    const linesBeforeIdle = busyCheck.totalLines;
     const idleSendRes = sendPlainAgentApi(
       convId,
-      'Idle-wake probe token IDLE_PROBE_552: reply with exact token IDLE_ACK_552 and call no tools.'
+      'Idle probe IDLE_P11: compute 17 multiplied by 29 and output the exact string ANS_IDLE_ followed immediately by that integer. Call no tools.'
     );
     assert.equal(idleSendRes.code, 0);
 
@@ -138,17 +179,17 @@ test('T02 & T03 (Phase 0.1): Empirical plain send-message behavior on idle, genu
       if (sawRunningOnIdle && rs === 'RUN_STATE_IDLE') break;
       await sleep(300);
     }
-    await sleep(400);
-    const transcriptAfterIdle = readFileSync(transcriptPath, 'utf8');
+    await sleep(500);
+
+    const idleCheck = inspectTranscriptSinceLine(transcriptPath, linesBeforeIdle, 'ANS_IDLE_493');
     evidence.T02_idle_wakeup = {
       observedRunningTransition: sawRunningOnIdle,
-      probeTokenInTranscript: transcriptAfterIdle.includes('IDLE_PROBE_552'),
-      modelRepliedWithIdleAck: transcriptAfterIdle.includes('IDLE_ACK_552'),
+      newAssistantStepsAfterSend: idleCheck.newAssistantLines,
+      computedAnswer493InAssistantStep: idleCheck.computedAnswerInAssistantStep,
     };
-    assert.equal(evidence.T02_idle_wakeup.probeTokenInTranscript, true);
-    assert.equal(evidence.T02_idle_wakeup.modelRepliedWithIdleAck, true, 'Target model must actually consume message and emit IDLE_ACK_552');
+    assert.equal(idleCheck.computedAnswerInAssistantStep, true, 'Idle conversation MUST wake and compute ANS_IDLE_493 in assistant step');
 
-    // 3. T03 Archived Conversation Delivery Behavior (using plain send-message, NOT rejected --as-user!)
+    // 3. T03 Archived Conversation Delivery Behavior: compute 13 * 31 = 403 ("403" NEVER appears in the prompt!)
     const archUpdate = await convRpc('UpdateConversation', {
       conversationId: convId,
       annotations: { archived: true },
@@ -158,28 +199,44 @@ test('T02 & T03 (Phase 0.1): Empirical plain send-message behavior on idle, genu
     const checkArch = await convRpc('GetConversation', { conversationId: convId });
     assert.equal((checkArch.data?.conversation || checkArch.data)?.annotations?.archived, true);
 
+    const linesBeforeArch = idleCheck.totalLines;
     const archSendRes = sendPlainAgentApi(
       convId,
-      'Archived-wake probe token ARCH_PROBE_334: reply with ARCH_ACK_334 and call no tools.'
+      'Archived probe ARCH_P11: compute 13 multiplied by 31 and output the exact string ANS_ARCH_ followed immediately by that integer. Call no tools.'
     );
+    assert.equal(archSendRes.code, 0);
+
     let sawRunningOnArchived = false;
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 55; i++) {
       const g = await convRpc('GetConversation', { conversationId: convId });
       const rs = (g.data?.conversation || g.data)?.state?.runState;
       if (rs === 'RUN_STATE_RUNNING') sawRunningOnArchived = true;
       if (sawRunningOnArchived && rs === 'RUN_STATE_IDLE') break;
       await sleep(300);
     }
-    await sleep(400);
+    await sleep(500);
+
     const afterArchState = await convRpc('GetConversation', { conversationId: convId });
-    const transcriptAfterArch = readFileSync(transcriptPath, 'utf8');
+    const archFlagAfter = (afterArchState.data?.conversation || afterArchState.data)?.annotations?.archived;
+    const archCheck = inspectTranscriptSinceLine(transcriptPath, linesBeforeArch, 'ANS_ARCH_403');
 
     evidence.T03_archived_delivery = {
       cliSendExitCode: archSendRes.code,
       observedRunningTransition: sawRunningOnArchived,
-      archivedFlagAfterDelivery: (afterArchState.data?.conversation || afterArchState.data)?.annotations?.archived,
-      modelRepliedWithArchAck: transcriptAfterArch.includes('ARCH_ACK_334'),
+      archivedFlagAfterDelivery: archFlagAfter,
+      computedAnswer403InAssistantStep: archCheck.computedAnswerInAssistantStep,
+      policyDecision:
+        archCheck.computedAnswerInAssistantStep || sawRunningOnArchived
+          ? 'AUTO_WAKEUP_MUST_STAY_DISABLED_BY_DEFAULT (archived conversations execute inference silently)'
+          : 'ARCHIVED_IGNORED',
     };
+
+    assert.equal(archFlagAfter, true, 'Archived annotation remains true even after background send-message');
+    assert.equal(
+      archCheck.computedAnswerInAssistantStep,
+      true,
+      'Host empirically wakes archived conversation and computes ANS_ARCH_403, proving auto-wakeup MUST stay OFF by default'
+    );
 
     writeFileSync(EVIDENCE_FILE, JSON.stringify(evidence, null, 2) + '\n');
   } finally {

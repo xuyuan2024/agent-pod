@@ -1,9 +1,11 @@
 import readline from 'node:readline';
 import { HubRpcClient } from './client.mjs';
+import { truncateUtf8ByBytes } from '../core/hub.mjs';
 import { TASK_CARD_URI, renderTaskCardHtml } from './ui/task_card.mjs';
 import { WORKBENCH_URI, renderWorkbenchHtml } from './ui/workbench.mjs';
 
-const hubClient = new HubRpcClient();
+const MAX_CALL_TOOL_RESULT_BYTES = 768 * 1024; // Strictly under MCP Apps' 1 MiB persistence cap
+const hubClient = new HubRpcClient({ role: 'mcp' });
 
 const TOOLS = [
   {
@@ -86,7 +88,7 @@ const TOOLS = [
   {
     name: 'pod_workbench',
     title: 'Agent Pod Workbench',
-    description: 'Opens the Agent Pod Workbench in the right-hand Aux Pane or Global view and returns current Hub, task, and thread summary.',
+    description: 'Opens the Agent Pod Workbench in the right-hand Aux Pane or Global view and returns current Hub, task, inbox, and thread summary.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -101,7 +103,7 @@ const TOOLS = [
       },
     },
   },
-  // App-only tools (hidden from LLM tool list, strictly read-only or single-task cancel!)
+  // App-only tools (hidden from LLM tool list; cancel requires per-task HMAC capability token!)
   {
     name: 'pod_app_poll_task',
     title: 'Poll Task Snapshot (App Only)',
@@ -123,8 +125,15 @@ const TOOLS = [
   {
     name: 'pod_app_cancel_task',
     title: 'Cancel Task (App Only)',
-    description: 'Internal MCP App tool to cancel an active task.',
-    inputSchema: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'] },
+    description: 'Internal MCP App tool to cancel an active task using its HMAC UI capability token.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+        ui_cancel_token: { type: 'string' },
+      },
+      required: ['task_id', 'ui_cancel_token'],
+    },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
@@ -136,95 +145,115 @@ const TOOLS = [
   },
 ];
 
+function stripUiSecretsForModel(val) {
+  if (!val || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(stripUiSecretsForModel);
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (k === 'ui_cancel_token') continue;
+    out[k] = stripUiSecretsForModel(v);
+  }
+  return out;
+}
+
+function buildBoundedToolResult(data, isAppOnly) {
+  const modelSafe = isAppOnly ? { ok: true } : stripUiSecretsForModel(data);
+  let text = JSON.stringify(modelSafe, null, 2);
+  let structured = data;
+
+  const totalBytes = () =>
+    Buffer.byteLength(text, 'utf8') + Buffer.byteLength(JSON.stringify(structured), 'utf8');
+
+  if (totalBytes() > MAX_CALL_TOOL_RESULT_BYTES) {
+    text = truncateUtf8ByBytes(text, 256 * 1024).text + '\n... [truncated for MCP 1 MiB safety budget]';
+    if (totalBytes() > MAX_CALL_TOOL_RESULT_BYTES && structured && typeof structured === 'object') {
+      // Further trim previews if structuredContent itself is unusually large
+      if (Array.isArray(structured.runs)) {
+        structured = {
+          ...structured,
+          runs: structured.runs.map((r) => ({
+            ...r,
+            result_preview: truncateUtf8ByBytes(r.result_preview || '', 16 * 1024).text,
+            has_more: true,
+          })),
+        };
+      }
+    }
+  }
+
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: structured,
+  };
+}
+
 function sendJsonRpc(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
 async function handleToolCall(name, args) {
-  const isAppOnly = name.startsWith('pod_app_');
-  const meta = {
-    surface: isAppOnly ? 'app_ui' : 'mcp_model',
-    ticketId: typeof args?._pod_ticket === 'string' ? args._pod_ticket : null,
-  };
-
   switch (name) {
     case 'pod_agents':
-      return await hubClient.call('list_agents', {}, meta);
+      return await hubClient.call('list_agents', {});
 
     case 'pod_submit':
-      return await hubClient.call('submit_task', args, meta);
+      return await hubClient.call('submit_task', args);
 
     case 'pod_task': {
       const action = args.action;
       if (action === 'cancel') {
-        return await hubClient.call('cancel_task', { task_id: args.task_id }, meta);
+        return await hubClient.call('cancel_task', args);
       }
       if (action === 'followup') {
-        if (!args.prompt) throw new Error('pod_task(action="followup") requires prompt');
-        const snap = await hubClient.call('get_task', { task_id: args.task_id }, meta);
-        const members = [...new Set((snap.runs || []).map((r) => r.bot_slug))];
-        return await hubClient.call(
-          'submit_task',
-          {
-            prompt: args.prompt,
-            thread_id: snap.thread_id,
-            mode: 'single',
-            members: members.length > 0 ? members : ['@codex'],
-            wait_seconds: args.wait_seconds ?? 45,
-            idempotency_key: args.idempotency_key,
-            _pod_ticket: args._pod_ticket,
-          },
-          meta
-        );
+        return await hubClient.call('followup_task', args);
       }
       if (action === 'result' && args.run_id) {
-        return await hubClient.call(
-          'get_run_page',
-          { run_id: args.run_id, offset: args.offset || 0, limit: 24000 },
-          meta
-        );
+        return await hubClient.call('get_run_page', {
+          run_id: args.run_id,
+          offset: args.offset || 0,
+          limit: 24000,
+        });
       }
-      return await hubClient.call(
-        'get_task',
-        {
-          task_id: args.task_id,
-          wait_seconds: args.wait_seconds || 0,
-          preview_chars: action === 'result' ? 16000 : 3000,
-        },
-        meta
-      );
+      return await hubClient.call('get_task', {
+        task_id: args.task_id,
+        wait_seconds: args.wait_seconds || 0,
+        preview_chars: action === 'result' ? 16000 : 3000,
+      });
     }
 
     case 'pod_thread': {
       if (args.action === 'create') {
-        return await hubClient.call('create_thread', { title: args.title }, meta);
+        return await hubClient.call('create_thread', args);
       }
       if (args.action === 'get') {
-        return await hubClient.call(
-          'get_thread',
-          { thread_id: args.thread_id, limit: args.limit || 30, offset: args.offset || 0 },
-          meta
-        );
+        return await hubClient.call('get_thread', {
+          thread_id: args.thread_id,
+          limit: args.limit || 30,
+          offset: args.offset || 0,
+        });
       }
-      return await hubClient.call('list_threads', { limit: args.limit || 20 }, meta);
+      return await hubClient.call('list_threads', { limit: args.limit || 20 });
     }
 
     case 'pod_workbench':
     case 'pod_app_overview':
-      return await hubClient.call('workbench_overview', {}, meta);
+      return await hubClient.call('workbench_overview', {});
 
     case 'pod_app_poll_task':
-      return await hubClient.call('get_task', { task_id: args.task_id, preview_chars: 3000 }, meta);
+      return await hubClient.call('get_task', { task_id: args.task_id, preview_chars: 3000 });
 
     case 'pod_app_read_page':
-      return await hubClient.call(
-        'get_run_page',
-        { run_id: args.run_id, offset: args.offset || 0, limit: args.limit || 16000 },
-        meta
-      );
+      return await hubClient.call('get_run_page', {
+        run_id: args.run_id,
+        offset: args.offset || 0,
+        limit: args.limit || 16000,
+      });
 
     case 'pod_app_cancel_task':
-      return await hubClient.call('cancel_task', { task_id: args.task_id }, meta);
+      return await hubClient.call('cancel_task_ui', {
+        task_id: args.task_id,
+        ui_cancel_token: args.ui_cancel_token,
+      });
 
     default:
       throw new Error(`Unknown MCP tool: ${name}`);
@@ -249,7 +278,7 @@ rl.on('line', async (line) => {
       result: {
         protocolVersion: msg.params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'agent-pod-hub', version: '0.1.0' },
+        serverInfo: { name: 'agent-pod-hub', version: '0.1.1' },
       },
     });
     return;
@@ -310,15 +339,14 @@ rl.on('line', async (line) => {
   }
 
   if (msg.method === 'tools/call') {
+    const toolName = String(msg.params?.name || '');
+    const isAppOnly = toolName.startsWith('pod_app_');
     try {
-      const data = await handleToolCall(msg.params?.name, msg.params?.arguments || {});
+      const data = await handleToolCall(toolName, msg.params?.arguments || {});
       sendJsonRpc({
         jsonrpc: '2.0',
         id: msg.id,
-        result: {
-          content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-          structuredContent: data,
-        },
+        result: buildBoundedToolResult(data, isAppOnly),
       });
     } catch (err) {
       const errPayload = {

@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
+export const SCHEMA_VERSION = 2;
+
 export function openStateDb(dbPath) {
   const db = new DatabaseSync(dbPath);
   db.exec(`
@@ -8,12 +10,19 @@ export function openStateDb(dbPath) {
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
 
+    CREATE TABLE IF NOT EXISTS schema_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
     -- 1. Logical conversation threads (decoupled 1:N from physical Provider Sessions)
     CREATE TABLE IF NOT EXISTS threads (
       thread_id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
       owner_type TEXT NOT NULL CHECK (owner_type IN ('adhoc', 'bot', 'group')),
       owner_slug TEXT NOT NULL,
+      owner_conversation_id TEXT,
+      default_cwd TEXT,
       status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
       summary_markdown TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
@@ -28,11 +37,12 @@ export function openStateDb(dbPath) {
       role TEXT NOT NULL CHECK (role IN ('user', 'bot', 'system')),
       author_slug TEXT NOT NULL,
       content TEXT NOT NULL,
+      is_trusted_result INTEGER NOT NULL DEFAULT 1,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_thread_messages_thread ON thread_messages(thread_id, created_at);
 
-    -- 2. Provider Session bindings: enforces strict reverse uniqueness so two Bots NEVER share a UUID
+    -- 2. Provider Session bindings: reverse uniqueness + at most 1 ACTIVE binding per (thread_id, bot_slug)
     CREATE TABLE IF NOT EXISTS provider_sessions (
       binding_id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
@@ -46,6 +56,8 @@ export function openStateDb(dbPath) {
       updated_at INTEGER NOT NULL,
       UNIQUE (provider, provider_session_id)
     );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_sessions_one_active
+      ON provider_sessions(thread_id, bot_slug) WHERE status = 'ACTIVE';
     CREATE INDEX IF NOT EXISTS idx_provider_sessions_lookup
       ON provider_sessions(thread_id, bot_slug, status, updated_at DESC);
 
@@ -54,7 +66,7 @@ export function openStateDb(dbPath) {
       task_id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL REFERENCES threads(thread_id),
       mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
-      origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'app_ui')),
+      origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
       caller_conversation_id TEXT,
       idempotency_scope TEXT,
       idempotency_key TEXT,
@@ -72,7 +84,7 @@ export function openStateDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_tasks_thread ON tasks(thread_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC);
 
-    -- 4. Per-member / per-round execution attempts (isolated failure, timeout, and recovery)
+    -- 4. Per-member / per-round execution attempts
     CREATE TABLE IF NOT EXISTS task_runs (
       run_id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
@@ -89,6 +101,7 @@ export function openStateDb(dbPath) {
       events_path TEXT,
       meta_path TEXT,
       receipt_path TEXT,
+      events_sha256 TEXT,
       result_text TEXT,
       error_message TEXT,
       tool_call_count INTEGER NOT NULL DEFAULT 0,
@@ -131,17 +144,51 @@ export function openStateDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_bot_inbox_unread ON bot_inbox(unread, created_at DESC);
 
-    -- 7. One-time expiring PreToolUse tickets for unforgeable caller conversationId binding
+    -- 7. One-time expiring PreToolUse tickets bound to exact action, target resource, and args digest
     CREATE TABLE IF NOT EXISTS hook_tickets (
       ticket_id TEXT PRIMARY KEY,
       conversation_id TEXT NOT NULL,
-      tool_call_id TEXT NOT NULL,
-      tool_name TEXT NOT NULL,
+      tool_call_id TEXT NOT NULL UNIQUE,
+      expected_action TEXT NOT NULL,
+      target_resource_id TEXT,
+      args_sha256 TEXT NOT NULL,
       origin TEXT NOT NULL DEFAULT 'user_request',
       expires_at INTEGER NOT NULL,
       consumed_at INTEGER,
       created_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_hook_tickets_expires ON hook_tickets(expires_at);
   `);
+
+  // Safe lightweight migrations for existing Phase 1 state.sqlite databases
+  const tryAlter = (sql) => {
+    try { db.exec(sql); } catch {}
+  };
+  tryAlter('ALTER TABLE threads ADD COLUMN owner_conversation_id TEXT;');
+  tryAlter('ALTER TABLE threads ADD COLUMN default_cwd TEXT;');
+  tryAlter('ALTER TABLE thread_messages ADD COLUMN is_trusted_result INTEGER NOT NULL DEFAULT 1;');
+  tryAlter('ALTER TABLE task_runs ADD COLUMN events_sha256 TEXT;');
+  // Recreate hook_tickets if upgrading from v1 schema lacking expected_action / args_sha256
+  const cols = db.prepare("PRAGMA table_info('hook_tickets')").all().map((c) => c.name);
+  if (!cols.includes('expected_action') || !cols.includes('args_sha256')) {
+    db.exec('DROP TABLE IF EXISTS hook_tickets;');
+    db.exec(`
+      CREATE TABLE hook_tickets (
+        ticket_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        tool_call_id TEXT NOT NULL UNIQUE,
+        expected_action TEXT NOT NULL,
+        target_resource_id TEXT,
+        args_sha256 TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'user_request',
+        expires_at INTEGER NOT NULL,
+        consumed_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_hook_tickets_expires ON hook_tickets(expires_at);
+    `);
+  }
+
+  db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
   return db;
 }

@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { HubRpcClient } from '../mcp/client.mjs';
-
-const SIDE_EFFECT_TOOLS = new Set(['pod_submit', 'pod_task']);
+import { computeTicketArgsHash } from '../core/crypto.mjs';
 
 function extractAgentPodTarget(toolCall) {
   const name = toolCall?.name || '';
@@ -13,25 +12,67 @@ function extractAgentPodTarget(toolCall) {
     return {
       isWrapper: true,
       toolName: String(args?.ToolName || ''),
-      innerArgs: args?.Arguments && typeof args.Arguments === 'object' ? args.Arguments : {},
-      outerArgs: args,
+      innerArgs: args?.Arguments && typeof args.Arguments === 'object' && !Array.isArray(args.Arguments)
+        ? args.Arguments
+        : {},
     };
   }
 
-  // Case 2: Eager / direct namespaced MCP tool call (e.g. `agent-pod_hub_pod_submit` or `mcp_agent-pod_hub_pod_submit`)
+  // Case 2: Eager / direct namespaced MCP tool call
   const prefixes = ['mcp_agent-pod_hub_', 'agent-pod_hub_', 'agent-pod_hub/'];
   for (const p of prefixes) {
     if (name.startsWith(p)) {
       return {
         isWrapper: false,
         toolName: name.slice(p.length),
-        innerArgs: args,
-        outerArgs: args,
+        innerArgs: args && typeof args === 'object' && !Array.isArray(args) ? args : {},
       };
     }
   }
 
   return null;
+}
+
+function classifyAgentPodAction(toolName, innerArgs) {
+  if (toolName === 'pod_agents' || toolName === 'pod_workbench') {
+    return { mutating: false };
+  }
+  if (toolName === 'pod_submit') {
+    return { mutating: true, expectedAction: 'submit_task', targetResourceId: null };
+  }
+  if (toolName === 'pod_task') {
+    const action = innerArgs?.action;
+    if (action === 'status' || action === 'result') {
+      return { mutating: false };
+    }
+    if (action === 'followup') {
+      return {
+        mutating: true,
+        expectedAction: 'followup_task',
+        targetResourceId: innerArgs?.task_id ? String(innerArgs.task_id) : '',
+      };
+    }
+    if (action === 'cancel') {
+      return {
+        mutating: true,
+        expectedAction: 'cancel_task',
+        targetResourceId: innerArgs?.task_id ? String(innerArgs.task_id) : '',
+      };
+    }
+    return { invalid: true, reason: `Unsupported pod_task action: ${String(action)}` };
+  }
+  if (toolName === 'pod_thread') {
+    const action = innerArgs?.action;
+    if (action === 'list' || action === 'get') {
+      return { mutating: false };
+    }
+    if (action === 'create') {
+      return { mutating: true, expectedAction: 'create_thread', targetResourceId: null };
+    }
+    return { invalid: true, reason: `Unsupported pod_thread action: ${String(action)}` };
+  }
+  // Default-deny any unrecognized or app-only tool invoked from model tool call
+  return { invalid: true, reason: `Tool "${toolName}" is not permitted for direct LLM invocation` };
 }
 
 let stdinText = '';
@@ -43,7 +84,6 @@ let payload = {};
 try {
   payload = JSON.parse(stdinText || '{}');
 } catch {
-  // Invalid payload: fail closed if we can't parse? For non-matching tools fail open; check raw substring first.
   if (stdinText.includes('agent-pod_hub')) {
     process.stdout.write(JSON.stringify({ decision: 'deny', reason: 'Malformed PreToolUse payload for agent-pod_hub' }));
     process.exit(0);
@@ -58,39 +98,53 @@ if (!target) {
   process.exit(0);
 }
 
-// Determine whether this call has side effects requiring per-request identity binding & origin enforcement
-const isMutating =
-  target.toolName === 'pod_submit' ||
-  (target.toolName === 'pod_task' && ['followup', 'cancel'].includes(target.innerArgs?.action));
+const classification = classifyAgentPodAction(target.toolName, target.innerArgs);
+if (classification.invalid) {
+  process.stdout.write(JSON.stringify({ decision: 'deny', reason: classification.reason }));
+  process.exit(0);
+}
 
-if (!isMutating) {
+if (!classification.mutating) {
   process.stdout.write(JSON.stringify({ decision: 'allow' }));
   process.exit(0);
 }
 
-const conversationId = payload.conversationId;
-const toolCallId = payload.toolCall?.id || `tc_${Date.now()}`;
+const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '';
+const toolCallId = typeof payload.toolCall?.id === 'string' ? payload.toolCall.id.trim() : '';
 
-if (!conversationId) {
+// Strict fail-closed requirement: never fabricate fallback IDs using Date.now()!
+if (!conversationId || !toolCallId) {
   process.stdout.write(
     JSON.stringify({
       decision: 'deny',
-      reason: 'Agent Pod requires host conversationId for mutating tool authorization.',
+      reason: 'Agent Pod requires trusted host conversationId and toolCall.id for mutating tool authorization.',
+    })
+  );
+  process.exit(0);
+}
+
+if (classification.targetResourceId !== null && !classification.targetResourceId) {
+  process.stdout.write(
+    JSON.stringify({
+      decision: 'deny',
+      reason: `Agent Pod ${classification.expectedAction} requires a non-empty target task_id.`,
     })
   );
   process.exit(0);
 }
 
 try {
-  const client = new HubRpcClient();
+  const argsSha256 = computeTicketArgsHash(target.innerArgs);
+  const client = new HubRpcClient({ role: 'hook' });
   const ticketRes = await client.call(
     'mint_ticket',
     {
       conversation_id: conversationId,
       tool_call_id: toolCallId,
-      tool_name: target.toolName,
+      expected_action: classification.expectedAction,
+      target_resource_id: classification.targetResourceId,
+      args_sha256: argsSha256,
     },
-    { surface: 'pre_tool_hook' },
     { timeoutMs: 3000 }
   );
 
@@ -104,7 +158,6 @@ try {
     process.exit(0);
   }
 
-  // Inject one-time expiring ticket_id into arguments so Hub binds exact conversationId without race conditions!
   const updatedInner = { ...target.innerArgs, _pod_ticket: ticketRes.ticket_id };
   const overwrite = target.isWrapper
     ? { Arguments: updatedInner }
@@ -117,7 +170,6 @@ try {
     })
   );
 } catch (err) {
-  // If Hub is down/disabled, fail-closed on mutating dispatches with a clear explanation!
   process.stdout.write(
     JSON.stringify({
       decision: 'deny',

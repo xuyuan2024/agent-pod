@@ -22,6 +22,7 @@ export function renderWorkbenchHtml() {
     .card { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--color-border-secondary, rgba(128,128,128,0.18)); background: var(--color-background-secondary, #f7f8fa); margin-bottom: 10px; }
     .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .mono { font-family: monospace; font-size: 11.5px; opacity: 0.78; }
+    .sec-hdr { font-weight: 600; margin: 12px 0 6px; font-size: 12.5px; opacity: 0.85; }
     .full-box { white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow-y: auto; margin-top: 8px; padding: 8px; border-radius: 6px; background: var(--color-background-primary, #fff); font-size: 12px; line-height: 1.5; }
     button.sm { cursor: pointer; padding: 3px 8px; border-radius: 5px; border: 1px solid var(--color-border-primary, rgba(128,128,128,0.3)); background: var(--color-background-primary, #fff); color: inherit; font-size: 11.5px; }
   </style>
@@ -46,6 +47,7 @@ export function renderWorkbenchHtml() {
 
   <script>
     (function() {
+      const MAX_WORKBENCH_PREVIEW_CHARS = 256000;
       let initialized = false;
       let nextId = 200;
       let activeTab = 'tasks';
@@ -83,12 +85,22 @@ export function renderWorkbenchHtml() {
       async function loadFullRun(runId) {
         let offset = 0;
         let acc = '';
-        while (offset !== null && acc.length < 256000) {
+        let hasRemaining = false;
+        while (offset !== null && acc.length < MAX_WORKBENCH_PREVIEW_CHARS) {
           const res = await callAppTool('pod_app_read_page', { run_id: runId, offset, limit: 32000 });
           const sc = res && res.structuredContent;
-          if (!sc) break;
-          acc += sc.chunk || '';
-          offset = sc.next_offset;
+          if (!sc || sc.error || typeof sc.chunk !== 'string') break;
+          acc += sc.chunk;
+          if (typeof sc.next_offset === 'number' && sc.next_offset > offset) {
+            offset = sc.next_offset;
+            hasRemaining = true;
+          } else {
+            offset = null;
+            hasRemaining = false;
+          }
+        }
+        if (hasRemaining && acc.length >= MAX_WORKBENCH_PREVIEW_CHARS) {
+          acc += '\\n\\n[已达工作台单次展示上限 256,000 字符，其余内容可通过 pod_task 分页读取]';
         }
         expandedRunText[runId] = acc || '(空输出)';
         render();
@@ -115,16 +127,21 @@ export function renderWorkbenchHtml() {
             c.className = 'card';
             const hdr = document.createElement('div');
             hdr.className = 'row';
-            hdr.innerHTML = '';
             const left = document.createElement('span');
             left.textContent = '[' + t.status + '] ' + t.mode + ' · ' + t.task_id;
             left.style.fontWeight = '600';
             hdr.appendChild(left);
-            if (t.status === 'RUNNING' || t.status === 'QUEUED') {
+            if ((t.status === 'RUNNING' || t.status === 'QUEUED') && t.ui_cancel_token) {
               const btn = document.createElement('button');
               btn.className = 'sm';
               btn.textContent = '取消';
-              btn.onclick = async () => { await callAppTool('pod_app_cancel_task', { task_id: t.task_id }); await refresh(); };
+              btn.onclick = async () => {
+                await callAppTool('pod_app_cancel_task', {
+                  task_id: t.task_id,
+                  ui_cancel_token: t.ui_cancel_token,
+                });
+                await refresh();
+              };
               hdr.appendChild(btn);
             }
             c.appendChild(hdr);
@@ -167,11 +184,44 @@ export function renderWorkbenchHtml() {
             root.appendChild(c);
           }
         } else {
+          const agTitle = document.createElement('div');
+          agTitle.className = 'sec-hdr';
+          agTitle.textContent = '本地 Agent 引擎状态';
+          root.appendChild(agTitle);
+
           for (const ag of (overviewData.agents || [])) {
             const c = document.createElement('div');
             c.className = 'card';
-            c.textContent = ag.agent_id + ' · ' + (ag.available ? ('已就绪 (' + ag.version + ')') : '未安装') + ' · 存储: ' + ag.session_storage + ' · 隔离: ' + ag.isolation_mode;
+            c.textContent = ag.agent_id + ' · ' + (ag.available ? ('已就绪 (' + ag.version + ')') : '未就绪') + ' · 存储: ' + ag.session_storage + ' · 隔离: ' + ag.isolation_mode;
             root.appendChild(c);
+          }
+
+          const ibxTitle = document.createElement('div');
+          ibxTitle.className = 'sec-hdr';
+          ibxTitle.textContent = '权威收件箱 (Bot Inbox)';
+          root.appendChild(ibxTitle);
+
+          const inbox = overviewData.inbox || [];
+          if (inbox.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'card';
+            empty.textContent = '收件箱暂无消息。';
+            root.appendChild(empty);
+          } else {
+            for (const item of inbox) {
+              const c = document.createElement('div');
+              c.className = 'card';
+              const top = document.createElement('div');
+              top.style.fontWeight = '600';
+              top.textContent = (item.unread ? '[未读] ' : '') + item.bot_slug + ' · ' + item.title;
+              c.appendChild(top);
+              const sum = document.createElement('div');
+              sum.style.marginTop = '4px';
+              sum.style.opacity = '0.85';
+              sum.textContent = item.summary;
+              c.appendChild(sum);
+              root.appendChild(c);
+            }
           }
         }
       }
@@ -195,6 +245,7 @@ export function renderWorkbenchHtml() {
       document.getElementById('refresh-btn').addEventListener('click', refresh);
 
       window.addEventListener('message', (ev) => {
+        if (ev.source !== window.parent) return;
         const msg = ev.data;
         if (!msg || msg.jsonrpc !== '2.0') return;
         if (msg.id === 1 && msg.result && !initialized) {
@@ -220,7 +271,7 @@ export function renderWorkbenchHtml() {
 
       window.parent.postMessage({
         jsonrpc: '2.0', id: 1, method: 'ui/initialize',
-        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodWorkbench', version: '0.1.0' }, appCapabilities: {} }
+        params: { protocolVersion: '2025-06-18', appInfo: { name: 'AgentPodWorkbench', version: '0.1.1' }, appCapabilities: {} }
       }, '*');
     })();
   </script>

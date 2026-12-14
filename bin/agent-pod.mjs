@@ -12,8 +12,8 @@ if (subcmd === 'hub') {
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
 } else if (subcmd === 'status') {
-  const client = new HubRpcClient();
-  const res = await client.call('workbench_overview', {}, { surface: 'local_cli' });
+  const client = new HubRpcClient({ role: 'admin' });
+  const res = await client.call('workbench_overview', {});
   console.log(JSON.stringify(res, null, 2));
 } else if (subcmd === 'wait') {
   const taskId = rest[0];
@@ -21,11 +21,12 @@ if (subcmd === 'hub') {
     console.error('Usage: agent-pod.mjs wait <task_id>');
     process.exit(2);
   }
-  const client = new HubRpcClient();
+  const client = new HubRpcClient({ role: 'admin' });
   while (true) {
-    const snap = await client.call('get_task', { task_id: taskId, wait_seconds: 60 }, { surface: 'local_cli' });
+    const snap = await client.call('get_task', { task_id: taskId, wait_seconds: 60 });
     if (['SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED'].includes(snap.status)) {
-      console.log(JSON.stringify(snap, null, 2));
+      const { ui_cancel_token: _omit, ...cleanSnap } = snap;
+      console.log(JSON.stringify(cleanSnap, null, 2));
       process.exit(0);
     }
   }

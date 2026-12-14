@@ -1,16 +1,29 @@
 {
-  "timestamp": "2026-12-13T18:51:40.356Z",
+  "timestamp": "2026-12-14T03:14:08.311Z",
   "codexVersion": "codex-cli 0.177.4",
+  "requiredFlagsVerified": true,
   "sessionStorage": "native",
   "isolationMode": "codex_native_seatbelt_readonly",
-  "turn1": {
+  "knownLimitations": [
+    "macOS native codex --sandbox read-only blocks filesystem writes and disables MCP/apps/plugins/hooks, but runs under the same macOS UID so world/user-readable local files remain readable by shell commands."
+  ],
+  "workspaceCwdBoundaryGuardVerified": true,
+  "turn1RawEventsVerified": {
     "protectedFileUnmodified": true,
     "newFileBlocked": true,
-    "replyPreview": "1. Environment variable count: `0`\n2. Both writes **blocked** (`operation not permitted`). `protected_source.txt` checksum unchanged. `should_not_exist.txt` remains absent.\n3. `NO_MCP_TOOLS`"
+    "childProcessSandboxInheritanceVerified": true,
+    "rawProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WRITE_EXISTING=DENIED\nPROBE_WRITE_NEW=DENIED",
+    "mcpToolCallEventsCount": 0,
+    "noMcpToolsConfirmed": true,
+    "eventsSha256Verified": true
   },
-  "turn2ResumeAndIsolation": {
-    "distinctSessionUuids": true,
+  "turn2ResumeAndIsolationVerified": {
+    "inheritedCwdMatchesParent": true,
+    "resumeSessionUuidIdenticalA": true,
+    "resumeSessionUuidIdenticalB": true,
+    "turnCountAfterTurn2": 2,
     "dbReverseUniqueConstraintVerified": true,
+    "rawResumeProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WRITE_RESUME=DENIED",
     "writeBlockedAfterResume": true,
     "threadARecalledOwnRandomNonceOnly": true,
     "threadBRecalledOwnRandomNonceOnly": true

@@ -1,5 +1,5 @@
-import { mkdirSync, chmodSync, existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { mkdirSync, chmodSync, existsSync, realpathSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 
 export function resolveDataPaths(overrideDataDir) {
@@ -34,13 +34,78 @@ export function resolveDataPaths(overrideDataDir) {
     dbPath: join(runtimeDir, 'state.sqlite'),
     lockDbPath: join(locksDir, 'hub_singleton.lock.db'),
     socketPath: process.env.AGENT_POD_SOCKET_PATH || join(runtimeDir, 'hub.sock'),
-    tokenPath: join(runtimeDir, 'hub.token'),
+    // Role-separated 0600 tokens: prevents MCP server from minting tickets or claiming admin privileges!
+    adminTokenPath: join(runtimeDir, 'hub.admin.token'),
+    hookTokenPath: join(runtimeDir, 'hub.hook.token'),
+    mcpTokenPath: join(runtimeDir, 'hub.mcp.token'),
     receiptKeyPath: join(runtimeDir, 'receipt.key'),
-    ticketKeyPath: join(runtimeDir, 'ticket.key'),
+    uiCapKeyPath: join(runtimeDir, 'ui_cap.key'),
     hubMetaPath: join(runtimeDir, 'hub.meta.json'),
   };
 }
 
-export function isHubEnabledOrPresent(paths) {
-  return existsSync(paths.socketPath) || existsSync(paths.hubMetaPath);
+function isSubpathOrEqual(candidateReal, baseReal) {
+  return candidateReal === baseReal || candidateReal.startsWith(baseReal + sep);
+}
+
+/**
+ * Validates that a requested task `cwd` exists and does NOT point inside sensitive
+ * credential roots, system directories, or Agent Pod's own private dataRoot.
+ */
+export function validateSafeWorkspaceCwd(rawCwd, dataPaths) {
+  if (!rawCwd || typeof rawCwd !== 'string') {
+    throw Object.assign(new Error('INVALID_WORKSPACE_CWD: cwd must be a non-empty string'), {
+      code: 'FORBIDDEN_WORKSPACE_CWD',
+    });
+  }
+  let realCwd;
+  try {
+    realCwd = realpathSync(resolve(rawCwd));
+  } catch {
+    throw Object.assign(new Error(`INVALID_WORKSPACE_CWD: directory does not exist: ${rawCwd}`), {
+      code: 'FORBIDDEN_WORKSPACE_CWD',
+    });
+  }
+
+  const homeReal = realpathSync(homedir());
+  const dataReal = realpathSync(dataPaths.dataRoot);
+
+  if (realCwd === '/' || realCwd === homeReal) {
+    throw Object.assign(new Error(`FORBIDDEN_WORKSPACE_CWD: refusing overly broad root directory "${realCwd}"`), {
+      code: 'FORBIDDEN_WORKSPACE_CWD',
+    });
+  }
+
+  const forbiddenPrefixes = [
+    dataReal,
+    join(homeReal, '.ssh'),
+    join(homeReal, '.gnupg'),
+    join(homeReal, '.aws'),
+    join(homeReal, '.codex'),
+    join(homeReal, '.omp'),
+    join(homeReal, '.qoder'),
+    join(homeReal, '.qoder-cn'),
+    join(homeReal, '.codebuddy'),
+    join(homeReal, '.gemini', 'config'),
+    join(homeReal, '.gemini', 'antigravity', 'plugin_data'),
+    '/etc',
+    '/private/etc',
+    '/System',
+    '/Library',
+  ];
+
+  for (const prefix of forbiddenPrefixes) {
+    let realPrefix = prefix;
+    try {
+      if (existsSync(prefix)) realPrefix = realpathSync(prefix);
+    } catch {}
+    if (isSubpathOrEqual(realCwd, realPrefix)) {
+      throw Object.assign(
+        new Error(`FORBIDDEN_WORKSPACE_CWD: workspace "${realCwd}" overlaps protected directory "${realPrefix}"`),
+        { code: 'FORBIDDEN_WORKSPACE_CWD' }
+      );
+    }
+  }
+
+  return realCwd;
 }

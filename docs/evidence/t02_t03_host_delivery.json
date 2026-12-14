@@ -1,21 +1,21 @@
 {
-  "timestamp": "2026-12-13T18:50:23.565Z",
+  "timestamp": "2026-12-14T03:13:28.151Z",
   "lsVersion": "hub-2.40.0",
   "T03_busy_delivery": {
     "confirmedRunningAtSendTime": true,
     "cliSendExitCode": 0,
-    "probeTokenRecordedInTranscript": true,
-    "modelProcessedBusyAck": true
+    "computedAnswer437InAssistantStep": true
   },
   "T02_idle_wakeup": {
     "observedRunningTransition": true,
-    "probeTokenInTranscript": true,
-    "modelRepliedWithIdleAck": true
+    "newAssistantStepsAfterSend": 2,
+    "computedAnswer493InAssistantStep": true
   },
   "T03_archived_delivery": {
     "cliSendExitCode": 0,
     "observedRunningTransition": true,
     "archivedFlagAfterDelivery": true,
-    "modelRepliedWithArchAck": true
+    "computedAnswer403InAssistantStep": true,
+    "policyDecision": "AUTO_WAKEUP_MUST_STAY_DISABLED_BY_DEFAULT (archived conversations execute inference silently)"
   }
 }

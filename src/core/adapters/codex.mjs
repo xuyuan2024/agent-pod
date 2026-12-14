@@ -2,51 +2,74 @@ import { execFileSync } from 'node:child_process';
 import { resolveExecutable } from './base.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REQUIRED_EXEC_FLAGS = ['--sandbox', '--ignore-user-config', '--disable', '--ephemeral', '--json'];
 
 export class CodexAdapter {
   id = 'codex';
   displayName = 'OpenAI Codex CLI';
+  #cachedProbe = null;
+
+  #probeBinary() {
+    if (this.#cachedProbe && Date.now() - this.#cachedProbe.checkedAt < 60000) {
+      return this.#cachedProbe;
+    }
+    const bin = resolveExecutable('codex');
+    if (!bin) {
+      this.#cachedProbe = { checkedAt: Date.now(), bin: null, version: null, flagsVerified: false };
+      return this.#cachedProbe;
+    }
+    let version = null;
+    let flagsVerified = false;
+    try {
+      version = execFileSync(bin, ['--version'], {
+        encoding: 'utf8',
+        timeout: 4000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      const helpText = execFileSync(bin, ['exec', '--help'], {
+        encoding: 'utf8',
+        timeout: 4000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      flagsVerified = Boolean(version) && REQUIRED_EXEC_FLAGS.every((f) => helpText.includes(f));
+    } catch {
+      flagsVerified = false;
+    }
+    this.#cachedProbe = { checkedAt: Date.now(), bin, version, flagsVerified };
+    return this.#cachedProbe;
+  }
 
   getCapabilities() {
-    const bin = resolveExecutable('codex');
-    let version = null;
-    if (bin) {
-      try {
-        version = execFileSync(bin, ['--version'], {
-          encoding: 'utf8',
-          timeout: 4000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim();
-      } catch {}
-    }
+    const probe = this.#probeBinary();
+    const ready = Boolean(probe.bin && probe.flagsVerified);
     return {
       agent_id: this.id,
-      available: Boolean(bin),
-      binary_path: bin,
-      version,
+      available: ready,
+      binary_path: probe.bin,
+      version: probe.version,
+      required_flags_verified: probe.flagsVerified,
       session_storage: 'native',
-      supports_resume: true,
-      supports_ephemeral: true,
-      supports_progress_events: true,
-      supports_readonly_sandbox: true,
+      supports_resume: ready,
+      supports_ephemeral: ready,
+      supports_progress_events: ready,
+      supports_readonly_sandbox: ready,
       supports_tool_allowlist: false,
-      supports_cancel: true,
-      supported_write_policies: ['readonly'], // Phase 1 enforces strict native read-only only
-      isolation_mode: 'codex_native_seatbelt_readonly',
+      supports_cancel: ready,
+      supported_write_policies: ready ? ['readonly'] : [],
+      isolation_mode: ready ? 'codex_native_seatbelt_readonly' : 'unverified_disabled',
+      known_limitations: [
+        'macOS native codex --sandbox read-only blocks filesystem writes and disables MCP/apps/plugins/hooks, but runs under the same macOS UID so world/user-readable local files remain readable by shell commands.',
+      ],
     };
   }
 
-  /**
-   * Builds deterministic CLI command and arguments for Codex in native ~/.codex storage mode.
-   * Forbids `--last` and forbids `--dangerously-bypass-approvals-and-sandbox`.
-   */
   buildInvocation({ prompt, cwd, writePolicy = 'readonly', resumeSessionId = null, ephemeral = false, systemPreamble = '' }) {
     if (writePolicy !== 'readonly') {
       throw new Error(`CodexAdapter Phase 1 enforces writePolicy="readonly" (got "${writePolicy}")`);
     }
-    const bin = resolveExecutable('codex');
-    if (!bin) {
-      throw new Error('Codex CLI binary not found in standard executable paths');
+    const probe = this.#probeBinary();
+    if (!probe.bin || !probe.flagsVerified) {
+      throw new Error('Codex CLI binary missing or failed mandatory read-only flag verification');
     }
 
     const args = [
@@ -79,7 +102,7 @@ export class CodexAdapter {
       : prompt;
 
     return {
-      cmd: bin,
+      cmd: probe.bin,
       args,
       cwd,
       stdinPrompt: fullStdin,
@@ -87,10 +110,6 @@ export class CodexAdapter {
     };
   }
 
-  /**
-   * Parses a single JSONL stdout line from `codex exec --json` into normalized progress state.
-   * Model output text is treated purely as untrusted content data, never as completion authority.
-   */
   parseEventLine(line) {
     let ev;
     try {

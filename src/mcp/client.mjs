@@ -1,23 +1,44 @@
 import net from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolveDataPaths } from '../core/config.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const READ_ONLY_METHODS = new Set([
+  'ping',
+  'list_agents',
+  'get_task',
+  'get_run_page',
+  'list_tasks',
+  'list_threads',
+  'get_thread',
+  'workbench_overview',
+]);
+
 export class HubRpcClient {
-  constructor({ dataDir } = {}) {
+  constructor({ dataDir, role = 'mcp', tokenOverride = null } = {}) {
     this.paths = resolveDataPaths(dataDir);
+    this.role = role;
+    this.tokenOverride = tokenOverride;
   }
 
-  async call(method, params = {}, meta = {}, { timeoutMs = 110000 } = {}) {
+  #resolveTokenPath() {
+    if (this.role === 'admin') return this.paths.adminTokenPath;
+    if (this.role === 'hook') return this.paths.hookTokenPath;
+    return this.paths.mcpTokenPath;
+  }
+
+  async call(method, params = {}, { timeoutMs = 110000 } = {}) {
     // Respect user Sidecar lifecycle: NEVER auto-spawn Hub if stopped/disabled.
-    // Only do a brief retry if hub.meta.json exists (indicating Sidecar is mid-restart).
+    // Retry transient connect errors only before bytes are sent (or for read-only / idempotent calls).
     const maxAttempts = existsSync(this.paths.hubMetaPath) ? 4 : 1;
+    const tokenPath = this.#resolveTokenPath();
     let lastErr = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (!existsSync(this.paths.socketPath) || !existsSync(this.paths.tokenPath)) {
+      if (!existsSync(this.paths.socketPath) || (!this.tokenOverride && !existsSync(tokenPath))) {
         lastErr = Object.assign(
           new Error(
             'HUB_DISABLED_OR_STOPPED: Agent Pod Hub daemon is not running. Enable "Agent Pod Hub" in the Antigravity Sidecars/Automations panel (sidecar://dashboard) or start `bin/agent-pod.mjs hub`.'
@@ -26,11 +47,14 @@ export class HubRpcClient {
         );
       } else {
         try {
-          const authToken = readFileSync(this.paths.tokenPath, 'utf8').trim();
-          return await this.#sendOnce({ authToken, method, params, meta, timeoutMs });
+          const authToken = this.tokenOverride ?? readFileSync(tokenPath, 'utf8').trim();
+          return await this.#sendOnce({ authToken, method, params, timeoutMs });
         } catch (err) {
           lastErr = err;
-          if (err?.code && !['ENOENT', 'ECONNREFUSED', 'EPIPE'].includes(err.code)) {
+          const canRetryAfterSend = READ_ONLY_METHODS.has(method) || Boolean(params?.idempotency_key);
+          const retryableConnect = ['ENOENT', 'ECONNREFUSED'].includes(err?.code);
+          const retryablePipe = err?.code === 'EPIPE' && (!err.requestSent || canRetryAfterSend);
+          if (!retryableConnect && !retryablePipe) {
             throw err;
           }
         }
@@ -43,12 +67,14 @@ export class HubRpcClient {
     throw lastErr;
   }
 
-  #sendOnce({ authToken, method, params, meta, timeoutMs }) {
+  #sendOnce({ authToken, method, params, timeoutMs }) {
     return new Promise((resolve, reject) => {
       const reqId = randomUUID();
       const conn = net.createConnection(this.paths.socketPath);
+      const decoder = new StringDecoder('utf8');
       let buf = '';
       let settled = false;
+      let requestSent = false;
 
       const timer = setTimeout(() => {
         if (settled) return;
@@ -58,19 +84,19 @@ export class HubRpcClient {
       }, timeoutMs);
 
       conn.on('connect', () => {
+        requestSent = true;
         conn.write(
           JSON.stringify({
             id: reqId,
             auth_token: authToken,
             method,
             params,
-            meta,
           }) + '\n'
         );
       });
 
       conn.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
+        buf += decoder.write(chunk);
         const nl = buf.indexOf('\n');
         if (nl !== -1 && !settled) {
           settled = true;
@@ -98,6 +124,7 @@ export class HubRpcClient {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        err.requestSent = requestSent;
         reject(err);
       });
 
@@ -105,7 +132,9 @@ export class HubRpcClient {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          reject(Object.assign(new Error('Hub socket closed before response'), { code: 'EPIPE' }));
+          const err = Object.assign(new Error('Hub socket closed before response'), { code: 'EPIPE' });
+          err.requestSent = requestSent;
+          reject(err);
         }
       });
     });
