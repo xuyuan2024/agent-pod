@@ -1,4 +1,7 @@
-import { mkdirSync, renameSync, chmodSync, rmSync, readdirSync } from 'node:fs';
+import {
+  mkdirSync, renameSync, chmodSync, rmSync, readdirSync,
+  openSync, fstatSync, readFileSync, closeSync, constants,
+} from 'node:fs';
 import { join, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
@@ -407,15 +410,36 @@ export class GroupManager {
     }
 
     if (journal.kind === 'group_create') {
-      // P1-04: NEVER blindly delete a directory owned by a DIFFERENT Group reusing the same slug!
+      // P1-04 / P1-04-R: NEVER blindly delete a directory unless EVERY entry in it is cryptographically proven
+      // to belong to THIS exact uncommitted group_create journal!
       const slugOwner = this.db.prepare('SELECT group_id FROM groups WHERE slug = ?').get(journal.new_slug);
       if (slugOwner && slugOwner.group_id !== journal.group_id) {
         throw new Error(
           `GROUP_FS_ROLLBACK_FOREIGN_SLUG: slug ${journal.new_slug} is now owned by ${slugOwner.group_id}, refusing to delete dir for ${journal.group_id}`
         );
       }
-      if (lstatOrNull(newFiles.groupDir) !== null) {
+      const dirSt = lstatOrNull(newFiles.groupDir);
+      if (dirSt !== null) {
+        if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+          throw new Error(
+            `GROUP_FS_ROLLBACK_FOREIGN_FILE: target groupDir ${newFiles.groupDir} is not a regular directory`
+          );
+        }
         assertPathNoSymlink(newFiles.groupDir);
+
+        // Load and verify expected next_blob payloads from the journal before inspecting disk contents
+        const expectedBufByRel = new Map();
+        for (const f of journal.files) {
+          const nextContent = readFileSafeUtf8(join(txDir, f.next_blob), this.paths.groupFsTxnDir);
+          if (nextContent === null || sha256Hex(nextContent) !== f.next_sha256) {
+            throw new Error(`CORRUPT_GROUP_FS_TXN_BLOB: next blob integrity failed for ${f.rel_name}`);
+          }
+          expectedBufByRel.set(f.rel_name, {
+            sha256: f.next_sha256,
+            buf: Buffer.from(nextContent, 'utf8'),
+          });
+        }
+
         const existingJson = readFileSafeUtf8(newFiles.groupJsonPath, this.paths.groupsDir);
         if (existingJson !== null) {
           let parsedDirJson;
@@ -427,16 +451,68 @@ export class GroupManager {
               `GROUP_FS_ROLLBACK_FOREIGN_DIR: directory ${newFiles.groupDir} belongs to ${parsedDirJson.group_id}, not ${journal.group_id}`
             );
           }
-        } else {
-          // Partial create before group.json: ensure ONLY expected partial Group files exist!
-          const dirEntries = readdirSync(newFiles.groupDir);
-          const allowedPartial = (name) =>
-            ['RULES.md', 'MEMORY.md', 'group.json'].includes(name) ||
-            /^(RULES\.md|MEMORY\.md|group\.json)\.tmp\./.test(name);
-          if (dirEntries.some((name) => !allowedPartial(name))) {
-            throw new Error(`GROUP_FS_ROLLBACK_UNEXPECTED_FILES: unexpected files in partial dir ${newFiles.groupDir}`);
+        }
+
+        // Strict per-entry verification: EVERY file in groupDir must be a regular non-symlink file whose
+        // bytes match either the exact journal next_sha256 or a strict atomic temp prefix of that journal file.
+        const dirEntries = readdirSync(newFiles.groupDir);
+        for (const name of dirEntries) {
+          const entryPath = assertContainedInDir(join(newFiles.groupDir, name), this.paths.groupsDir);
+          const est = lstatOrNull(entryPath);
+          if (!est || est.isSymbolicLink() || !est.isFile()) {
+            throw new Error(
+              `GROUP_FS_ROLLBACK_FOREIGN_FILE: non-regular or symlink entry "${name}" in ${newFiles.groupDir}`
+            );
+          }
+
+          let expected = expectedBufByRel.get(name) || null;
+          let isStrictTemp = false;
+          if (!expected) {
+            const tmpMatch = /^(RULES\.md|MEMORY\.md|group\.json)\.tmp\.(\d+)\.([0-9a-f]{8})$/.exec(name);
+            if (!tmpMatch || !expectedBufByRel.has(tmpMatch[1])) {
+              throw new Error(
+                `GROUP_FS_ROLLBACK_FOREIGN_FILE: unexpected file "${name}" in partial dir ${newFiles.groupDir}`
+              );
+            }
+            expected = expectedBufByRel.get(tmpMatch[1]);
+            isStrictTemp = true;
+          }
+
+          let fd = null;
+          let rawBuf = null;
+          try {
+            fd = openSync(entryPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+            const fst = fstatSync(fd);
+            if (!fst.isFile()) {
+              throw new Error(`GROUP_FS_ROLLBACK_FOREIGN_FILE: "${name}" is not a regular file`);
+            }
+            if (fst.size > expected.buf.length) {
+              throw new Error(
+                `GROUP_FS_ROLLBACK_FOREIGN_FILE: "${name}" (${fst.size} bytes) exceeds journal payload (${expected.buf.length} bytes)`
+              );
+            }
+            rawBuf = readFileSync(fd);
+          } finally {
+            if (fd !== null) {
+              try { closeSync(fd); } catch {}
+            }
+          }
+
+          if (isStrictTemp) {
+            if (rawBuf.length > expected.buf.length || !expected.buf.subarray(0, rawBuf.length).equals(rawBuf)) {
+              throw new Error(
+                `GROUP_FS_ROLLBACK_FOREIGN_FILE: temp file "${name}" bytes do not match journal prefix for ${journal.tx_id}`
+              );
+            }
+          } else {
+            if (rawBuf.length !== expected.buf.length || sha256Hex(rawBuf) !== expected.sha256) {
+              throw new Error(
+                `GROUP_FS_ROLLBACK_FOREIGN_FILE: "${name}" content SHA-256 does not match group_create journal ${journal.tx_id}`
+              );
+            }
           }
         }
+
         rmSync(newFiles.groupDir, { recursive: true, force: true });
         fsyncDirSafe(this.paths.groupsDir);
       }
@@ -1151,6 +1227,12 @@ export class GroupManager {
               AND thread_id IN (SELECT thread_id FROM threads WHERE group_id = ?)
           `)
           .run(now, row.group_id);
+        this.db
+          .prepare(`
+            DELETE FROM thread_member_cursors
+            WHERE thread_id IN (SELECT thread_id FROM threads WHERE group_id = ?)
+          `)
+          .run(row.group_id);
       }
 
       if (rulesUpdate) {
@@ -1373,6 +1455,13 @@ export class GroupManager {
             AND thread_id IN (SELECT thread_id FROM threads WHERE group_id = ?)
         `)
         .run(now, botRow.bot_id, row.group_id);
+      this.db
+        .prepare(`
+          DELETE FROM thread_member_cursors
+          WHERE member_key = ?
+            AND thread_id IN (SELECT thread_id FROM threads WHERE group_id = ?)
+        `)
+        .run(botRow.bot_id, row.group_id);
 
       writeFileAtomicSecure(files.groupJsonPath, nextGroupJson, this.paths.groupsDir);
       this.#recordCommittedFsTxnInTx(txId, row.group_id, 'group_membership', now);

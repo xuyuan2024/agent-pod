@@ -812,13 +812,7 @@ export function writeMemoryConflictArtifact({ dataPaths, botDir, proposedContent
 }
 
 function capPreambleUtf8(joined) {
-  if (Buffer.byteLength(joined, 'utf8') <= MAX_PREAMBLE_BYTES) {
-    return joined;
-  }
-  const buf = Buffer.from(joined, 'utf8');
-  let end = MAX_PREAMBLE_BYTES;
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
-  return buf.subarray(0, end).toString('utf8') + '\n...[preamble truncated at 48 KiB budget]';
+  return capUtf8Bytes(joined, MAX_PREAMBLE_BYTES, '\n...[preamble truncated at 48 KiB budget]');
 }
 
 /**
@@ -1002,41 +996,70 @@ export function extractMentions(text) {
     }
   }
 
-  // Strip CommonMark inline code spans (supporting multi-backtick delimiters & multi-line spans!)
-  const joined = nonFencedLines.join('\n');
-  let cleaned = '';
-  let i = 0;
-  while (i < joined.length) {
-    if (joined[i] === '`') {
-      let tickLen = 0;
-      while (i + tickLen < joined.length && joined[i + tickLen] === '`') tickLen += 1;
-      let closePos = -1;
-      let j = i + tickLen;
-      while (j < joined.length) {
-        if (joined[j] === '`') {
-          let runLen = 0;
-          while (j + runLen < joined.length && joined[j + runLen] === '`') runLen += 1;
-          if (runLen === tickLen) {
-            closePos = j;
-            break;
-          }
-          j += runLen;
-        } else {
-          j += 1;
-        }
+  // P2-07: Per CommonMark §6.1, inline code spans NEVER cross blank-line paragraph boundaries,
+  // and backslash-escaped backticks outside code spans (`\``) do NOT open code spans (while `\\`
+  // escapes a literal backslash and backslashes inside an open code span are literal).
+  const paragraphs = [];
+  let curParaLines = [];
+  for (const line of nonFencedLines) {
+    if (/^\s*$/.test(line)) {
+      if (curParaLines.length > 0) {
+        paragraphs.push(curParaLines.join('\n'));
+        curParaLines = [];
       }
-      if (closePos !== -1) {
-        cleaned += ' ';
-        i = closePos + tickLen;
-        continue;
-      }
-      cleaned += joined.slice(i, i + tickLen);
-      i += tickLen;
     } else {
-      cleaned += joined[i];
-      i += 1;
+      curParaLines.push(line);
     }
   }
+  if (curParaLines.length > 0) {
+    paragraphs.push(curParaLines.join('\n'));
+  }
+
+  const cleanedParagraphs = paragraphs.map((para) => {
+    let out = '';
+    let i = 0;
+    while (i < para.length) {
+      if (para[i] === '\\' && i + 1 < para.length && (para[i + 1] === '`' || para[i + 1] === '\\')) {
+        // Escaped backtick or escaped backslash outside code span: emit space for escaped backtick
+        // (never opens a code span) and literal backslash for `\\`.
+        out += para[i + 1] === '`' ? ' ' : '\\';
+        i += 2;
+        continue;
+      }
+      if (para[i] === '`') {
+        let tickLen = 0;
+        while (i + tickLen < para.length && para[i + tickLen] === '`') tickLen += 1;
+        let closePos = -1;
+        let j = i + tickLen;
+        while (j < para.length) {
+          if (para[j] === '`') {
+            let runLen = 0;
+            while (j + runLen < para.length && para[j + runLen] === '`') runLen += 1;
+            if (runLen === tickLen) {
+              closePos = j;
+              break;
+            }
+            j += runLen;
+          } else {
+            j += 1;
+          }
+        }
+        if (closePos !== -1) {
+          out += ' ';
+          i = closePos + tickLen;
+          continue;
+        }
+        out += para.slice(i, i + tickLen);
+        i += tickLen;
+      } else {
+        out += para[i];
+        i += 1;
+      }
+    }
+    return out;
+  });
+
+  const cleaned = cleanedParagraphs.join('\n\n');
 
   const mentions = [];
   const seen = new Set();
@@ -1060,10 +1083,18 @@ export function extractMentions(text) {
 
 function capUtf8Bytes(text, maxBytes, suffix) {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const suffixStr = String(suffix || '');
+  const suffixBuf = Buffer.from(suffixStr, 'utf8');
+  if (suffixBuf.length >= maxBytes) {
+    let sEnd = maxBytes;
+    while (sEnd > 0 && (suffixBuf[sEnd] & 0xc0) === 0x80) sEnd -= 1;
+    return suffixBuf.subarray(0, sEnd).toString('utf8');
+  }
+  const bodyBudget = maxBytes - suffixBuf.length;
   const buf = Buffer.from(text, 'utf8');
-  let end = maxBytes;
+  let end = Math.min(buf.length, bodyBudget);
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
-  return buf.subarray(0, end).toString('utf8') + suffix;
+  return buf.subarray(0, end).toString('utf8') + suffixStr;
 }
 
 /**
@@ -1098,13 +1129,14 @@ export function buildGroupSharedContextBlock({ group, members = [], dataPaths, m
   );
 }
 
-const MAX_BOT_PREAMBLE_WITH_GROUP_BYTES = 32 * 1024;
+// Reserves 2 bytes for the '\n\n' join separator so (32 KiB - 2) + 2 + 16 KiB === 48 KiB strict max!
+const MAX_BOT_PREAMBLE_WITH_GROUP_BYTES = (32 * 1024) - 2;
 
 export function combineBotAndGroupPreamble(botPreamble, groupContextBlock) {
   if (!groupContextBlock) return botPreamble;
   if (!botPreamble) return capPreambleUtf8(groupContextBlock);
-  // P2-06: Dedicated 32 KiB Bot + 16 KiB Group split inside 48 KiB total budget so a long Bot preamble
-  // NEVER crowds out Group RULES.md or Group MEMORY.md!
+  // P2-06: Dedicated (32 KiB - 2B) Bot + 2B separator + 16 KiB Group split inside STRICT 48 KiB total budget
+  // so a long Bot preamble NEVER crowds out Group RULES.md or Group MEMORY.md and total bytes NEVER exceed 48 KiB!
   const boundedBot = capUtf8Bytes(
     botPreamble,
     MAX_BOT_PREAMBLE_WITH_GROUP_BYTES,

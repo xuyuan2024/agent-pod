@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -411,10 +411,11 @@ export function openStateDb(dbPath) {
       updated_at INTEGER NOT NULL
     );
 
-    -- 18. Phase 3.1 Per-member delivered message watermark cursors (P1-06: never misses concurrent peer messages!)
+    -- 18. Phase 3.1/3.1.1 Per-member delivered message watermark cursors bound to actual provider_session_id (P1-06-R)
     CREATE TABLE IF NOT EXISTS thread_member_cursors (
       thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
       member_key TEXT NOT NULL,
+      provider_session_id TEXT,
       session_generation INTEGER NOT NULL DEFAULT 0,
       last_delivered_msg_rowid INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL,
@@ -495,6 +496,11 @@ function runMigrations(db, prevVersion) {
     }
     if (!runCols.has('delivered_msg_rowid')) {
       db.exec('ALTER TABLE task_runs ADD COLUMN delivered_msg_rowid INTEGER;');
+    }
+
+    const cursorCols = getColumnNames(db, 'thread_member_cursors');
+    if (!cursorCols.has('provider_session_id')) {
+      db.exec('ALTER TABLE thread_member_cursors ADD COLUMN provider_session_id TEXT;');
     }
 
     const inboxCols = getColumnNames(db, 'bot_inbox');

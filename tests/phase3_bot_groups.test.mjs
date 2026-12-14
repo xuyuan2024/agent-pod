@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url';
 
 import { AgentPodHub } from '../src/core/hub.mjs';
 import { HubRpcClient } from '../src/mcp/client.mjs';
-import { extractMentions } from '../src/core/memory.mjs';
+import { extractMentions, combineBotAndGroupPreamble } from '../src/core/memory.mjs';
+import { signSupervisorReceipt } from '../src/core/crypto.mjs';
 import { renderWorkbenchHtml } from '../src/mcp/ui/workbench.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -343,10 +344,17 @@ test('P3-1: Persistent Group CRUD, bot_id rename survival, protected Group MEMOR
     assert.ok(capRbName);
     assert.equal(existsSync(join(dataDir, 'groups', 'rb_group')), false);
 
-    // Replay uncommitted crash + partial dir on disk -> Hub startup MUST roll back cleanly & be idempotent on 2nd reopen
+    // Replay uncommitted crash + genuine partial dir on disk (exact journal next_0.blob + strict temp prefix) ->
+    // Hub startup MUST roll back cleanly & be idempotent on 2nd reopen!
     cpSync(join(capRbDir, capRbName), join(hub.paths.groupFsTxnDir, capRbName), { recursive: true });
+    const rbManifest = JSON.parse(readFileSync(join(capRbDir, capRbName, 'manifest.json'), 'utf8'));
+    const rbRulesEntry = rbManifest.files.find((f) => f.rel_name === 'RULES.md');
+    const rbMemEntry = rbManifest.files.find((f) => f.rel_name === 'MEMORY.md');
+    const rbRulesBytes = readFileSync(join(capRbDir, capRbName, rbRulesEntry.next_blob));
+    const rbMemBytes = readFileSync(join(capRbDir, capRbName, rbMemEntry.next_blob));
     mkdirSync(join(dataDir, 'groups', 'rb_group'), { recursive: true, mode: 0o700 });
-    writeFileSync(join(dataDir, 'groups', 'rb_group', 'RULES.md'), 'partial', { mode: 0o600 });
+    writeFileSync(join(dataDir, 'groups', 'rb_group', 'RULES.md'), rbRulesBytes, { mode: 0o600 });
+    writeFileSync(join(dataDir, 'groups', 'rb_group', 'MEMORY.md.tmp.4242.a1b2c3d4'), rbMemBytes.subarray(0, 12), { mode: 0o600 });
 
     await hub.stop();
     hub = new AgentPodHub({ dataDir, enableTestMock: true });
@@ -1075,12 +1083,29 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
   const workspaceDir = join(baseDir, 'workspace');
   mkdirSync(workspaceDir, { recursive: true });
 
-  // P2-07: CommonMark multi-backtick, triple-backtick inline, multi-line inline code span, and fenced block mention extraction
+  // P2-07: CommonMark multi-backtick, triple-backtick inline, multi-line inline code span, fenced blocks,
+  // cross-paragraph unclosed backtick, backslash-escaped backticks, double-backslash before code span, and backslash inside code span!
   const cmParsed = extractMentions(
     'Ignore ``@alice inside double ticks`` and ```@dave triple inline``` and `\n@bob across lines\n` and:\n```\n@carol fenced\n```\nbut ping @real_user!'
   );
   assert.deepEqual(cmParsed.mentions, ['@real_user']);
   assert.equal(cmParsed.hasAll, false);
+
+  const cmCrossPara = extractMentions('第一段 ` 未闭合\n\n@alice 请处理\n\n第三段 `');
+  assert.deepEqual(cmCrossPara.mentions, ['@alice'], 'P2-07: unclosed backtick MUST NOT span blank-line paragraph boundary');
+
+  const cmEscaped = extractMentions('Use \\` not code @bob and \\` end, also \\`@carol\\`, path \\\\`@hidden` then @visible, and `foo\\` @after_span');
+  assert.deepEqual(cmEscaped.mentions, ['@bob', '@carol', '@visible', '@after_span'], 'P2-07: backslash escapes outside/inside code spans');
+
+  // P2-06: Strict byte cap on combineBotAndGroupPreamble (<= 48 KiB total AND Group context preserved!)
+  const hugeBotPreamble = '[BOT SOUL]\n' + 'B'.repeat(40 * 1024);
+  const hugeGroupCtx = '[GROUP CHARTER / RULES.md (READ-ONLY)]\nGROUP_RULE_ANCHOR_48K\n' + 'G'.repeat(18 * 1024);
+  const combined48k = combineBotAndGroupPreamble(hugeBotPreamble, hugeGroupCtx);
+  assert.ok(
+    Buffer.byteLength(combined48k, 'utf8') <= 48 * 1024,
+    `P2-06: combineBotAndGroupPreamble must never exceed 48 KiB (got ${Buffer.byteLength(combined48k, 'utf8')} bytes)`
+  );
+  assert.equal(combined48k.includes('GROUP_RULE_ANCHOR_48K'), true, 'P2-06: 40 KiB Bot preamble must NOT crowd out Group RULES.md');
 
   let hub = new AgentPodHub({ dataDir, enableTestMock: true });
   await hub.start();
@@ -1148,6 +1173,35 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     assert.equal(bcCheck.routing_applied, 'broadcast');
     assert.equal(bcCheck.runs.some((r) => r.bot_slug === '@on_call'), false, 'mention-only member must be skipped by broadcast');
 
+    // P2-04: Mixed `@all @on_call` MUST dispatch BOTH default members AND explicitly mentioned `@on_call`!
+    const allPlusMention = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_all_plus_mention', toolName: 'pod_send',
+      args: { group_id: groupId, message: '@all @on_call coordinate incident response', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(allPlusMention.status, 'SUCCEEDED');
+    assert.equal(allPlusMention.routing_applied, 'explicit_all_and_mention');
+    const allPlusSlugs = new Set(allPlusMention.runs.map((r) => r.bot_slug));
+    assert.equal(allPlusSlugs.has('@lead_bot'), true);
+    assert.equal(allPlusSlugs.has('@fast_spec'), true);
+    assert.equal(allPlusSlugs.has('@slow_spec'), true);
+    assert.equal(allPlusSlugs.has('@on_call'), true, 'P2-04: @all @on_call MUST NOT drop explicitly mentioned mention-policy member!');
+
+    // P2-03: Active dispatched pod_send idempotency retry AFTER mutating Group max_auto_turns + adding a member (and omitting cwd)
+    const activeIdem1 = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_act_idem_1', toolName: 'pod_send',
+      args: { group_id: groupId, message: '@fast_spec active idempotency check', idempotency_key: 'idem_active_1', wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(activeIdem1.status, 'SUCCEEDED');
+    assert.equal(activeIdem1.dispatched, true);
+
+    await mcp.call('group_update', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_mut_maxturns', toolName: 'pod_group_manage',
+      args: { action: 'update', group_id: groupId, max_auto_turns: 5 },
+      workspacePaths: [workspaceDir],
+    }));
+
     const pasCheck = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_pas_p204', toolName: 'pod_send',
       args: { group_id: groupId, message: 'passive check', routing_override: 'passive', idempotency_key: 'idem_pas_1', cwd: workspaceDir },
@@ -1165,7 +1219,7 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     assert.equal(pasStatus.status, 'RECORDED_NO_DISPATCH');
     assert.equal(pasStatus.dispatched, false);
 
-    // P2-03: Idempotency retry AFTER membership change STILL deduplicates cleanly!
+    // P2-03: Idempotency retry AFTER BOTH max_auto_turns change AND membership change STILL deduplicates cleanly!
     const bExtra = await mcp.call('bot_create', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_b_extra', toolName: 'pod_bot_manage',
       args: { action: 'create', slug: '@extra_bot', display_name: 'Extra Bot', provider: 'mock', soul: 'Extra.' },
@@ -1176,6 +1230,15 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
       args: { action: 'add_member', group_id: groupId, bot_slug: '@extra_bot', role: 'member' },
       workspacePaths: [workspaceDir],
     }));
+    const activeIdemRetry = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_act_idem_retry', toolName: 'pod_send',
+      args: { group_id: groupId, message: '@fast_spec active idempotency check', idempotency_key: 'idem_active_1', wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(activeIdemRetry.deduplicated, true, 'P2-03: active dispatched pod_send MUST deduplicate after max_auto_turns & membership mutation');
+    assert.equal(activeIdemRetry.task_id, activeIdem1.task_id);
+    assert.equal(activeIdemRetry.dispatched, true);
+
     const pasRetryAfterMemberAdd = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_pas_retry', toolName: 'pod_send',
       args: { group_id: groupId, message: 'passive check', routing_override: 'passive', idempotency_key: 'idem_pas_1', cwd: workspaceDir },
@@ -1183,6 +1246,12 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     }));
     assert.equal(pasRetryAfterMemberAdd.deduplicated, true);
     assert.equal(pasRetryAfterMemberAdd.task_id, pasCheck.task_id);
+    // Restore max_auto_turns=3 so downstream assertions stay clean
+    await mcp.call('group_update', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_restore_maxturns', toolName: 'pod_group_manage',
+      args: { action: 'update', group_id: groupId, max_auto_turns: 3 },
+      workspacePaths: [workspaceDir],
+    }));
     // Remove @extra_bot and re-add then remove to test add/remove/re-add lifecycle!
     await mcp.call('group_remove_member', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_rm_extra1', toolName: 'pod_group_manage',
@@ -1379,6 +1448,123 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
       'P1-06: @fast_spec MUST receive concurrent peer message written during T1->T3!'
     );
 
+    // P2-06 (resumed session Group MEMORY.md refresh): Mutate Group MEMORY.md while @fast_spec has an ACTIVE session,
+    // then send another turn on the SAME resumed session -> MUST see the newly appended Group fact!
+    const sessionBeforeMemMut = t4Fast.runs[0].provider_session_id;
+    await mcp.call('group_memory_append', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p206_gmem', toolName: 'pod_group_manage',
+      args: { action: 'memory_append', group_id: groupId, fact: 'GROUP_LIVE_MEM_FACT_P206' },
+      workspacePaths: [workspaceDir],
+    }));
+    const t5ResumeRefresh = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p206_t5', toolName: 'pod_send',
+      args: { thread_id: t14Thread.thread_id, message: '@fast_spec __ECHO_PREAMBLE__ T5_RESUME_MEM', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(t5ResumeRefresh.status, 'SUCCEEDED');
+    assert.equal(t5ResumeRefresh.runs[0].provider_session_id, sessionBeforeMemMut, 'P2-06: Turn 5 must resume same provider session');
+    assert.equal(
+      t5ResumeRefresh.runs[0].result_preview.includes('GROUP_LIVE_MEM_FACT_P206'),
+      true,
+      'P2-06: Resumed conversation turn MUST receive updated Group MEMORY.md snapshot!'
+    );
+
+    // P1-06-R (A): Update Group RULES.md WHILE an old run is in-flight ->
+    //   1) That in-flight run's completion MUST bind as INVALIDATED and MUST NOT write/pollute `thread_member_cursors`!
+    //   2) Next turn starts a brand-new session and MUST receive historical messages BEFORE previous cursor (incl. T1_START)!
+    const tInFlightBeforeRules = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_inflight', toolName: 'pod_send',
+      args: { thread_id: t14Thread.thread_id, message: '@fast_spec __SLEEP_MOCK_MS=450__ INFLIGHT_BEFORE_RULES', cwd: workspaceDir, wait_seconds: 0 },
+      workspacePaths: [workspaceDir],
+    }));
+    await new Promise((r) => setTimeout(r, 80));
+    await mcp.call('group_update', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_rules', toolName: 'pod_group_manage',
+      args: { action: 'update', group_id: groupId, rules: '# Hardening Rules v2\nStrict audit charter.' },
+      workspacePaths: [workspaceDir],
+    }));
+    const tInFlightDone = await mcp.call('read_task', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_inflight_wait', toolName: 'pod_task',
+      args: { action: 'result', task_id: tInFlightBeforeRules.task_id, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(tInFlightDone.status, 'SUCCEEDED');
+    const cursorAfterInvalidatedInFlight = hub.db
+      .prepare('SELECT * FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?')
+      .get(t14Thread.thread_id, b2.bot.bot_id);
+    assert.equal(
+      cursorAfterInvalidatedInFlight,
+      undefined,
+      'P1-06-R: Invalidated in-flight run completion MUST NEVER write or pollute thread_member_cursors!'
+    );
+    const t6AfterRules = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_t6', toolName: 'pod_send',
+      args: { thread_id: t14Thread.thread_id, message: '@fast_spec __ECHO_PREAMBLE__ T6_AFTER_RULES', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(t6AfterRules.status, 'SUCCEEDED');
+    assert.notEqual(t6AfterRules.runs[0].provider_session_id, sessionBeforeMemMut, 'P1-06-R: RULES.md update must start a fresh session');
+    assert.equal(
+      t6AfterRules.runs[0].result_preview.includes('T1_START') && t6AfterRules.runs[0].result_preview.includes('CONCURRENT_PEER_MSG_9876'),
+      true,
+      'P1-06-R(A): Fresh session after RULES.md invalidation MUST rebuild full thread history (never reuse stale cursor!)'
+    );
+
+    // P1-06-R (B): Remove @fast_spec from Group & re-add -> invalidates session -> fresh session MUST rebuild full history!
+    const sessionBeforeRemove = t6AfterRules.runs[0].provider_session_id;
+    await mcp.call('group_remove_member', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_rm', toolName: 'pod_group_manage',
+      args: { action: 'remove_member', group_id: groupId, bot_id: b2.bot.bot_id },
+      workspacePaths: [workspaceDir],
+    }));
+    await mcp.call('group_add_member', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_readd', toolName: 'pod_group_manage',
+      args: { action: 'add_member', group_id: groupId, bot_id: b2.bot.bot_id, role: 'member' },
+      workspacePaths: [workspaceDir],
+    }));
+    const t7AfterReadd = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_t7', toolName: 'pod_send',
+      args: { thread_id: t14Thread.thread_id, message: '@fast_spec __ECHO_PREAMBLE__ T7_AFTER_READD', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(t7AfterReadd.status, 'SUCCEEDED');
+    assert.notEqual(t7AfterReadd.runs[0].provider_session_id, sessionBeforeRemove);
+    const t7FullOut = hub.db.prepare('SELECT result_text FROM task_runs WHERE run_id = ?').get(t7AfterReadd.runs[0].run_id).result_text;
+    assert.equal(
+      t7FullOut.includes('T6_AFTER_RULES') && t7FullOut.includes('T1_START'),
+      true,
+      'P1-06-R(B): Fresh session after remove+re-add MUST rebuild full history!'
+    );
+
+    // P1-06-R (C): Unread budget overflow (> 16 KiB & > 25 messages) MUST emit explicit traceable
+    // `[OMITTED EARLIER UNREAD MESSAGES SUMMARY:` with older message IDs instead of silently dropping them!
+    const nowOv = Date.now();
+    for (let idx = 1; idx <= 28; idx += 1) {
+      hub.db
+        .prepare(`
+          INSERT INTO thread_messages (message_id, thread_id, role, author_slug, content, mentions_json, is_trusted_result, created_at)
+          VALUES (?, ?, 'user', 'owner', ?, '[]', 1, ?)
+        `)
+        .run(`msg_ov_${String(idx).padStart(2, '0')}`, t14Thread.thread_id, `OVERFLOW_MSG_${idx}_ANCHOR ` + 'X'.repeat(900), nowOv + idx);
+    }
+    const t8Overflow = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_t8_ov', toolName: 'pod_send',
+      args: { thread_id: t14Thread.thread_id, message: '@fast_spec __ECHO_PREAMBLE__ T8_OVERFLOW_CHECK', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(t8Overflow.status, 'SUCCEEDED');
+    const t8FullOut = hub.db.prepare('SELECT result_text FROM task_runs WHERE run_id = ?').get(t8Overflow.runs[0].run_id).result_text;
+    assert.equal(
+      t8FullOut.includes('[OMITTED EARLIER UNREAD MESSAGES SUMMARY:'),
+      true,
+      'P1-06-R(C): Budget overflow MUST include explicit [OMITTED EARLIER UNREAD MESSAGES SUMMARY] block!'
+    );
+    assert.equal(
+      t8FullOut.includes('msg_ov_01') && t8FullOut.includes('OVERFLOW_MSG_1_ANCHOR'),
+      true,
+      'P1-06-R(C): Compact omitted index MUST identify earliest omitted unread message ID & preview!'
+    );
+
     // P2-01 & P2-02: Create Bot Thread by bot_id (not slug) + pod_send validates & persists reply_to_message_id!
     const botThrById = await mcp.call('create_thread', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p201_thr', toolName: 'pod_thread',
@@ -1416,18 +1602,47 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     assert.equal(persistedReplyRow.reply_to_message_id, firstBotMsgId, 'P2-02: Bot thread reply_to_message_id must persist');
 
     // P1-02 (A & B): Restart recovery order —
-    //   (A) Debate where Round 1 runs ALREADY SUCCEEDED but Round 2 never launched -> MUST settle INTERRUPTED (NEVER SUCCEEDED!)
-    //   (B) Lead where 1 specialist SUCCEEDED and 1 specialist still RUNNING at crash -> MUST settle INTERRUPTED (NEVER PARTIAL!)
+    //   (A) Debate where Round 1 run 1 SUCCEEDED and Round 1 run 2 was STILL RUNNING in SQLite at crash WITH a
+    //       REAL HMAC-signed supervisor receipt + events JSONL on disk -> startup recovery MUST verify receipt,
+    //       settle run 2 as SUCCEEDED, AND STILL settle parent Debate Task as INTERRUPTED (NEVER SUCCEEDED!) because R2 never ran!
+    //   (B) Lead where 1 specialist SUCCEEDED and 1 specialist still RUNNING (no receipt) -> MUST settle INTERRUPTED (NEVER PARTIAL!)
     const nowP102 = Date.now();
+    const { sha256Hex } = await import('../src/core/crypto.mjs');
+    const p102RunDir = join(hub.paths.runsDir, 'run_p102_a2');
+    mkdirSync(p102RunDir, { recursive: true, mode: 0o700 });
+    const p102EventsPath = join(p102RunDir, 'att_p102a2.events.jsonl');
+    const p102ReceiptPath = join(p102RunDir, 'att_p102a2.receipt.json');
+    const p102EventsBody =
+      JSON.stringify({ ts: nowP102, raw: JSON.stringify({ type: 'thread.started', thread_id: 'aaaa1111-2222-4333-8444-555566667777' }) }) + '\n' +
+      JSON.stringify({ ts: nowP102 + 1, raw: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'R1 verified receipt output' } }) }) + '\n' +
+      JSON.stringify({ ts: nowP102 + 2, raw: JSON.stringify({ type: 'turn.completed' }) }) + '\n';
+    writeFileSync(p102EventsPath, p102EventsBody, { mode: 0o600 });
+    const p102SignedReceipt = signSupervisorReceipt(hub.receiptKey, {
+      task_id: 'tsk_p102_a',
+      run_id: 'run_p102_a2',
+      attempt_id: 'att_p102a2',
+      supervisor_pid: 999999,
+      worker_pgid: 999999,
+      exit_code: 0,
+      signal: null,
+      timed_out: false,
+      events_sha256: sha256Hex(p102EventsBody),
+      events_bytes: Buffer.byteLength(p102EventsBody, 'utf8'),
+      events_overflow: false,
+      events_write_error: null,
+      finished_at: nowP102 + 5,
+    });
+    writeFileSync(p102ReceiptPath, JSON.stringify(p102SignedReceipt) + '\n', { mode: 0o600 });
+
     hub.db.prepare(`
       INSERT INTO tasks (task_id, thread_id, mode, origin, caller_conversation_id, group_id, request_hash, prompt, cwd, status, created_at, updated_at)
-      VALUES ('tsk_p102_a', ?, 'debate', 'user_request', 'conv-alpha', ?, 'hp102a', 'debate r1 done', ?, 'RUNNING', ?, ?)
+      VALUES ('tsk_p102_a', ?, 'debate', 'user_request', 'conv-alpha', ?, 'hp102a', 'debate r1 receipt recover', ?, 'RUNNING', ?, ?)
     `).run(t14Thread.thread_id, groupId, workspaceDir, nowP102, nowP102);
     hub.db.prepare(`
-      INSERT INTO task_runs (run_id, task_id, round_num, bot_id, bot_slug, provider, attempt_id, is_ephemeral, status, stage, result_text, updated_at, finished_at)
-      VALUES ('run_p102_a1', 'tsk_p102_a', 1, ?, '@fast_spec', 'mock', 'att_p102a1', 1, 'SUCCEEDED', 'succeeded', 'r1 ok', ?, ?),
-             ('run_p102_a2', 'tsk_p102_a', 1, ?, '@slow_spec', 'mock2', 'att_p102a2', 1, 'SUCCEEDED', 'succeeded', 'r1 ok', ?, ?)
-    `).run(b2.bot.bot_id, nowP102, nowP102, b3.bot.bot_id, nowP102, nowP102);
+      INSERT INTO task_runs (run_id, task_id, round_num, bot_id, bot_slug, provider, attempt_id, is_ephemeral, status, stage, events_path, receipt_path, result_text, updated_at, finished_at)
+      VALUES ('run_p102_a1', 'tsk_p102_a', 1, ?, '@fast_spec', 'mock', 'att_p102a1', 1, 'SUCCEEDED', 'succeeded', NULL, NULL, 'r1 ok', ?, ?),
+             ('run_p102_a2', 'tsk_p102_a', 1, ?, '@slow_spec', 'mock2', 'att_p102a2', 1, 'RUNNING', 'running', ?, ?, NULL, ?, NULL)
+    `).run(b2.bot.bot_id, nowP102, nowP102, b3.bot.bot_id, p102EventsPath, p102ReceiptPath, nowP102);
     hub.db.prepare(`
       INSERT INTO group_orchestration_state (task_id, group_id, orchestration_kind, current_round, max_rounds, max_auto_turns, auto_turns_used, total_runs_budget, runs_launched, phase, state_json, updated_at)
       VALUES ('tsk_p102_a', ?, 'debate', 1, 2, 0, 0, 16, 2, 'running', '{}', ?)
@@ -1458,7 +1673,6 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     mkdirSync(staleDir, { recursive: true, mode: 0o700 });
     const oldBadRules = '# STALE_OLD_RULES_MUST_NEVER_OVERWRITE\n';
     const oldBadJson = JSON.stringify({ group_id: groupId, slug: '@hardening', revision: 1 }) + '\n';
-    const { sha256Hex } = await import('../src/core/crypto.mjs');
     writeFileSync(join(staleDir, 'prev_0.blob'), oldBadRules, { mode: 0o600 });
     writeFileSync(join(staleDir, 'next_0.blob'), oldBadRules, { mode: 0o600 });
     writeFileSync(join(staleDir, 'prev_1.blob'), oldBadJson, { mode: 0o600 });
@@ -1491,7 +1705,8 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     hub = new AgentPodHub({ dataDir, enableTestMock: true });
     await hub.start();
 
-    assert.equal(hub.db.prepare("SELECT status FROM tasks WHERE task_id = 'tsk_p102_a'").get().status, 'INTERRUPTED', 'P1-02A: Debate with R1 valid & R2 unlaunched MUST be INTERRUPTED, NEVER SUCCEEDED!');
+    assert.equal(hub.db.prepare("SELECT status FROM task_runs WHERE run_id = 'run_p102_a2'").get().status, 'SUCCEEDED', 'P1-02A: Residual R1 run with valid HMAC receipt MUST recover to SUCCEEDED');
+    assert.equal(hub.db.prepare("SELECT status FROM tasks WHERE task_id = 'tsk_p102_a'").get().status, 'INTERRUPTED', 'P1-02A: Debate with R1 valid receipt recovered & R2 unlaunched MUST be INTERRUPTED, NEVER SUCCEEDED!');
     assert.equal(hub.db.prepare("SELECT status FROM tasks WHERE task_id = 'tsk_p102_b'").get().status, 'INTERRUPTED', 'P1-02B: Lead with 1 specialist done & 1 interrupted MUST be INTERRUPTED, NEVER PARTIAL!');
     assert.equal(readFileSync(join(dataDir, 'groups', 'hardening', 'RULES.md'), 'utf8'), currentRulesBytes, 'P1-04: Stale committed journal MUST NEVER overwrite newer RULES.md!');
     assert.equal(existsSync(staleDir), false, 'Stale committed journal must be retired cleanly');
@@ -1529,6 +1744,59 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     );
     assert.equal(existsSync(join(dataDir, 'groups', 'hardening', 'group.json')), true, 'P1-04: Foreign Group directory MUST NEVER be deleted!');
     rmSync(foreignCreateTx, { recursive: true, force: true });
+
+    // P1-04-R: Uncommitted group_create rollback where NO DB row owns the slug AND NO group.json exists,
+    // yet an unrelated pre-existing directory holds RULES.md with DIFFERENT content -> MUST fail closed & preserve dir!
+    const foreignUnownedDir = join(dataDir, 'groups', 'unowned_foreign');
+    mkdirSync(foreignUnownedDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(foreignUnownedDir, 'RULES.md'), '# USER PRECIOUS FOREIGN NOTES\nDO NOT DELETE!\n', { mode: 0o600 });
+    const foreignUnownedTx = join(hub.paths.groupFsTxnDir, 'gfstx_foreign_unowned_rb');
+    mkdirSync(foreignUnownedTx, { recursive: true, mode: 0o700 });
+    const expectedR = '# Journal Rules Content\n';
+    const expectedM = '# Journal Memory Content\n';
+    const expectedJ = JSON.stringify({ group_id: 'grp_unowned_tx_1', slug: '@unowned_foreign' }) + '\n';
+    writeFileSync(join(foreignUnownedTx, 'next_0.blob'), expectedR, { mode: 0o600 });
+    writeFileSync(join(foreignUnownedTx, 'next_1.blob'), expectedM, { mode: 0o600 });
+    writeFileSync(join(foreignUnownedTx, 'next_2.blob'), expectedJ, { mode: 0o600 });
+    writeFileSync(join(foreignUnownedTx, 'manifest.json'), JSON.stringify({
+      tx_id: 'gfstx_foreign_unowned_rb',
+      kind: 'group_create',
+      group_id: 'grp_unowned_tx_1',
+      base_revision: 0,
+      committed_revision: 1,
+      old_slug: '@unowned_foreign',
+      new_slug: '@unowned_foreign',
+      is_rename: false,
+      files: [
+        { rel_name: 'RULES.md', prev_blob: null, prev_sha256: null, next_blob: 'next_0.blob', next_sha256: sha256Hex(expectedR) },
+        { rel_name: 'MEMORY.md', prev_blob: null, prev_sha256: null, next_blob: 'next_1.blob', next_sha256: sha256Hex(expectedM) },
+        { rel_name: 'group.json', prev_blob: null, prev_sha256: null, next_blob: 'next_2.blob', next_sha256: sha256Hex(expectedJ) },
+      ],
+      created_at: nowP102,
+    }) + '\n', { mode: 0o600 });
+
+    const foreignUnownedHub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await assert.rejects(
+      () => foreignUnownedHub.start(),
+      (e) => e.code === 'GROUP_FS_TXN_RECOVERY_FAILED' && String(e.message).includes('GROUP_FS_ROLLBACK_FOREIGN_FILE')
+    );
+    assert.equal(
+      readFileSync(join(foreignUnownedDir, 'RULES.md'), 'utf8'),
+      '# USER PRECIOUS FOREIGN NOTES\nDO NOT DELETE!\n',
+      'P1-04-R: Foreign directory without group.json or DB owner MUST NEVER be deleted when content SHA-256 differs!'
+    );
+
+    // P1-04-R (temp file mismatch): Even with valid RULES.md, a `.tmp.<pid>.<8hex>` file with non-prefix bytes MUST fail closed!
+    writeFileSync(join(foreignUnownedDir, 'RULES.md'), expectedR, { mode: 0o600 });
+    writeFileSync(join(foreignUnownedDir, 'MEMORY.md.tmp.1234.deadbeef'), 'FOREIGN_TEMP_PAYLOAD', { mode: 0o600 });
+    const foreignTmpHub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await assert.rejects(
+      () => foreignTmpHub.start(),
+      (e) => e.code === 'GROUP_FS_TXN_RECOVERY_FAILED' && String(e.message).includes('GROUP_FS_ROLLBACK_FOREIGN_FILE')
+    );
+    assert.equal(existsSync(join(foreignUnownedDir, 'MEMORY.md.tmp.1234.deadbeef')), true, 'P1-04-R: Foreign temp file must prevent auto-deletion!');
+    rmSync(foreignUnownedTx, { recursive: true, force: true });
+    rmSync(foreignUnownedDir, { recursive: true, force: true });
   } finally {
     await hub.stop().catch(() => {});
     rmSync(baseDir, { recursive: true, force: true });

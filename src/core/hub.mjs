@@ -6,7 +6,7 @@ import {
   existsSync, readFileSync, writeFileSync, unlinkSync, chmodSync, mkdirSync, rmSync,
   openSync, fstatSync, readSync, closeSync,
 } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -958,6 +958,7 @@ export class AgentPodHub {
       // Phase 3: ONLY stateful modes ('single' and 'conversation') bind reusable ACTIVE provider sessions;
       // structured panel/debate/lead runs ('independent', 'lead', 'debate') remain clean & isolated!
       if (runUpd.changes === 1 && finalStatus === 'SUCCEEDED') {
+        let boundActiveSessionId = null;
         if (trustedSessionId && ['single', 'conversation'].includes(runMetaRow.mode) && !runMetaRow.is_ephemeral) {
           // F-02: Coordinate in-flight run completion against Bot's current session_generation!
           let targetSessionStatus = 'ACTIVE';
@@ -1004,6 +1005,9 @@ export class AgentPodHub {
             targetStatus: targetSessionStatus,
             now,
           });
+          if (targetSessionStatus === 'ACTIVE') {
+            boundActiveSessionId = trustedSessionId;
+          }
         }
         if (finalResultText) {
           const parsedMentions = extractMentions(finalResultText);
@@ -1024,32 +1028,39 @@ export class AgentPodHub {
               now
             );
         }
-        // P1-06: Advance per-member delivered watermark cursor ONLY up to `delivered_msg_rowid` (exact highest message
-        //        delivered into this run's input — NEVER up to this run's own later reply rowid!), so concurrent peer
-        //        messages written while this Bot was reasoning are NEVER skipped!
+        // P1-06 / P1-06-R: Advance per-member delivered watermark cursor ONLY when this run bound an ACTIVE
+        // provider session (NEVER let an INVALIDATED run pollute a new session's cursor!), bound to BOTH
+        // `provider_session_id` AND `session_generation`, and ONLY up to `delivered_msg_rowid`!
         if (
           runMetaRow.mode === 'conversation' &&
+          boundActiveSessionId &&
           runMetaRow.delivered_msg_rowid !== null &&
           runMetaRow.delivered_msg_rowid !== undefined
         ) {
           const memberKey = this.#memberKeyForRun(runMetaRow);
           const curGen = Number(runMetaRow.bot_session_generation || 0);
           const existingCur = this.db
-            .prepare('SELECT session_generation, last_delivered_msg_rowid FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?')
+            .prepare('SELECT provider_session_id, session_generation, last_delivered_msg_rowid FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?')
             .get(runMetaRow.thread_id, memberKey);
-          const nextWatermark = (existingCur && Number(existingCur.session_generation) === curGen)
+          const sameActiveSession = Boolean(
+            existingCur &&
+            existingCur.provider_session_id === boundActiveSessionId &&
+            Number(existingCur.session_generation) === curGen
+          );
+          const nextWatermark = sameActiveSession
             ? Math.max(Number(existingCur.last_delivered_msg_rowid || 0), Number(runMetaRow.delivered_msg_rowid))
             : Number(runMetaRow.delivered_msg_rowid);
           this.db
             .prepare(`
-              INSERT INTO thread_member_cursors (thread_id, member_key, session_generation, last_delivered_msg_rowid, updated_at)
-              VALUES (?, ?, ?, ?, ?)
+              INSERT INTO thread_member_cursors (thread_id, member_key, provider_session_id, session_generation, last_delivered_msg_rowid, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?)
               ON CONFLICT(thread_id, member_key) DO UPDATE SET
+                provider_session_id = excluded.provider_session_id,
                 session_generation = excluded.session_generation,
                 last_delivered_msg_rowid = excluded.last_delivered_msg_rowid,
                 updated_at = excluded.updated_at
             `)
-            .run(runMetaRow.thread_id, memberKey, curGen, nextWatermark, now);
+            .run(runMetaRow.thread_id, memberKey, boundActiveSessionId, curGen, nextWatermark, now);
         }
         this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, runMetaRow.thread_id);
       }
@@ -1087,48 +1098,85 @@ export class AgentPodHub {
   }
 
   /**
-   * P1-06: Per-member delivered watermark incremental digest:
-   * - Reads `thread_member_cursors(thread_id, member_key)` bound to `session_generation` (never uses reply rowid!).
-   * - Packs messages NEWEST-FIRST under the byte budget so recent peer messages are never crowded out by old ones.
-   * - Guarantees `mustIncludeMessageId` (e.g. auto-relay triggering message) is always included.
-   * - Returns `{ text, maxDeliveredRowId }` so the caller stores `task_runs.delivered_msg_rowid` accurately.
+   * P1-06 / P1-06-R: Per-member delivered watermark incremental digest:
+   * - Binds `thread_member_cursors` to BOTH `provider_session_id` AND `session_generation`!
+   *   When `resumeSessionId` is null (brand-new session after RULES.md update, member remove/re-add, or first turn),
+   *   rebuilds from `startAfterRowId = 0` and includes this Bot's own prior replies so zero history is lost.
+   * - Packs newest unread messages verbatim under `maxBytes` + guarantees `mustIncludeMessageId`.
+   * - When unread messages exceed the 25-row or `maxBytes` verbatim window, reserves a dedicated compact
+   *   `[OMITTED EARLIER UNREAD MESSAGES SUMMARY]` index listing omitted message IDs, authors, and previews
+   *   (plus exact count & oldest ID if >100 rows) so older unread messages are NEVER silently skipped!
    */
   #buildIncrementalThreadDigest({
     threadId,
     memberKey,
     botId = null,
     sessionGeneration = 0,
+    resumeSessionId = null,
     mustIncludeMessageId = null,
     maxBytes = 16384,
   }) {
     const cursorRow = this.db
-      .prepare('SELECT session_generation, last_delivered_msg_rowid FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?')
+      .prepare('SELECT provider_session_id, session_generation, last_delivered_msg_rowid FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?')
       .get(threadId, memberKey);
-    const sameSessionGen = Boolean(cursorRow && Number(cursorRow.session_generation) === Number(sessionGeneration || 0));
-    const startAfterRowId = sameSessionGen ? Number(cursorRow.last_delivered_msg_rowid || 0) : 0;
+    const canReuseCursor = Boolean(
+      resumeSessionId &&
+      cursorRow &&
+      cursorRow.provider_session_id &&
+      cursorRow.provider_session_id === resumeSessionId &&
+      Number(cursorRow.session_generation) === Number(sessionGeneration || 0)
+    );
+    const startAfterRowId = canReuseCursor ? Number(cursorRow.last_delivered_msg_rowid || 0) : 0;
+    const skipOwnBotReplies = Boolean(canReuseCursor && startAfterRowId > 0 && botId);
 
-    const rawRecent = this.db
-      .prepare(`
-        SELECT tm.rowid AS rid, tm.message_id, tm.role, tm.author_slug, tm.content, tm.reply_to_message_id, tm.created_at,
-               tr.bot_id AS run_bot_id
-        FROM thread_messages tm
-        LEFT JOIN task_runs tr ON tr.run_id = tm.run_id
-        WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
-        ORDER BY tm.rowid DESC
-        LIMIT 25
-      `)
-      .all(threadId, startAfterRowId);
+    const totalEligibleRow = skipOwnBotReplies
+      ? this.db
+        .prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM thread_messages tm
+          LEFT JOIN task_runs tr ON tr.run_id = tm.run_id
+          WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
+            AND NOT (tm.role = 'bot' AND tr.bot_id = ?)
+        `)
+        .get(threadId, startAfterRowId, botId)
+      : this.db
+        .prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM thread_messages tm
+          WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
+        `)
+        .get(threadId, startAfterRowId);
+    const totalEligibleCount = Number(totalEligibleRow?.cnt || 0);
 
-    // Filter out this member's own previous bot replies ONLY when resuming the same session
-    // (its own provider session already holds its prior assistant output, while ALL peer & user msgs stay!).
-    const candidates = rawRecent.filter((m) => {
-      if (sameSessionGen && startAfterRowId > 0 && m.role === 'bot' && botId && m.run_bot_id === botId) {
-        return false;
-      }
-      return true;
-    });
+    const rawRecent = skipOwnBotReplies
+      ? this.db
+        .prepare(`
+          SELECT tm.rowid AS rid, tm.message_id, tm.role, tm.author_slug, tm.content, tm.reply_to_message_id, tm.created_at,
+                 tr.bot_id AS run_bot_id
+          FROM thread_messages tm
+          LEFT JOIN task_runs tr ON tr.run_id = tm.run_id
+          WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
+            AND NOT (tm.role = 'bot' AND tr.bot_id = ?)
+          ORDER BY tm.rowid DESC
+          LIMIT 100
+        `)
+        .all(threadId, startAfterRowId, botId)
+      : this.db
+        .prepare(`
+          SELECT tm.rowid AS rid, tm.message_id, tm.role, tm.author_slug, tm.content, tm.reply_to_message_id, tm.created_at,
+                 tr.bot_id AS run_bot_id
+          FROM thread_messages tm
+          LEFT JOIN task_runs tr ON tr.run_id = tm.run_id
+          WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
+          ORDER BY tm.rowid DESC
+          LIMIT 100
+        `)
+        .all(threadId, startAfterRowId);
 
-    // Guarantee mustIncludeMessageId is present even if older than the 25-row slice
+    const candidates = [...rawRecent];
+    const beyondFetchCount = Math.max(0, totalEligibleCount - rawRecent.length);
+
+    // Guarantee mustIncludeMessageId is present even if older than the 100-row slice
     if (mustIncludeMessageId && !candidates.some((m) => m.message_id === mustIncludeMessageId)) {
       const triggerRow = this.db
         .prepare(`
@@ -1143,45 +1191,121 @@ export class AgentPodHub {
     }
 
     if (candidates.length === 0) {
-      return { text: '', maxDeliveredRowId: startAfterRowId };
+      return { text: '', maxDeliveredRowId: startAfterRowId, omittedCount: 0, omittedMessageIds: [] };
     }
 
-    const header = `[RECENT SHARED GROUP THREAD MESSAGES (${threadId})]`;
-    let used = Buffer.byteLength(header, 'utf8');
-    const selectedNewestFirst = [];
-    const seenMsgIds = new Set();
-
-    // Ensure mustIncludeMessageId gets reserved space first if provided
-    if (mustIncludeMessageId) {
-      const idx = candidates.findIndex((m) => m.message_id === mustIncludeMessageId);
-      if (idx !== -1) {
-        const m = candidates[idx];
-        const replyTag = m.reply_to_message_id ? ` reply_to=${m.reply_to_message_id}` : '';
-        const capped = truncateUtf8ByBytes(String(m.content || ''), 3072).text;
-        const entry = `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}`;
-        selectedNewestFirst.push({ rid: Number(m.rid), entry });
-        seenMsgIds.add(m.message_id);
-        used += Buffer.byteLength(entry, 'utf8') + 2;
-      }
-    }
-
-    for (const m of candidates) {
-      if (seenMsgIds.has(m.message_id)) continue;
+    const formatVerbatimEntry = (m) => {
       const replyTag = m.reply_to_message_id ? ` reply_to=${m.reply_to_message_id}` : '';
       const capped = truncateUtf8ByBytes(String(m.content || ''), 3072).text;
-      const entry = `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}`;
-      const entryBytes = Buffer.byteLength(entry, 'utf8') + 2;
-      if (selectedNewestFirst.length > 0 && used + entryBytes > maxBytes) break;
-      selectedNewestFirst.push({ rid: Number(m.rid), entry });
-      seenMsgIds.add(m.message_id);
-      used += entryBytes;
+      return `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}`;
+    };
+
+    const packVerbatim = (budgetBytes, maxVerbatimRows = 25) => {
+      const header = `[RECENT SHARED GROUP THREAD MESSAGES (${threadId})]`;
+      let used = Buffer.byteLength(header, 'utf8');
+      const selected = [];
+      const seen = new Set();
+
+      if (mustIncludeMessageId) {
+        const idx = candidates.findIndex((m) => m.message_id === mustIncludeMessageId);
+        if (idx !== -1) {
+          const m = candidates[idx];
+          const entry = formatVerbatimEntry(m);
+          selected.push({ rid: Number(m.rid), messageId: m.message_id, entry });
+          seen.add(m.message_id);
+          used += Buffer.byteLength(entry, 'utf8') + 2;
+        }
+      }
+
+      for (const m of candidates) {
+        if (seen.has(m.message_id)) continue;
+        if (selected.length >= maxVerbatimRows) break;
+        const entry = formatVerbatimEntry(m);
+        const entryBytes = Buffer.byteLength(entry, 'utf8') + 2;
+        if (selected.length > 0 && used + entryBytes > budgetBytes) break;
+        selected.push({ rid: Number(m.rid), messageId: m.message_id, entry });
+        seen.add(m.message_id);
+        used += entryBytes;
+      }
+      return { header, selected, seen };
+    };
+
+    // Pass 1: Try full verbatim fit under maxBytes (zero overhead on normal turns!)
+    let packed = packVerbatim(maxBytes, 25);
+    let omittedCandidates = candidates.filter((m) => !packed.seen.has(m.message_id));
+    let totalOmitted = omittedCandidates.length + beyondFetchCount;
+    let omittedSummaryBlock = '';
+
+    // Pass 2: Overflow detected -> reserve explicit traceable summary block for ALL omitted unread messages!
+    if (totalOmitted > 0) {
+      const summaryBudget = Math.min(3072, Math.max(512, Math.floor(maxBytes * 0.3)));
+      const verbatimBudget = Math.max(1024, maxBytes - summaryBudget);
+      packed = packVerbatim(verbatimBudget, 25);
+      omittedCandidates = candidates.filter((m) => !packed.seen.has(m.message_id));
+      totalOmitted = omittedCandidates.length + beyondFetchCount;
+
+      // Chronological order (oldest -> newest) for omitted unread index
+      const omittedChrono = [...omittedCandidates].sort((a, b) => Number(a.rid) - Number(b.rid));
+      const summaryHeader = `[OMITTED EARLIER UNREAD MESSAGES SUMMARY: omitted_count=${totalOmitted}; older unread messages exceeded the verbatim digest window — compact index below; inspect full text via pod_thread(action="get", thread_id="${threadId}")]`;
+      const summaryLines = [summaryHeader];
+      let summaryUsed = Buffer.byteLength(summaryHeader, 'utf8');
+      let unindexedOlder = beyondFetchCount;
+
+      for (let idx = 0; idx < omittedChrono.length; idx += 1) {
+        const om = omittedChrono[idx];
+        const preview = String(om.content || '').replace(/\s+/g, ' ').trim();
+        const shortPreview = truncateUtf8ByBytes(preview, 120).text;
+        const line = `- [${om.role}/${om.author_slug} id=${om.message_id}]: ${shortPreview}`;
+        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+        // Reserve 140 bytes for overflow footer if more lines remain
+        if (summaryUsed + lineBytes + 140 > summaryBudget) {
+          unindexedOlder += (omittedChrono.length - idx);
+          break;
+        }
+        summaryLines.push(line);
+        summaryUsed += lineBytes;
+      }
+
+      if (unindexedOlder > 0) {
+        const oldestRow = skipOwnBotReplies
+          ? this.db
+            .prepare(`
+              SELECT tm.message_id
+              FROM thread_messages tm
+              LEFT JOIN task_runs tr ON tr.run_id = tm.run_id
+              WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
+                AND NOT (tm.role = 'bot' AND tr.bot_id = ?)
+              ORDER BY tm.rowid ASC
+              LIMIT 1
+            `)
+            .get(threadId, startAfterRowId, botId)
+          : this.db
+            .prepare(`
+              SELECT tm.message_id
+              FROM thread_messages tm
+              WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
+              ORDER BY tm.rowid ASC
+              LIMIT 1
+            `)
+            .get(threadId, startAfterRowId);
+        const oldestTag = oldestRow?.message_id ? ` oldest_unread_id=${oldestRow.message_id}` : '';
+        summaryLines.push(`... (+${unindexedOlder} additional omitted unread message(s);${oldestTag} inspect via pod_thread)`);
+      }
+      omittedSummaryBlock = summaryLines.join('\n');
     }
 
-    // Sort selected messages chronologically (oldest -> newest) for natural reading order
-    selectedNewestFirst.sort((a, b) => a.rid - b.rid);
-    const maxDeliveredRowId = selectedNewestFirst.reduce((mx, item) => Math.max(mx, item.rid), startAfterRowId);
-    const text = [header, ...selectedNewestFirst.map((item) => item.entry)].join('\n\n');
-    return { text, maxDeliveredRowId };
+    // Sort selected verbatim messages chronologically (oldest -> newest) for natural reading order
+    packed.selected.sort((a, b) => a.rid - b.rid);
+    const maxDeliveredRowId = packed.selected.reduce((mx, item) => Math.max(mx, item.rid), startAfterRowId);
+    const parts = [packed.header];
+    if (omittedSummaryBlock) parts.push(omittedSummaryBlock);
+    parts.push(...packed.selected.map((item) => item.entry));
+    return {
+      text: parts.join('\n\n'),
+      maxDeliveredRowId,
+      omittedCount: totalOmitted,
+      omittedMessageIds: omittedCandidates.map((m) => m.message_id),
+    };
   }
 
   #advanceGroupOrchestrationInTx({ taskId, finishingRunId, now, reservedTurnsOut, reservedLocksOut }) {
@@ -1557,6 +1681,7 @@ export class AgentPodHub {
           memberKey: memberBot.member_key,
           botId: memberBot.bot_id,
           sessionGeneration: memberBot.session_generation,
+          resumeSessionId,
           mustIncludeMessageId: `msg_${item.triggeredByRunId}`,
         });
         const resumeGroupRefresh = resumeSessionId
@@ -3411,18 +3536,86 @@ export class AgentPodHub {
       );
     }
 
-    if (groupRow.status !== 'ACTIVE') {
-      throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is archived`), { code: 'GROUP_ARCHIVED' });
-    }
     this.groupManager.assertGroupReadAccess(groupRow, ctx);
 
     const routingOverride = params.routing_override ? String(params.routing_override) : null;
     if (routingOverride && !['mention', 'lead', 'broadcast', 'passive'].includes(routingOverride)) {
       throw Object.assign(new Error(`Invalid routing_override: ${routingOverride}`), { code: 'INVALID_PARAMS' });
     }
-    const effectivePolicy = routingOverride || groupRow.routing_policy || 'mention';
-    const effectiveMaxAutoTurns = params.max_auto_turns !== undefined
+    const rawMaxAutoTurns = params.max_auto_turns !== undefined
       ? Math.min(Math.max(0, Math.floor(Number(params.max_auto_turns))), MAX_AUTO_TURNS_CEILING)
+      : null;
+    const rawCwdInput = params.cwd
+      ? resolve(String(params.cwd))
+      : (existingThread?.default_cwd ? resolve(String(existingThread.default_cwd)) : null);
+
+    // P2-03: Compute requestHash strictly from raw caller inputs (NO mutable Group config defaults,
+    // NO target-count-dependent cwd, and look up idempotency_key BEFORE dynamic member/provider resolution!)
+    const requestHash = sha256Hex(
+      canonicalJson({
+        kind: 'group_send',
+        group_id: groupRow.group_id,
+        thread_id: existingThread?.thread_id || null,
+        message,
+        reply_to_message_id: replyToMessageId,
+        routing_override: routingOverride,
+        max_auto_turns: rawMaxAutoTurns,
+        cwd_input: rawCwdInput,
+      })
+    );
+    const idemKey = params.idempotency_key ? `podsend:${String(params.idempotency_key)}` : null;
+    const idemScope = idemKey ? (ctx.conversationId || ctx.origin) : null;
+
+    if (idemKey) {
+      const existing = this.db
+        .prepare('SELECT * FROM tasks WHERE idempotency_scope = ? AND idempotency_key = ?')
+        .get(idemScope, idemKey);
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw Object.assign(
+            new Error(`IDEMPOTENCY_CONFLICT: key "${params.idempotency_key}" already used with a different message payload`),
+            { code: 'IDEMPOTENCY_CONFLICT' }
+          );
+        }
+        const snap = this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
+          includeUiReadToken: ctx.authenticatedByHook,
+        });
+        const msgRow = this.db
+          .prepare("SELECT message_id FROM thread_messages WHERE task_id = ? AND role = 'user' LIMIT 1")
+          .get(existing.task_id);
+        let storedRouting = (snap.runs?.length || 0) === 0
+          ? `${routingOverride || groupRow.routing_policy || 'mention'}_no_dispatch`
+          : 'conversation';
+        let storedUnmatched = [];
+        const orchRow = this.db
+          .prepare('SELECT state_json FROM group_orchestration_state WHERE task_id = ?')
+          .get(existing.task_id);
+        if (orchRow?.state_json) {
+          try {
+            const parsedOrch = JSON.parse(orchRow.state_json);
+            if (parsedOrch.routing_applied) storedRouting = parsedOrch.routing_applied;
+            if (Array.isArray(parsedOrch.unmatched_mentions)) storedUnmatched = parsedOrch.unmatched_mentions;
+          } catch {}
+        }
+        return {
+          deduplicated: true,
+          dispatched: (snap.runs?.length || 0) > 0,
+          message_id: msgRow?.message_id || null,
+          routing_applied: storedRouting,
+          unmatched_mentions: storedUnmatched,
+          ...snap,
+          status: (snap.runs?.length || 0) === 0 ? 'RECORDED_NO_DISPATCH' : snap.status,
+        };
+      }
+    }
+
+    if (groupRow.status !== 'ACTIVE') {
+      throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is archived`), { code: 'GROUP_ARCHIVED' });
+    }
+
+    const effectivePolicy = routingOverride || groupRow.routing_policy || 'mention';
+    const effectiveMaxAutoTurns = rawMaxAutoTurns !== null
+      ? rawMaxAutoTurns
       : Number(groupRow.max_auto_turns ?? 3);
     const timeoutMs = Math.min(Math.max(5000, Number(params.timeout_ms) || 240000), 600000);
 
@@ -3435,16 +3628,20 @@ export class AgentPodHub {
     const unmatchedMentions = [];
     let routingApplied = effectivePolicy;
 
+    // P2-04: @all AND explicit @mentions compose (NOT mutually exclusive else-if!) so "@all @on_call"
+    // dispatches BOTH response_policy='default' members AND explicitly mentioned 'mention'/'passive' members!
     if (parsedMentions.hasAll) {
       routingApplied = 'explicit_all';
       for (const m of allMembers) {
-        // P2-04: Both 'passive' and 'mention' members opt out of @all broadcasts!
+        // Both 'passive' and 'mention' members opt out of @all broadcasts unless explicitly mentioned below!
         if (m.bot_status === 'ACTIVE' && m.response_policy === 'default' && !seenTargetIds.has(m.bot_id)) {
           seenTargetIds.add(m.bot_id);
           matchedTargets.push(m);
         }
       }
-    } else if (parsedMentions.mentions.length > 0) {
+    }
+    if (parsedMentions.mentions.length > 0) {
+      let addedExplicit = false;
       for (const mSlug of parsedMentions.mentions) {
         const found = memberByLowerSlug.get(mSlug);
         if (!found) {
@@ -3460,9 +3657,12 @@ export class AgentPodHub {
         if (!seenTargetIds.has(found.bot_id)) {
           seenTargetIds.add(found.bot_id);
           matchedTargets.push(found);
+          addedExplicit = true;
         }
       }
-      if (matchedTargets.length > 0) {
+      if (addedExplicit) {
+        routingApplied = parsedMentions.hasAll ? 'explicit_all_and_mention' : 'explicit_mention';
+      } else if (!parsedMentions.hasAll && matchedTargets.length > 0) {
         routingApplied = 'explicit_mention';
       }
     }
@@ -3521,51 +3721,6 @@ export class AgentPodHub {
         groupCtxBlock,
         adapter,
       });
-    }
-
-    // P2-03: Idempotency hash binds strictly caller request inputs (NOT dynamic resolved member list!)
-    const requestHash = sha256Hex(
-      canonicalJson({
-        kind: 'group_send',
-        group_id: groupRow.group_id,
-        thread_id: existingThread?.thread_id || null,
-        message,
-        reply_to_message_id: replyToMessageId,
-        routing_override: routingOverride,
-        max_auto_turns: effectiveMaxAutoTurns,
-        cwd,
-      })
-    );
-    const idemKey = params.idempotency_key ? `podsend:${String(params.idempotency_key)}` : null;
-    const idemScope = idemKey ? (ctx.conversationId || ctx.origin) : null;
-
-    if (idemKey) {
-      const existing = this.db
-        .prepare('SELECT * FROM tasks WHERE idempotency_scope = ? AND idempotency_key = ?')
-        .get(idemScope, idemKey);
-      if (existing) {
-        if (existing.request_hash !== requestHash) {
-          throw Object.assign(
-            new Error(`IDEMPOTENCY_CONFLICT: key "${params.idempotency_key}" already used with a different message payload`),
-            { code: 'IDEMPOTENCY_CONFLICT' }
-          );
-        }
-        const snap = this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
-          includeUiReadToken: ctx.authenticatedByHook,
-        });
-        const msgRow = this.db
-          .prepare("SELECT message_id FROM thread_messages WHERE task_id = ? AND role = 'user' LIMIT 1")
-          .get(existing.task_id);
-        return {
-          deduplicated: true,
-          dispatched: (snap.runs?.length || 0) > 0,
-          message_id: msgRow?.message_id || null,
-          routing_applied: routingApplied,
-          unmatched_mentions: unmatchedMentions,
-          ...snap,
-          status: (snap.runs?.length || 0) === 0 ? 'RECORDED_NO_DISPATCH' : snap.status,
-        };
-      }
     }
 
     const now = Date.now();
@@ -3734,6 +3889,7 @@ export class AgentPodHub {
           memberKey: item.bot.member_key,
           botId: item.bot.bot_id,
           sessionGeneration: item.lockedSessionGeneration,
+          resumeSessionId: item.resumeSessionId,
           mustIncludeMessageId: userMessageId,
         });
         // P2-06: On resumed stateful sessions, refresh Group RULES.md/MEMORY.md snapshot so new Group decisions stay visible!
@@ -3792,6 +3948,7 @@ export class AgentPodHub {
 
       const orchStateObj = {
         routing_applied: routingApplied,
+        unmatched_mentions: unmatchedMentions,
         original_message: message,
         group_rules_generation: Number(freshGroup.rules_generation || 1),
         timeout_ms: timeoutMs,
