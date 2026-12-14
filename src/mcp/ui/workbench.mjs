@@ -162,10 +162,18 @@ export function renderWorkbenchHtml() {
             const hdr = document.createElement('div');
             hdr.className = 'row';
             const left = document.createElement('span');
-            left.textContent = '[' + t.status + '] ' + t.mode + ' · ' + t.task_id;
+            left.textContent = '[' + t.status + '] ' + (t.write_policy === 'workspace_write' ? '[RW] ' : '') + t.mode + ' · ' + t.task_id;
             left.style.fontWeight = '600';
             hdr.appendChild(left);
             c.appendChild(hdr);
+            if (t.workspace_changes && (t.workspace_changes.status_short || t.workspace_changes.diff_stat)) {
+              const ch = document.createElement('div');
+              ch.className = 'mono';
+              ch.style.marginTop = '4px';
+              ch.style.color = '#b45309';
+              ch.textContent = 'RW变更: ' + (t.workspace_changes.diff_stat || t.workspace_changes.status_short).slice(0, 220);
+              c.appendChild(ch);
+            }
 
             for (const r of (t.runs || [])) {
               const sub = document.createElement('div');
@@ -229,7 +237,7 @@ export function renderWorkbenchHtml() {
               const meta = document.createElement('div');
               meta.className = 'mono';
               meta.style.marginTop = '4px';
-              meta.textContent = 'id=' + b.bot_id + ' · 可见性=' + b.visibility + ' · 跨Bot咨询=' + (b.allow_cross_bot_ask ? '开' : '关') + ' · 生效USER段落=[' + (b.effective_user_sections || []).join(', ') + ']';
+              meta.textContent = 'id=' + b.bot_id + ' · 可见性=' + b.visibility + ' · 权限上限=' + (b.write_policy_max || 'readonly') + ' · 跨Bot咨询=' + (b.allow_cross_bot_ask ? '开' : '关') + ' · 生效USER段落=[' + (b.effective_user_sections || []).join(', ') + ']';
               c.appendChild(meta);
               root.appendChild(c);
             }

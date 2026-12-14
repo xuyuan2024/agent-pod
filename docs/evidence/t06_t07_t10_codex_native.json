@@ -1,10 +1,10 @@
 {
-  "timestamp": "2026-12-14T17:35:03.180Z",
+  "timestamp": "2026-12-14T18:29:08.807Z",
   "codexVersion": "codex-cli 0.177.4",
   "requiredFlagsVerified": true,
   "seatbeltReadIsolationVerified": true,
   "sessionStorage": "native",
-  "isolationMode": "codex_seatbelt_split_fs_readonly_and_homedir_deny",
+  "isolationMode": "codex_seatbelt_split_fs_readonly_or_workspace_write_with_git_and_homedir_protect",
   "turn1RawEventsVerified": {
     "workspaceReadAllowed": true,
     "workspaceWriteBlocked": true,

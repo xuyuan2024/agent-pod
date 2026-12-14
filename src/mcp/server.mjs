@@ -25,13 +25,13 @@ const TOOLS = [
   {
     name: 'pod_submit',
     title: 'Submit Async Consultation, Bot, or Group Task',
-    description: 'Submits a read-only consultation, single Bot task, or structured Bot Group collaboration ("independent", "lead" 2-stage synthesis, or "debate" multi-round cross-critique). Uses bounded fast-wait (default 45s, max 90s) and returns task_id immediately if still running.',
+    description: 'Submits a read-only consultation, controlled Codex workspace_write coding task, single Bot task, or structured Bot Group collaboration ("independent", "lead" 2-stage synthesis, or "debate" multi-round cross-critique). Defaults strictly to write_policy="readonly"; workspace_write requires explicit request, single Codex target, authorized workspace, and exclusive workspace write lock.',
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Self-contained review, consultation, or team discussion question.' },
-        group_id: { type: 'string', description: 'Optional persistent Bot Group ID for structured team collaboration.' },
-        group_slug: { type: 'string', description: 'Optional persistent Bot Group slug (e.g. "@research").' },
+        prompt: { type: 'string', description: 'Self-contained review, consultation, coding task, or team discussion question.' },
+        group_id: { type: 'string', description: 'Optional persistent Bot Group ID for structured team collaboration (always readonly).' },
+        group_slug: { type: 'string', description: 'Optional persistent Bot Group slug (e.g. "@research", always readonly).' },
         members: {
           type: 'array',
           items: { type: 'string' },
@@ -42,10 +42,15 @@ const TOOLS = [
           enum: ['independent', 'single', 'lead', 'debate'],
           description: '"independent" runs isolated unbiased turns; "single" continues a stateful Thread; "lead" runs Round 1 specialists + Round 2 Lead synthesis; "debate" runs bounded multi-round cross-critique.',
         },
+        write_policy: {
+          type: 'string',
+          enum: ['readonly', 'workspace_write'],
+          description: 'Default "readonly". Set "workspace_write" ONLY when the user explicitly asks Codex to edit code inside the authorized workspace (single Codex target only; .git metadata, ~, dataRoot, network, and IPC remain kernel-denied).',
+        },
         max_rounds: { type: 'number', description: 'Number of debate rounds (2..4) when mode="debate".' },
         thread_id: { type: 'string', description: 'Optional logical Thread ID to continue.' },
         title: { type: 'string', description: 'Optional short title when creating a new Thread.' },
-        cwd: { type: 'string', description: 'Absolute workspace directory within trusted host/admin workspaces for read-only inspection.' },
+        cwd: { type: 'string', description: 'Absolute workspace directory within trusted host/admin workspaces.' },
         idempotency_key: { type: 'string', description: 'Optional client idempotency key preventing duplicate runs.' },
         wait_seconds: { type: 'number', description: 'Seconds to wait inline before returning RUNNING (0..90, default 45).' },
         ephemeral: { type: 'boolean', description: 'If true, avoids persisting underlying provider session file.' },
@@ -59,7 +64,7 @@ const TOOLS = [
   {
     name: 'pod_task',
     title: 'Inspect, Read, Follow Up, or Cancel Task',
-    description: 'Queries async task progress ("status"), reads results or paginated full output ("result"), sends a multi-turn follow-up on the task thread ("followup"), or cancels running processes ("cancel").',
+    description: 'Queries async task progress ("status"), reads results or paginated full output ("result"), sends a multi-turn follow-up on the task thread ("followup", defaulting strictly to readonly unless write_policy="workspace_write" is explicitly passed for Codex), or cancels running processes ("cancel").',
     inputSchema: {
       type: 'object',
       properties: {
@@ -68,6 +73,11 @@ const TOOLS = [
         run_id: { type: 'string', description: 'Optional specific TaskRun ID for paginated full text read.' },
         offset: { type: 'number', description: 'Character offset when reading paginated full output.' },
         prompt: { type: 'string', description: 'Follow-up prompt when action="followup".' },
+        write_policy: {
+          type: 'string',
+          enum: ['readonly', 'workspace_write'],
+          description: 'Optional write policy when action="followup" (always defaults to "readonly"; set "workspace_write" explicitly to continue editing code in the fixed Codex Coder Thread).',
+        },
         wait_seconds: { type: 'number', description: 'Optional wait time in seconds (0..90) when polling status/result or followup.' },
         idempotency_key: { type: 'string' },
       },
@@ -136,6 +146,11 @@ const TOOLS = [
         public_summary: { type: 'string', description: 'Explicit non-sensitive shareable summary visible during cross-Bot pod_bot_ask consultations.' },
         expected_soul_sha256: { type: 'string' },
         visibility: { type: 'string', enum: ['owner_only', 'personal_global'] },
+        write_policy_max: {
+          type: 'string',
+          enum: ['readonly', 'workspace_write'],
+          description: 'Maximum write policy ceiling for this Bot (default "readonly"; "workspace_write" is permitted only for Codex-backed Bots).',
+        },
         allowed_user_sections: {
           type: 'array',
           items: { type: 'string' },

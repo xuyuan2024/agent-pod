@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -163,6 +163,7 @@ export function openStateDb(dbPath) {
       prompt TEXT NOT NULL,
       cwd TEXT NOT NULL,
       write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+      workspace_changes_json TEXT,
       status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
       error_message TEXT,
       created_at INTEGER NOT NULL,
@@ -561,6 +562,7 @@ function runMigrations(db, prevVersion) {
           prompt TEXT NOT NULL,
           cwd TEXT NOT NULL,
           write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+          workspace_changes_json TEXT,
           status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
           error_message TEXT,
           created_at INTEGER NOT NULL,
@@ -590,6 +592,7 @@ function runMigrations(db, prevVersion) {
       if (!taskCols.has('hop_depth')) db.exec('ALTER TABLE tasks ADD COLUMN hop_depth INTEGER NOT NULL DEFAULT 0;');
       if (!taskCols.has('bot_id')) db.exec('ALTER TABLE tasks ADD COLUMN bot_id TEXT;');
       if (!taskCols.has('group_id')) db.exec('ALTER TABLE tasks ADD COLUMN group_id TEXT;');
+      if (!taskCols.has('workspace_changes_json')) db.exec('ALTER TABLE tasks ADD COLUMN workspace_changes_json TEXT;');
     }
 
     // F-01: Drop legacy unique indexes FIRST inside the migration transaction BEFORE updating historical bot_slug/member_key,

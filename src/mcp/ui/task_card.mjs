@@ -26,6 +26,8 @@ export function renderTaskCardHtml() {
     .st-SUCCEEDED { background: rgba(16,185,129,0.16); color: #059669; }
     .st-PARTIAL, .st-INTERRUPTED { background: rgba(245,158,11,0.18); color: #d97706; }
     .st-FAILED, .st-CANCELLED { background: rgba(239,68,68,0.16); color: #dc2626; }
+    .pill-rw { background: rgba(245,158,11,0.22); color: #b45309; margin-left: 6px; }
+    .diff-box { margin-top: 8px; padding: 6px 8px; border-radius: 6px; font-family: monospace; font-size: 11px; white-space: pre-wrap; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.25); }
     .runs { display: flex; flex-direction: column; gap: 8px; }
     .run {
       padding: 8px 10px;
@@ -50,6 +52,7 @@ export function renderTaskCardHtml() {
     <div class="title">
       <span>Agent Pod · 任务执行进度</span>
       <span id="task-id" style="font-weight:400;opacity:0.68;font-family:monospace;"></span>
+      <span id="rw-pill" class="pill pill-rw" style="display:none;">RW</span>
     </div>
     <span id="status-pill" class="pill st-RUNNING">初始化中</span>
   </div>
@@ -106,6 +109,8 @@ export function renderTaskCardHtml() {
           currentReadToken = snap.ui_read_token;
         }
         document.getElementById('task-id').textContent = snap.task_id;
+        const rwPill = document.getElementById('rw-pill');
+        if (rwPill) rwPill.style.display = snap.write_policy === 'workspace_write' ? 'inline-block' : 'none';
         const pill = document.getElementById('status-pill');
         pill.textContent = snap.status;
         pill.className = 'pill st-' + snap.status;
@@ -136,6 +141,16 @@ export function renderTaskCardHtml() {
             card.appendChild(pre);
           }
           container.appendChild(card);
+        }
+
+        if (snap.workspace_changes && (snap.workspace_changes.status_short || snap.workspace_changes.diff_stat)) {
+          const diffEl = document.createElement('div');
+          diffEl.className = 'diff-box';
+          const parts = ['[Workspace Changes]'];
+          if (snap.workspace_changes.status_short) parts.push(snap.workspace_changes.status_short);
+          if (snap.workspace_changes.diff_stat) parts.push(snap.workspace_changes.diff_stat);
+          diffEl.textContent = parts.join('\\n');
+          container.appendChild(diffEl);
         }
 
         if (isRunning && currentReadToken && !pollTimer) {

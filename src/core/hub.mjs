@@ -4,9 +4,10 @@ import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, readFileSync, writeFileSync, unlinkSync, chmodSync, mkdirSync, rmSync,
-  openSync, fstatSync, readSync, closeSync,
+  openSync, fstatSync, readSync, closeSync, realpathSync, mkdtempSync, readdirSync,
 } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -15,6 +16,7 @@ import {
   validateAuthorizedWorkspaceCwd,
   loadAdminTrustedWorkspaces,
   saveAdminTrustedWorkspaces,
+  isSubpathOrEqual,
 } from './config.mjs';
 import { ExclusiveHubLock } from './lock.mjs';
 import { openStateDb } from './db.mjs';
@@ -306,9 +308,10 @@ export class AgentPodHub {
     this.adapters = new Map();
     this.adapters.set('codex', new CodexAdapter({ dataRoot: this.paths.dataRoot }));
     if (enableTestMock) {
-      this.adapters.set('mock', new MockAdapter({ idOverride: 'mock' }));
-      this.adapters.set('mock2', new MockAdapter({ idOverride: 'mock2' }));
-      this.adapters.set('mock_fail', new MockAdapter({ failByDefault: true, idOverride: 'mock_fail' }));
+      this.adapters.set('mock', new MockAdapter({ idOverride: 'mock', allowWorkspaceWrite: false }));
+      this.adapters.set('mock2', new MockAdapter({ idOverride: 'mock2', allowWorkspaceWrite: false }));
+      this.adapters.set('mock_fail', new MockAdapter({ failByDefault: true, idOverride: 'mock_fail', allowWorkspaceWrite: false }));
+      this.adapters.set('mock_rw', new MockAdapter({ idOverride: 'mock_rw', allowWorkspaceWrite: true }));
     }
 
     this.builtinBots = new Map([
@@ -318,7 +321,9 @@ export class AgentPodHub {
           slug: '@codex',
           name: 'Codex Advisor',
           provider: 'codex',
+          write_policy_max: 'workspace_write',
           soul: 'You are an independent, rigorous Principal Engineer advisor and code/architecture reviewer. Verify facts directly in read-only files and state concrete findings concisely.',
+          soul_rw: 'You are an expert Principal Software Engineer executing a controlled workspace_write coding task inside the authorized workspace. Implement clean, well-tested code and run requested verification commands concisely.',
         },
       ],
     ]);
@@ -327,26 +332,45 @@ export class AgentPodHub {
         slug: '@mock',
         name: 'Mock Advisor',
         provider: 'mock',
+        write_policy_max: 'readonly',
         soul: 'Deterministic mock advisor.',
       });
       this.builtinBots.set('@mock2', {
         slug: '@mock2',
         name: 'Mock Advisor 2',
         provider: 'mock2',
+        write_policy_max: 'readonly',
         soul: 'Deterministic second mock advisor.',
       });
       this.builtinBots.set('@mock_fail', {
         slug: '@mock_fail',
         name: 'Mock Failing Advisor',
         provider: 'mock_fail',
+        write_policy_max: 'readonly',
         soul: 'Deterministic failing mock advisor for PARTIAL aggregation tests.',
+      });
+      this.builtinBots.set('@mock_rw', {
+        slug: '@mock_rw',
+        name: 'Mock Writable Coder',
+        provider: 'mock_rw',
+        write_policy_max: 'workspace_write',
+        soul: 'Deterministic mock readonly advisor.',
+        soul_rw: 'Deterministic mock workspace_write coder.',
       });
     }
 
     this.taskWaiters = new Map(); // task_id -> Set<() => void>
-    this.activeSupervisors = new Map(); // run_id -> { child, attemptId, lockKey, turnKey, runTmpDir }
+    this.activeSupervisors = new Map(); // run_id -> { child, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir }
     this.activeProviderSessions = new Map(); // `${provider}:${uuid}` -> runId (ownership-tagged!)
     this.activeThreadBotTurns = new Map(); // `${threadId}::${memberKey}` -> runId (ownership-tagged!)
+    this.activeWorkspaceWriteLocks = new Map(); // realCwd -> runId (ownership-tagged, prevents overlapping workspace_write!)
+    const realHomeForTmp = realpathSync(homedir());
+    const osTmpCandidate = realpathSync(tmpdir());
+    const safeTmpParent = isSubpathOrEqual(osTmpCandidate, realHomeForTmp) ? realpathSync('/tmp') : osTmpCandidate;
+    this.rwTmpRoot = join(
+      safeTmpParent,
+      `agent-pod-rw-${createHash('sha256').update(this.paths.dataRoot).digest('hex').slice(0, 10)}`
+    );
     this.eventCursors = new Map(); // run_id -> incremental byte cursor
     this.pendingFailedRuns = new Map(); // run_id -> retryable failure spec if DB encountered transient error
     this.progressPoller = null;
@@ -628,6 +652,7 @@ export class AgentPodHub {
       .prepare("SELECT * FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
       .all();
 
+    const quarantinedRunIds = new Set();
     for (const run of residuals) {
       this.db
         .prepare("UPDATE task_runs SET status = 'RECOVERING', stage = 'recovering', updated_at = ? WHERE run_id = ? AND attempt_id = ?")
@@ -651,12 +676,18 @@ export class AgentPodHub {
         attemptId: run.attempt_id,
       });
 
+      const parentTaskRow = this.db.prepare('SELECT thread_id, write_policy, cwd FROM tasks WHERE task_id = ?').get(run.task_id);
       if (fenceRes.unverifiedAlive) {
-        const parentTaskRow = this.db.prepare('SELECT thread_id FROM tasks WHERE task_id = ?').get(run.task_id);
+        quarantinedRunIds.add(run.run_id);
         if (parentTaskRow) {
           this.db
             .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
             .run(Date.now(), parentTaskRow.thread_id, this.#memberKeyForRun(run));
+          if (parentTaskRow.write_policy === 'workspace_write' && parentTaskRow.cwd) {
+            let lockCwd = parentTaskRow.cwd;
+            try { lockCwd = realpathSync(parentTaskRow.cwd); } catch {}
+            this.activeWorkspaceWriteLocks.set(lockCwd, run.run_id);
+          }
         }
       }
 
@@ -668,6 +699,14 @@ export class AgentPodHub {
         runId: run.run_id,
         attemptId: run.attempt_id,
       });
+
+      const recoveredWorkspaceChanges = (
+        !fenceRes.unverifiedAlive &&
+        parentTaskRow?.write_policy === 'workspace_write' &&
+        parentTaskRow.cwd
+      )
+        ? this.#captureGitWorkspaceChanges(parentTaskRow.cwd, null)
+        : null;
 
       this.#commitRunTerminalAndParent({
         taskId: run.task_id,
@@ -684,6 +723,7 @@ export class AgentPodHub {
             ? 'Hub restarted while worker was still active; orphan worker fenced.'
             : null,
         isRecovery: true,
+        workspaceChanges: recoveredWorkspaceChanges,
       });
     }
 
@@ -725,6 +765,74 @@ export class AgentPodHub {
           .prepare("UPDATE bot_ask_audit SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE ask_id = ? AND status = 'RUNNING'")
           .run(mapped, reconcileNow, a.ask_id);
       }
+    }
+
+    // Clean up any leftover per-run workspace_write temporary directories from prior crashed runs (except quarantined orphans)
+    if (existsSync(this.rwTmpRoot)) {
+      try {
+        for (const entry of readdirSync(this.rwTmpRoot)) {
+          let keepQuarantined = false;
+          for (const qId of quarantinedRunIds) {
+            if (entry.startsWith(`${qId}_`)) {
+              keepQuarantined = true;
+              break;
+            }
+          }
+          if (!keepQuarantined) {
+            try { rmSync(join(this.rwTmpRoot, entry), { recursive: true, force: true }); } catch {}
+          }
+        }
+      } catch {}
+    }
+  }
+
+  #captureGitWorkspaceChanges(cwd, dirtyBefore = null) {
+    const gitBin = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+      ? '/Library/Developer/CommandLineTools/usr/bin/git'
+      : '/usr/bin/git';
+    const gitEnv = {
+      PATH: '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      LANG: 'en_US.UTF-8',
+    };
+    try {
+      const inside = execFileSync(gitBin, ['--no-optional-locks', 'rev-parse', '--is-inside-work-tree'], {
+        cwd,
+        env: gitEnv,
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 16 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (inside !== 'true') {
+        return { is_git_repo: false, dirty_before_run: dirtyBefore, status_short: '', diff_stat: '', captured_at: Date.now() };
+      }
+      const statusShort = execFileSync(gitBin, ['--no-optional-locks', 'status', '--short'], {
+        cwd,
+        env: gitEnv,
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 64 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      const diffStat = execFileSync(gitBin, ['--no-optional-locks', 'diff', '--stat'], {
+        cwd,
+        env: gitEnv,
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 64 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      return {
+        is_git_repo: true,
+        dirty_before_run: dirtyBefore,
+        status_short: truncateUtf8ByBytes(statusShort, 3072).text,
+        diff_stat: truncateUtf8ByBytes(diffStat, 3072).text,
+        captured_at: Date.now(),
+      };
+    } catch {
+      return { is_git_repo: false, dirty_before_run: dirtyBefore, status_short: '', diff_stat: '', captured_at: Date.now() };
     }
   }
 
@@ -851,6 +959,7 @@ export class AgentPodHub {
     workerPgid = null,
     forcedInterruptReason = null,
     isRecovery = false,
+    workspaceChanges = null,
   }) {
     if (!this.db) return null;
     const runMetaRow = this.db
@@ -1080,6 +1189,12 @@ export class AgentPodHub {
           reservedLocksOut: nextWaveReservedLocks,
         });
         nextWaveSpecs = adv.launchSpecs;
+      }
+
+      if (workspaceChanges) {
+        this.db
+          .prepare('UPDATE tasks SET workspace_changes_json = ?, updated_at = ? WHERE task_id = ?')
+          .run(JSON.stringify(workspaceChanges), now, taskId);
       }
 
       parentStatus = this.#recomputeParentTaskStatusInTx(taskId, now);
@@ -2600,6 +2715,13 @@ export class AgentPodHub {
       .all(parentTaskId);
     const members = [...new Set(parentRuns.map((r) => r.bot_id || r.bot_slug))];
 
+    const requestedWritePolicy = params.write_policy || 'readonly';
+    if (requestedWritePolicy !== 'readonly' && parentTask.group_id) {
+      throw Object.assign(
+        new Error('FORBIDDEN_WRITE_POLICY: Group threads cannot be elevated to workspace_write via followup'),
+        { code: 'FORBIDDEN_WRITE_POLICY' }
+      );
+    }
     return await this.#executeTaskSubmission(
       {
         prompt,
@@ -2607,7 +2729,7 @@ export class AgentPodHub {
         mode: 'single',
         members: members.length > 0 ? members : ['@codex'],
         cwd: parentTask.cwd,
-        write_policy: 'readonly',
+        write_policy: requestedWritePolicy,
         wait_seconds: params.wait_seconds ?? 45,
         idempotency_key: params.idempotency_key,
       },
@@ -2643,8 +2765,10 @@ export class AgentPodHub {
           slug: builtin.slug,
           name: builtin.name,
           provider: builtin.provider,
-          write_policy_max: 'readonly',
+          write_policy_max: builtin.write_policy_max || 'readonly',
+          is_owner_or_admin: true,
           soul: builtin.soul,
+          soul_rw: builtin.soul_rw || null,
         };
       }
       row = this.db.prepare('SELECT * FROM bots WHERE slug = ?').get(normalized);
@@ -2673,8 +2797,10 @@ export class AgentPodHub {
       slug: row.slug,
       name: row.display_name,
       provider: row.provider,
-      write_policy_max: row.write_policy_max,
+      write_policy_max: row.write_policy_max || 'readonly',
+      is_owner_or_admin: this.botManager.isBotOwnerOrAdmin(row, ctx),
       soul: preamble,
+      soul_rw: null,
     };
   }
 
@@ -3568,6 +3694,11 @@ export class AgentPodHub {
         code: 'UNAUTHORIZED_ORIGIN',
       });
     }
+    if (params.write_policy && params.write_policy !== 'readonly') {
+      throw Object.assign(new Error('FORBIDDEN_WRITE_POLICY: pod_send continuous chat enforces write_policy="readonly"'), {
+        code: 'FORBIDDEN_WRITE_POLICY',
+      });
+    }
 
     const message = String(params.message || '').trim();
     if (!message) {
@@ -4209,10 +4340,25 @@ export class AgentPodHub {
 
     const cwd = this.#resolveAuthorizedCwd(params.cwd, ctx);
     const writePolicy = params.write_policy || 'readonly';
-    if (writePolicy !== 'readonly') {
-      throw Object.assign(new Error('Phase 1 enforces write_policy="readonly" across external tasks'), {
-        code: 'FORBIDDEN_WRITE_POLICY',
-      });
+    if (!['readonly', 'workspace_write'].includes(writePolicy)) {
+      throw Object.assign(
+        new Error(`FORBIDDEN_WRITE_POLICY: unsupported write_policy "${writePolicy}" (allowed: readonly, workspace_write)`),
+        { code: 'FORBIDDEN_WRITE_POLICY' }
+      );
+    }
+    if (writePolicy === 'workspace_write') {
+      if (ctx.callerRole !== 'local_admin' && ctx.origin !== 'user_request') {
+        throw Object.assign(
+          new Error(`FORBIDDEN_WRITE_POLICY: origin "${ctx.origin}" cannot request write_policy="workspace_write"`),
+          { code: 'FORBIDDEN_WRITE_POLICY' }
+        );
+      }
+      if (rawMembers.length !== 1) {
+        throw Object.assign(
+          new Error('FORBIDDEN_WRITE_POLICY: write_policy="workspace_write" requires exactly 1 target advisor/bot (no concurrent multi-agent workspace edits)'),
+          { code: 'FORBIDDEN_WRITE_POLICY' }
+        );
+      }
     }
 
     const ephemeral = Boolean(params.ephemeral) || (mode === 'independent' && !params.keep_session && !params.thread_id);
@@ -4237,6 +4383,26 @@ export class AgentPodHub {
           new Error(`PROVIDER_UNAVAILABLE: provider "${bot.provider}" is missing or failed Seatbelt isolation verification`),
           { code: 'PROVIDER_UNAVAILABLE' }
         );
+      }
+      if (writePolicy === 'workspace_write') {
+        if (!Array.isArray(caps.supported_write_policies) || !caps.supported_write_policies.includes('workspace_write')) {
+          throw Object.assign(
+            new Error(`WRITE_POLICY_UNSUPPORTED: provider "${bot.provider}" does not support verified workspace_write`),
+            { code: 'WRITE_POLICY_UNSUPPORTED' }
+          );
+        }
+        if (bot.write_policy_max !== 'workspace_write') {
+          throw Object.assign(
+            new Error(`FORBIDDEN_WRITE_POLICY: target "${bot.slug}" write_policy_max is "${bot.write_policy_max}", refusing workspace_write`),
+            { code: 'FORBIDDEN_WRITE_POLICY' }
+          );
+        }
+        if (bot.bot_id && !bot.is_owner_or_admin) {
+          throw Object.assign(
+            new Error(`FORBIDDEN_WRITE_POLICY: only the Bot owner or local_admin may invoke "${bot.slug}" with workspace_write`),
+            { code: 'FORBIDDEN_WRITE_POLICY' }
+          );
+        }
       }
       memberBots.push({ bot, adapter });
     }
@@ -4290,7 +4456,13 @@ export class AgentPodHub {
     const runRecords = [];
     const newlyReservedTurnKeys = [];
     const newlyReservedLockKeys = [];
+    const newlyReservedWriteLockKeys = [];
     let thread;
+    let dirtyBeforeRun = null;
+    if (writePolicy === 'workspace_write') {
+      const preSnap = this.#captureGitWorkspaceChanges(cwd, null);
+      dirtyBeforeRun = preSnap.is_git_repo ? Boolean(preSnap.status_short) : null;
+    }
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -4304,6 +4476,30 @@ export class AgentPodHub {
         );
       }
 
+      if (writePolicy === 'workspace_write') {
+        for (const activeWriteCwd of this.activeWorkspaceWriteLocks.keys()) {
+          if (isSubpathOrEqual(cwd, activeWriteCwd) || isSubpathOrEqual(activeWriteCwd, cwd)) {
+            throw Object.assign(
+              new Error(`WORKSPACE_WRITE_BUSY: workspace "${cwd}" overlaps an active workspace_write task on "${activeWriteCwd}"`),
+              { code: 'WORKSPACE_WRITE_BUSY' }
+            );
+          }
+        }
+        const activeDbWrites = this.db
+          .prepare("SELECT task_id, cwd FROM tasks WHERE write_policy = 'workspace_write' AND status IN ('QUEUED', 'RUNNING', 'RECOVERING')")
+          .all();
+        for (const row of activeDbWrites) {
+          let otherReal = row.cwd;
+          try { otherReal = realpathSync(row.cwd); } catch {}
+          if (isSubpathOrEqual(cwd, otherReal) || isSubpathOrEqual(otherReal, cwd)) {
+            throw Object.assign(
+              new Error(`WORKSPACE_WRITE_BUSY: workspace "${cwd}" overlaps active task ${row.task_id} on "${otherReal}"`),
+              { code: 'WORKSPACE_WRITE_BUSY' }
+            );
+          }
+        }
+      }
+
       thread = this.createOrGetThread(
         {
           thread_id: params.thread_id,
@@ -4315,6 +4511,13 @@ export class AgentPodHub {
         },
         ctx
       );
+
+      if (writePolicy === 'workspace_write' && (thread.group_id || thread.owner_type === 'group')) {
+        throw Object.assign(
+          new Error('FORBIDDEN_WRITE_POLICY: Group threads cannot run write_policy="workspace_write" tasks'),
+          { code: 'FORBIDDEN_WRITE_POLICY' }
+        );
+      }
 
       const resolvedRuns = [];
       const txReservedTurnKeys = new Set();
@@ -4330,12 +4533,18 @@ export class AgentPodHub {
         // config mutations cannot race with preamble preparation!
         if (bot.bot_id) {
           const freshBot = this.db
-            .prepare('SELECT status, session_generation FROM bots WHERE bot_id = ?')
+            .prepare('SELECT status, session_generation, write_policy_max FROM bots WHERE bot_id = ?')
             .get(bot.bot_id);
           if (!freshBot || freshBot.status !== 'ACTIVE') {
             throw Object.assign(new Error(`BOT_ARCHIVED: Bot "${bot.slug}" is no longer ACTIVE`), {
               code: 'BOT_ARCHIVED',
             });
+          }
+          if (writePolicy === 'workspace_write' && freshBot.write_policy_max !== 'workspace_write') {
+            throw Object.assign(
+              new Error(`FORBIDDEN_WRITE_POLICY: Bot "${bot.slug}" write_policy_max changed concurrently to "${freshBot.write_policy_max}"`),
+              { code: 'FORBIDDEN_WRITE_POLICY' }
+            );
           }
           if (Number(freshBot.session_generation) !== Number(bot.session_generation)) {
             throw Object.assign(
@@ -4470,6 +4679,11 @@ export class AgentPodHub {
           this.activeProviderSessions.set(item.lockKey, runId);
           newlyReservedLockKeys.push({ key: item.lockKey, runId });
         }
+        if (writePolicy === 'workspace_write') {
+          rec.workspaceWriteLockKey = cwd;
+          this.activeWorkspaceWriteLocks.set(cwd, runId);
+          newlyReservedWriteLockKeys.push({ key: cwd, runId });
+        }
         runRecords.push(rec);
       }
 
@@ -4481,6 +4695,9 @@ export class AgentPodHub {
       }
       for (const lk of newlyReservedLockKeys) {
         if (this.activeProviderSessions.get(lk.key) === lk.runId) this.activeProviderSessions.delete(lk.key);
+      }
+      for (const wl of newlyReservedWriteLockKeys) {
+        if (this.activeWorkspaceWriteLocks.get(wl.key) === wl.runId) this.activeWorkspaceWriteLocks.delete(wl.key);
       }
 
       if (idemKey && String(err?.message || '').includes('UNIQUE')) {
@@ -4506,7 +4723,7 @@ export class AgentPodHub {
     }
 
     for (const rec of runRecords) {
-      this.#launchSupervisorForRun({ taskId, threadId: thread.thread_id, prompt, cwd, writePolicy, ephemeral, timeoutMs, rec });
+      this.#launchSupervisorForRun({ taskId, threadId: thread.thread_id, prompt, cwd, writePolicy, ephemeral, timeoutMs, dirtyBeforeRun, rec });
     }
 
     const waitSec = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
@@ -4522,7 +4739,7 @@ export class AgentPodHub {
     };
   }
 
-  #releaseRunLocks({ runId, lockKey, turnKey, runTmpDir }) {
+  #releaseRunLocks({ runId, lockKey, turnKey, workspaceWriteLockKey = null, runTmpDir }) {
     this.activeSupervisors.delete(runId);
     this.eventCursors.delete(runId);
     if (lockKey && this.activeProviderSessions.get(lockKey) === runId) {
@@ -4530,6 +4747,9 @@ export class AgentPodHub {
     }
     if (turnKey && this.activeThreadBotTurns.get(turnKey) === runId) {
       this.activeThreadBotTurns.delete(turnKey);
+    }
+    if (workspaceWriteLockKey && this.activeWorkspaceWriteLocks.get(workspaceWriteLockKey) === runId) {
+      this.activeWorkspaceWriteLocks.delete(workspaceWriteLockKey);
     }
     if (runTmpDir) {
       try { rmSync(runTmpDir, { recursive: true, force: true }); } catch {}
@@ -4591,11 +4811,11 @@ export class AgentPodHub {
     this.#notifyWaitersIfTerminal(taskId, parentStatus);
   }
 
-  #failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, sup = null, error }) {
+  #failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey = null, runTmpDir, sup = null, error }) {
     if (sup?.pid && isVerifiedSupervisorProcess(sup.pid, attemptId, null)) {
       try { process.kill(sup.pid, 'SIGKILL'); } catch {}
     }
-    this.#releaseRunLocks({ runId, lockKey, turnKey, runTmpDir });
+    this.#releaseRunLocks({ runId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir });
     const errorMessage = `Supervisor startup error: ${String(error?.message || error).slice(0, 400)}`;
     try {
       this.#applyStartupFailureInDb({ taskId, runId, attemptId, errorMessage });
@@ -4606,23 +4826,37 @@ export class AgentPodHub {
     }
   }
 
-  #launchSupervisorForRun({ taskId, threadId, prompt, cwd, writePolicy, ephemeral, timeoutMs, rec }) {
-    const { runId, attemptId, bot, adapter, resumeSessionId, lockKey, turnKey, metaPath, eventsPath, receiptPath } = rec;
-    const runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
+  #launchSupervisorForRun({ taskId, threadId, prompt, cwd, writePolicy, ephemeral, timeoutMs, dirtyBeforeRun = null, rec }) {
+    const {
+      runId, attemptId, bot, adapter, resumeSessionId, lockKey, turnKey,
+      workspaceWriteLockKey = null, metaPath, eventsPath, receiptPath,
+    } = rec;
+    let runTmpDir;
+    if (writePolicy === 'workspace_write') {
+      mkdirSync(this.rwTmpRoot, { recursive: true, mode: 0o700 });
+      runTmpDir = realpathSync(mkdtempSync(join(this.rwTmpRoot, `${runId}_`)));
+      try { chmodSync(runTmpDir, 0o700); } catch {}
+    } else {
+      runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
+    }
 
     let invocation;
     let sup;
     let settled = false;
 
     try {
+      const effectivePreamble = resumeSessionId
+        ? ''
+        : ((writePolicy === 'workspace_write' && bot.soul_rw) ? bot.soul_rw : bot.soul);
       invocation = adapter.buildInvocation({
         prompt,
         cwd,
         dataRoot: this.paths.dataRoot,
         writePolicy,
+        runTmpDir: writePolicy === 'workspace_write' ? runTmpDir : null,
         resumeSessionId,
         ephemeral,
-        systemPreamble: resumeSessionId ? '' : bot.soul,
+        systemPreamble: effectivePreamble,
       });
 
       sup = spawn(
@@ -4636,18 +4870,18 @@ export class AgentPodHub {
       );
 
       // Register listeners & tracking IMMEDIATELY after spawn (before DB write) so zero unhandled gap exists!
-      this.activeSupervisors.set(runId, { child: sup, attemptId, lockKey, turnKey, runTmpDir });
+      this.activeSupervisors.set(runId, { child: sup, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir });
 
       sup.on('error', (err) => {
         if (settled) return;
         settled = true;
-        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, sup, error: err });
+        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, sup, error: err });
       });
 
       sup.on('close', async () => {
         if (settled) return;
         settled = true;
-        // Fail-closed: NEVER release session/turn mutex locks unless finalization cleanly confirms no unverified live worker!
+        // Fail-closed: NEVER release session/turn/workspaceWrite mutex locks unless finalization cleanly confirms no unverified live worker!
         let canReleaseSessionLock = false;
         let canReleaseTurnLock = false;
         try {
@@ -4656,6 +4890,9 @@ export class AgentPodHub {
             runId,
             attemptId,
             provider: bot.provider,
+            cwd,
+            writePolicy,
+            dirtyBeforeRun,
             metaPath,
             eventsPath,
             receiptPath,
@@ -4665,12 +4902,10 @@ export class AgentPodHub {
             canReleaseSessionLock = true;
             canReleaseTurnLock = true;
           } else if (res?.sessionInvalidatedInDb) {
-            // Keep lockKey quarantined, but allow a brand-new session on the thread once old session is confirmed INVALIDATED in DB!
+            // Keep lockKey & workspaceWriteLockKey quarantined, but allow a brand-new readonly turn once old session is invalidated in DB!
             canReleaseTurnLock = true;
           }
         } catch (finErr) {
-          // On ANY DB/finalization exception, keep session & turn locks quarantined until pendingFailedRuns atomically invalidates & interrupts!
-          // Uses guaranteed in-memory `threadId` & `bot.slug` (zero extra DB lookup that could fail!).
           this.pendingFailedRuns.set(runId, {
             taskId,
             runId,
@@ -4687,6 +4922,7 @@ export class AgentPodHub {
             runId,
             lockKey: canReleaseSessionLock ? lockKey : null,
             turnKey: canReleaseTurnLock ? turnKey : null,
+            workspaceWriteLockKey: canReleaseSessionLock ? workspaceWriteLockKey : null,
             runTmpDir,
           });
         }
@@ -4725,12 +4961,24 @@ export class AgentPodHub {
     } catch (launchErr) {
       if (!settled) {
         settled = true;
-        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, sup, error: launchErr });
+        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, sup, error: launchErr });
       }
     }
   }
 
-  async #finalizeRunFromReceipt({ taskId, runId, attemptId, provider, metaPath, eventsPath, receiptPath, turnKey = null }) {
+  async #finalizeRunFromReceipt({
+    taskId,
+    runId,
+    attemptId,
+    provider,
+    cwd = null,
+    writePolicy = 'readonly',
+    dirtyBeforeRun = null,
+    metaPath,
+    eventsPath,
+    receiptPath,
+    turnKey = null,
+  }) {
     if (!this.db) return { unverifiedAlive: false, sessionInvalidatedInDb: false };
     const current = this.db
       .prepare(`
@@ -4823,6 +5071,10 @@ export class AgentPodHub {
       }
     }
 
+    const workspaceChanges = (writePolicy === 'workspace_write' && cwd)
+      ? this.#captureGitWorkspaceChanges(cwd, dirtyBeforeRun)
+      : null;
+
     this.#commitRunTerminalAndParent({
       taskId,
       runId,
@@ -4833,6 +5085,7 @@ export class AgentPodHub {
       supervisorPid: supPid,
       workerPgid: pgid,
       forcedInterruptReason,
+      workspaceChanges,
     });
 
     return { unverifiedAlive: false, sessionInvalidatedInDb: false };
@@ -4946,6 +5199,7 @@ export class AgentPodHub {
               runId: r.run_id,
               lockKey: active.lockKey,
               turnKey: active.turnKey,
+              workspaceWriteLockKey: active.workspaceWriteLockKey,
               runTmpDir: active.runTmpDir,
             });
           }
@@ -4954,6 +5208,9 @@ export class AgentPodHub {
     }
 
     const now = Date.now();
+    const cancelChanges = (targetTask.write_policy === 'workspace_write' && targetTask.cwd && unverifiedRuns.size === 0)
+      ? this.#captureGitWorkspaceChanges(targetTask.cwd, null)
+      : null;
     let parentStatus = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -4980,6 +5237,11 @@ export class AgentPodHub {
             `)
             .run(now, now, r.run_id, r.attempt_id);
         }
+      }
+      if (cancelChanges) {
+        this.db
+          .prepare('UPDATE tasks SET workspace_changes_json = ?, updated_at = ? WHERE task_id = ?')
+          .run(JSON.stringify(cancelChanges), now, targetTask.task_id);
       }
       this.db
         .prepare("UPDATE group_orchestration_state SET phase = 'cancelled', updated_at = ? WHERE task_id = ? AND phase = 'running'")
@@ -5067,6 +5329,11 @@ export class AgentPodHub {
       }
     }
 
+    let workspaceChanges = null;
+    if (task.workspace_changes_json) {
+      try { workspaceChanges = JSON.parse(task.workspace_changes_json); } catch {}
+    }
+
     const isRecordedNoDispatch = task.mode === 'conversation' && runs.length === 0 && task.status === 'SUCCEEDED';
     const out = {
       task_id: task.task_id,
@@ -5080,6 +5347,7 @@ export class AgentPodHub {
       dispatched: runs.length > 0,
       error_message: task.error_message || null,
       write_policy: task.write_policy,
+      ...(workspaceChanges ? { workspace_changes: workspaceChanges } : {}),
       created_at: task.created_at,
       updated_at: task.updated_at,
       finished_at: task.finished_at,

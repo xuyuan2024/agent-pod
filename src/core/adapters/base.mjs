@@ -25,6 +25,7 @@ const STANDARD_BIN_DIRS = [
   '/opt/homebrew/opt/node@22/bin',
   '/opt/homebrew/bin',
   '/usr/local/bin',
+  '/Library/Developer/CommandLineTools/usr/bin',
   join(homedir(), '.local', 'bin'),
   join(homedir(), '.bun', 'bin'),
   '/usr/bin',
@@ -44,6 +45,9 @@ export function buildSafeChildEnv({ runTmpDir, extraEnv = {} } = {}) {
   clean.PATH = STANDARD_BIN_DIRS.join(':');
   clean.TERM = 'dumb';
   clean.NO_COLOR = '1';
+  // Prevent git from failing when $HOME is kernel-denied under macOS Seatbelt
+  clean.GIT_CONFIG_GLOBAL = '/dev/null';
+  clean.GIT_CONFIG_NOSYSTEM = '1';
   if (runTmpDir) {
     clean.TMPDIR = runTmpDir;
   }

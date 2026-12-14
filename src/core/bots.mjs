@@ -636,12 +636,18 @@ export class BotManager {
 
     const visibility = params.visibility === 'personal_global' ? 'personal_global' : 'owner_only';
     const writePolicyMax = params.write_policy_max || 'readonly';
-    if (!['readonly', 'scoped_write', 'workspace_write'].includes(writePolicyMax)) {
-      throw Object.assign(new Error(`Invalid write_policy_max: ${writePolicyMax}`), { code: 'INVALID_PARAMS' });
+    if (!['readonly', 'workspace_write'].includes(writePolicyMax)) {
+      throw Object.assign(new Error(`FORBIDDEN_WRITE_POLICY: unsupported write_policy_max "${writePolicyMax}" (allowed: readonly, workspace_write)`), {
+        code: 'FORBIDDEN_WRITE_POLICY',
+      });
     }
-    if (writePolicyMax !== 'readonly' && ctx.callerRole !== 'local_admin') {
+    const providerCaps = this.hub.adapters.get(provider)?.getCapabilities();
+    const supportedPolicies = Array.isArray(providerCaps?.supported_write_policies)
+      ? providerCaps.supported_write_policies
+      : ['readonly'];
+    if (writePolicyMax !== 'readonly' && !supportedPolicies.includes(writePolicyMax)) {
       throw Object.assign(
-        new Error('FORBIDDEN_WRITE_POLICY: Phase 2 MCP Bot creation enforces write_policy_max="readonly"'),
+        new Error(`FORBIDDEN_WRITE_POLICY: provider "${provider}" does not support write_policy_max="${writePolicyMax}"`),
         { code: 'FORBIDDEN_WRITE_POLICY' }
       );
     }
@@ -946,6 +952,26 @@ export class BotManager {
         throw Object.assign(new Error(`Invalid Bot visibility: ${nextVisibility}`), { code: 'INVALID_PARAMS' });
       }
 
+      const nextWritePolicyMax = params.write_policy_max !== undefined
+        ? String(params.write_policy_max)
+        : (row.write_policy_max || 'readonly');
+      if (!['readonly', 'workspace_write'].includes(nextWritePolicyMax)) {
+        throw Object.assign(
+          new Error(`FORBIDDEN_WRITE_POLICY: unsupported write_policy_max "${nextWritePolicyMax}" (allowed: readonly, workspace_write)`),
+          { code: 'FORBIDDEN_WRITE_POLICY' }
+        );
+      }
+      const nextProviderCaps = this.hub.adapters.get(nextProvider)?.getCapabilities();
+      const nextSupportedPolicies = Array.isArray(nextProviderCaps?.supported_write_policies)
+        ? nextProviderCaps.supported_write_policies
+        : ['readonly'];
+      if (nextWritePolicyMax !== 'readonly' && !nextSupportedPolicies.includes(nextWritePolicyMax)) {
+        throw Object.assign(
+          new Error(`FORBIDDEN_WRITE_POLICY: provider "${nextProvider}" does not support write_policy_max="${nextWritePolicyMax}"`),
+          { code: 'FORBIDDEN_WRITE_POLICY' }
+        );
+      }
+
       const nextGrantedSections = params.granted_user_sections !== undefined
         ? sanitizeUserSectionList(params.granted_user_sections)
         : parseJsonArraySafe(row.granted_user_sections_json);
@@ -1003,6 +1029,7 @@ export class BotManager {
       const shouldBumpSessionGen =
         nextProvider !== row.provider ||
         nextStatus !== row.status ||
+        nextWritePolicyMax !== (row.write_policy_max || 'readonly') ||
         Boolean(soulUpdate) ||
         JSON.stringify(nextAllowedSections) !== row.allowed_user_sections_json ||
         JSON.stringify(nextGrantedSections) !== row.granted_user_sections_json;
@@ -1017,6 +1044,7 @@ export class BotManager {
         provider: nextProvider,
         status: nextStatus,
         visibility: nextVisibility,
+        write_policy_max: nextWritePolicyMax,
         granted_user_sections_json: JSON.stringify(nextGrantedSections),
         allowed_user_sections_json: JSON.stringify(nextAllowedSections),
         public_summary_markdown: nextPublicSummary,
@@ -1061,7 +1089,7 @@ export class BotManager {
       this.db
         .prepare(`
           UPDATE bots
-          SET slug = ?, display_name = ?, provider = ?, status = ?, visibility = ?,
+          SET slug = ?, display_name = ?, provider = ?, status = ?, visibility = ?, write_policy_max = ?,
               granted_user_sections_json = ?, allowed_user_sections_json = ?,
               public_summary_markdown = ?, allow_cross_bot_ask = ?,
               revision = ?, session_generation = ?, updated_at = ?
@@ -1073,6 +1101,7 @@ export class BotManager {
           nextProvider,
           nextStatus,
           nextVisibility,
+          nextWritePolicyMax,
           nextRowPreview.granted_user_sections_json,
           nextRowPreview.allowed_user_sections_json,
           nextPublicSummary,

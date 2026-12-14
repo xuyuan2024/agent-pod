@@ -22,6 +22,7 @@ export const BUILTIN_RESERVED_SLUGS = new Set([
   '@mock',
   '@mock2',
   '@mock_fail',
+  '@mock_rw',
   '@all',
   '@owner',
   '@system',
