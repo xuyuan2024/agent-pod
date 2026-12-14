@@ -165,13 +165,30 @@ export function resolveBotFiles(dataPaths, slug) {
   };
 }
 
+export function fsyncDirSafe(dirPath) {
+  let dfd = null;
+  try {
+    const dirFlags = constants.O_RDONLY | (constants.O_DIRECTORY || 0) | (constants.O_NOFOLLOW || 0);
+    dfd = openSync(dirPath, dirFlags);
+    fsyncSync(dfd);
+  } catch (err) {
+    if (!['EINVAL', 'EBADF', 'ENOTSUP', 'EROFS', 'EACCES'].includes(err?.code)) {
+      throw err;
+    }
+  } finally {
+    if (dfd !== null) {
+      try { closeSync(dfd); } catch {}
+    }
+  }
+}
+
 /**
- * Atomic file replacement using O_CREAT | O_EXCL | O_NOFOLLOW temp descriptor + fchmodSync BEFORE rename.
+ * Atomic file replacement using O_CREAT | O_EXCL | O_NOFOLLOW temp descriptor + fchmodSync + fsyncSync + parent-dir fsyncSync.
  * Zero post-rename path-based chmodSync!
  */
 export function writeFileAtomicSecure(filePath, content, baseDir) {
   const safePath = assertContainedInDir(filePath, baseDir);
-  assertContainedInDir(dirname(safePath), baseDir);
+  const parentDir = assertContainedInDir(dirname(safePath), baseDir);
   assertPathNoSymlink(safePath);
 
   const tmp = `${safePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
@@ -201,6 +218,7 @@ export function writeFileAtomicSecure(filePath, content, baseDir) {
 
     assertPathNoSymlink(safePath);
     renameSync(tmp, safePath);
+    fsyncDirSafe(parentDir);
   } catch (err) {
     if (fd !== null) {
       try { closeSync(fd); } catch {}
@@ -960,17 +978,16 @@ export function writeGroupMemoryConflictArtifact({ dataPaths, groupDir, proposed
 }
 
 /**
- * Deterministic fence-aware & inline-code-aware @mention extractor:
- * - Ignores fenced code blocks (``` / ~~~) and inline code spans (`...`).
+ * Deterministic CommonMark-aware @mention extractor (P2-07):
+ * - Strips fenced code blocks (``` / ~~~) first, then strips arbitrary-length multi-backtick
+ *   AND multi-line inline code spans (`...`, ``...``, ```...``` across newlines).
  * - Ignores email addresses (requires start-of-line or whitespace/punctuation before `@`).
  * - Returns deduplicated lowercase mentions (`@slug`) in order of appearance plus `hasAll`.
  */
 export function extractMentions(text) {
   const raw = String(text || '');
   const lines = raw.split(/\r?\n/);
-  const mentions = [];
-  const seen = new Set();
-  let hasAll = false;
+  const nonFencedLines = [];
   let activeFence = null;
 
   for (const line of lines) {
@@ -978,22 +995,63 @@ export function extractMentions(text) {
     const nextFence = updateFenceState(line, activeFence);
     const isBoundary = (!wasInFence && nextFence !== null) || (wasInFence && nextFence === null);
     activeFence = nextFence;
-    if (wasInFence || isBoundary) continue;
+    if (wasInFence || isBoundary) {
+      nonFencedLines.push('');
+    } else {
+      nonFencedLines.push(line);
+    }
+  }
 
-    // Strip inline backtick spans (`...`) so code literals like `@stat_expert` do not trigger dispatches!
-    const stripped = line.replace(/`[^`]*`/g, ' ');
-    const re = /(?:^|[\s([{:;,，。！？、"'“”‘’（【])(@[a-zA-Z][a-zA-Z0-9_-]{1,31})(?=$|[\s)\]}:;,.\?!，。！？、"'“”‘’）】])/g;
-    let m;
-    while ((m = re.exec(stripped)) !== null) {
-      const slug = m[1].toLowerCase();
-      if (slug === '@all') {
-        hasAll = true;
+  // Strip CommonMark inline code spans (supporting multi-backtick delimiters & multi-line spans!)
+  const joined = nonFencedLines.join('\n');
+  let cleaned = '';
+  let i = 0;
+  while (i < joined.length) {
+    if (joined[i] === '`') {
+      let tickLen = 0;
+      while (i + tickLen < joined.length && joined[i + tickLen] === '`') tickLen += 1;
+      let closePos = -1;
+      let j = i + tickLen;
+      while (j < joined.length) {
+        if (joined[j] === '`') {
+          let runLen = 0;
+          while (j + runLen < joined.length && joined[j + runLen] === '`') runLen += 1;
+          if (runLen === tickLen) {
+            closePos = j;
+            break;
+          }
+          j += runLen;
+        } else {
+          j += 1;
+        }
+      }
+      if (closePos !== -1) {
+        cleaned += ' ';
+        i = closePos + tickLen;
         continue;
       }
-      if (!seen.has(slug)) {
-        seen.add(slug);
-        mentions.push(slug);
-      }
+      cleaned += joined.slice(i, i + tickLen);
+      i += tickLen;
+    } else {
+      cleaned += joined[i];
+      i += 1;
+    }
+  }
+
+  const mentions = [];
+  const seen = new Set();
+  let hasAll = false;
+  const re = /(?:^|[\s([{:;,，。！？、"'“”‘’（【])(@[a-zA-Z][a-zA-Z0-9_-]{1,31})(?=$|[\s)\]}:;,.\?!，。！？、"'“”‘’）】])/gm;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const slug = m[1].toLowerCase();
+    if (slug === '@all') {
+      hasAll = true;
+      continue;
+    }
+    if (!seen.has(slug)) {
+      seen.add(slug);
+      mentions.push(slug);
     }
   }
 
@@ -1040,8 +1098,22 @@ export function buildGroupSharedContextBlock({ group, members = [], dataPaths, m
   );
 }
 
+const MAX_BOT_PREAMBLE_WITH_GROUP_BYTES = 32 * 1024;
+
 export function combineBotAndGroupPreamble(botPreamble, groupContextBlock) {
   if (!groupContextBlock) return botPreamble;
   if (!botPreamble) return capPreambleUtf8(groupContextBlock);
-  return capPreambleUtf8(`${botPreamble}\n\n${groupContextBlock}`);
+  // P2-06: Dedicated 32 KiB Bot + 16 KiB Group split inside 48 KiB total budget so a long Bot preamble
+  // NEVER crowds out Group RULES.md or Group MEMORY.md!
+  const boundedBot = capUtf8Bytes(
+    botPreamble,
+    MAX_BOT_PREAMBLE_WITH_GROUP_BYTES,
+    '\n...[bot preamble truncated at 32 KiB to preserve Group context budget]'
+  );
+  const boundedGroup = capUtf8Bytes(
+    groupContextBlock,
+    MAX_GROUP_CONTEXT_BYTES,
+    '\n...[group shared context truncated at 16 KiB budget]'
+  );
+  return `${boundedBot}\n\n${boundedGroup}`;
 }

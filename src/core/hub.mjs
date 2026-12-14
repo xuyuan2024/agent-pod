@@ -599,6 +599,31 @@ export class AgentPodHub {
     this.botManager.reconcilePendingFsTransactions();
     this.groupManager.reconcilePendingFsTransactions();
 
+    // P1-02: Freeze unfinished multi-round Group orchestrations BEFORE recovering individual residual task_runs,
+    // so a restarted Hub NEVER falsely settles an unfinished lead/debate/conversation task as SUCCEEDED or PARTIAL!
+    const pendingOrchs = this.db
+      .prepare("SELECT task_id, orchestration_kind, current_round, max_rounds, state_json FROM group_orchestration_state WHERE phase = 'running'")
+      .all();
+    const orchRecoverNow = Date.now();
+    for (const orch of pendingOrchs) {
+      let stateObj = {};
+      try { stateObj = JSON.parse(orch.state_json || '{}'); } catch {}
+      const incompleteStage =
+        (orch.orchestration_kind === 'lead' && stateObj.stage !== 'lead_synthesis') ||
+        (orch.orchestration_kind === 'debate' && Number(orch.current_round) < Number(orch.max_rounds));
+      const hasInFlightRun = Boolean(
+        this.db
+          .prepare("SELECT 1 FROM task_runs WHERE task_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING') LIMIT 1")
+          .get(orch.task_id)
+      );
+      if (incompleteStage || hasInFlightRun || orch.orchestration_kind === 'conversation') {
+        stateObj.stop_reason = 'HUB_RESTART_RECOVERY';
+        this.db
+          .prepare("UPDATE group_orchestration_state SET phase = 'interrupted', state_json = ?, updated_at = ? WHERE task_id = ? AND phase = 'running'")
+          .run(JSON.stringify(stateObj), orchRecoverNow, orch.task_id);
+      }
+    }
+
     const residuals = this.db
       .prepare("SELECT * FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
       .all();
@@ -660,20 +685,6 @@ export class AgentPodHub {
             : null,
         isRecovery: true,
       });
-    }
-
-    // Phase 3: Interrupt any pending multi-round Group orchestration whose Hub restarted before all rounds settled!
-    const pendingOrchs = this.db
-      .prepare("SELECT task_id, state_json FROM group_orchestration_state WHERE phase = 'running'")
-      .all();
-    const orchRecoverNow = Date.now();
-    for (const orch of pendingOrchs) {
-      let stateObj = {};
-      try { stateObj = JSON.parse(orch.state_json || '{}'); } catch {}
-      stateObj.stop_reason = 'HUB_RESTART_RECOVERY';
-      this.db
-        .prepare("UPDATE group_orchestration_state SET phase = 'interrupted', state_json = ?, updated_at = ? WHERE task_id = ? AND phase = 'running'")
-        .run(JSON.stringify(stateObj), orchRecoverNow, orch.task_id);
     }
 
     const stuckParentTasks = this.db
@@ -844,7 +855,7 @@ export class AgentPodHub {
     if (!this.db) return null;
     const runMetaRow = this.db
       .prepare(`
-        SELECT tr.run_id, tr.attempt_id, tr.bot_id, tr.bot_session_generation, tr.bot_slug, tr.provider, tr.is_ephemeral, tr.resumed_from_session_id,
+        SELECT tr.run_id, tr.attempt_id, tr.bot_id, tr.bot_session_generation, tr.delivered_msg_rowid, tr.bot_slug, tr.provider, tr.is_ephemeral, tr.resumed_from_session_id,
                t.thread_id, t.mode, t.group_id
         FROM task_runs tr
         JOIN tasks t ON t.task_id = tr.task_id
@@ -1013,6 +1024,33 @@ export class AgentPodHub {
               now
             );
         }
+        // P1-06: Advance per-member delivered watermark cursor ONLY up to `delivered_msg_rowid` (exact highest message
+        //        delivered into this run's input — NEVER up to this run's own later reply rowid!), so concurrent peer
+        //        messages written while this Bot was reasoning are NEVER skipped!
+        if (
+          runMetaRow.mode === 'conversation' &&
+          runMetaRow.delivered_msg_rowid !== null &&
+          runMetaRow.delivered_msg_rowid !== undefined
+        ) {
+          const memberKey = this.#memberKeyForRun(runMetaRow);
+          const curGen = Number(runMetaRow.bot_session_generation || 0);
+          const existingCur = this.db
+            .prepare('SELECT session_generation, last_delivered_msg_rowid FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?')
+            .get(runMetaRow.thread_id, memberKey);
+          const nextWatermark = (existingCur && Number(existingCur.session_generation) === curGen)
+            ? Math.max(Number(existingCur.last_delivered_msg_rowid || 0), Number(runMetaRow.delivered_msg_rowid))
+            : Number(runMetaRow.delivered_msg_rowid);
+          this.db
+            .prepare(`
+              INSERT INTO thread_member_cursors (thread_id, member_key, session_generation, last_delivered_msg_rowid, updated_at)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(thread_id, member_key) DO UPDATE SET
+                session_generation = excluded.session_generation,
+                last_delivered_msg_rowid = excluded.last_delivered_msg_rowid,
+                updated_at = excluded.updated_at
+            `)
+            .run(runMetaRow.thread_id, memberKey, curGen, nextWatermark, now);
+        }
         this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, runMetaRow.thread_id);
       }
 
@@ -1048,53 +1086,102 @@ export class AgentPodHub {
     return parentStatus;
   }
 
-  #buildIncrementalThreadDigest(threadId, botId, botSlug, maxBytes = 16384) {
-    let lastBotMsgRowId = 0;
-    if (botId) {
-      const lastRow = this.db
+  /**
+   * P1-06: Per-member delivered watermark incremental digest:
+   * - Reads `thread_member_cursors(thread_id, member_key)` bound to `session_generation` (never uses reply rowid!).
+   * - Packs messages NEWEST-FIRST under the byte budget so recent peer messages are never crowded out by old ones.
+   * - Guarantees `mustIncludeMessageId` (e.g. auto-relay triggering message) is always included.
+   * - Returns `{ text, maxDeliveredRowId }` so the caller stores `task_runs.delivered_msg_rowid` accurately.
+   */
+  #buildIncrementalThreadDigest({
+    threadId,
+    memberKey,
+    botId = null,
+    sessionGeneration = 0,
+    mustIncludeMessageId = null,
+    maxBytes = 16384,
+  }) {
+    const cursorRow = this.db
+      .prepare('SELECT session_generation, last_delivered_msg_rowid FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?')
+      .get(threadId, memberKey);
+    const sameSessionGen = Boolean(cursorRow && Number(cursorRow.session_generation) === Number(sessionGeneration || 0));
+    const startAfterRowId = sameSessionGen ? Number(cursorRow.last_delivered_msg_rowid || 0) : 0;
+
+    const rawRecent = this.db
+      .prepare(`
+        SELECT tm.rowid AS rid, tm.message_id, tm.role, tm.author_slug, tm.content, tm.reply_to_message_id, tm.created_at,
+               tr.bot_id AS run_bot_id
+        FROM thread_messages tm
+        LEFT JOIN task_runs tr ON tr.run_id = tm.run_id
+        WHERE tm.thread_id = ? AND tm.is_trusted_result = 1 AND tm.rowid > ?
+        ORDER BY tm.rowid DESC
+        LIMIT 25
+      `)
+      .all(threadId, startAfterRowId);
+
+    // Filter out this member's own previous bot replies ONLY when resuming the same session
+    // (its own provider session already holds its prior assistant output, while ALL peer & user msgs stay!).
+    const candidates = rawRecent.filter((m) => {
+      if (sameSessionGen && startAfterRowId > 0 && m.role === 'bot' && botId && m.run_bot_id === botId) {
+        return false;
+      }
+      return true;
+    });
+
+    // Guarantee mustIncludeMessageId is present even if older than the 25-row slice
+    if (mustIncludeMessageId && !candidates.some((m) => m.message_id === mustIncludeMessageId)) {
+      const triggerRow = this.db
         .prepare(`
-          SELECT MAX(tm.rowid) AS max_rid
+          SELECT tm.rowid AS rid, tm.message_id, tm.role, tm.author_slug, tm.content, tm.reply_to_message_id, tm.created_at,
+                 tr.bot_id AS run_bot_id
           FROM thread_messages tm
-          JOIN task_runs tr ON tr.run_id = tm.run_id
-          WHERE tm.thread_id = ? AND tm.role = 'bot' AND tr.bot_id = ?
+          LEFT JOIN task_runs tr ON tr.run_id = tm.run_id
+          WHERE tm.thread_id = ? AND tm.message_id = ? AND tm.is_trusted_result = 1
         `)
-        .get(threadId, botId);
-      lastBotMsgRowId = Number(lastRow?.max_rid || 0);
-    } else if (botSlug) {
-      const lastRow = this.db
-        .prepare(`
-          SELECT MAX(rowid) AS max_rid
-          FROM thread_messages
-          WHERE thread_id = ? AND role = 'bot' AND LOWER(author_slug) = LOWER(?)
-        `)
-        .get(threadId, botSlug);
-      lastBotMsgRowId = Number(lastRow?.max_rid || 0);
+        .get(threadId, mustIncludeMessageId);
+      if (triggerRow) candidates.unshift(triggerRow);
     }
 
-    const recent = this.db
-      .prepare(`
-        SELECT message_id, role, author_slug, content, reply_to_message_id, created_at
-        FROM thread_messages
-        WHERE thread_id = ? AND is_trusted_result = 1 AND rowid > ?
-        ORDER BY rowid DESC
-        LIMIT 20
-      `)
-      .all(threadId, lastBotMsgRowId)
-      .reverse();
+    if (candidates.length === 0) {
+      return { text: '', maxDeliveredRowId: startAfterRowId };
+    }
 
-    if (recent.length === 0) return '';
-    const lines = [`[RECENT SHARED GROUP THREAD MESSAGES (${threadId})]`];
-    let used = Buffer.byteLength(lines[0], 'utf8');
-    for (const m of recent) {
+    const header = `[RECENT SHARED GROUP THREAD MESSAGES (${threadId})]`;
+    let used = Buffer.byteLength(header, 'utf8');
+    const selectedNewestFirst = [];
+    const seenMsgIds = new Set();
+
+    // Ensure mustIncludeMessageId gets reserved space first if provided
+    if (mustIncludeMessageId) {
+      const idx = candidates.findIndex((m) => m.message_id === mustIncludeMessageId);
+      if (idx !== -1) {
+        const m = candidates[idx];
+        const replyTag = m.reply_to_message_id ? ` reply_to=${m.reply_to_message_id}` : '';
+        const capped = truncateUtf8ByBytes(String(m.content || ''), 3072).text;
+        const entry = `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}`;
+        selectedNewestFirst.push({ rid: Number(m.rid), entry });
+        seenMsgIds.add(m.message_id);
+        used += Buffer.byteLength(entry, 'utf8') + 2;
+      }
+    }
+
+    for (const m of candidates) {
+      if (seenMsgIds.has(m.message_id)) continue;
       const replyTag = m.reply_to_message_id ? ` reply_to=${m.reply_to_message_id}` : '';
       const capped = truncateUtf8ByBytes(String(m.content || ''), 3072).text;
       const entry = `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}`;
       const entryBytes = Buffer.byteLength(entry, 'utf8') + 2;
-      if (lines.length > 1 && used + entryBytes > maxBytes) break;
-      lines.push(entry);
+      if (selectedNewestFirst.length > 0 && used + entryBytes > maxBytes) break;
+      selectedNewestFirst.push({ rid: Number(m.rid), entry });
+      seenMsgIds.add(m.message_id);
       used += entryBytes;
     }
-    return lines.join('\n\n');
+
+    // Sort selected messages chronologically (oldest -> newest) for natural reading order
+    selectedNewestFirst.sort((a, b) => a.rid - b.rid);
+    const maxDeliveredRowId = selectedNewestFirst.reduce((mx, item) => Math.max(mx, item.rid), startAfterRowId);
+    const text = [header, ...selectedNewestFirst.map((item) => item.entry)].join('\n\n');
+    return { text, maxDeliveredRowId };
   }
 
   #advanceGroupOrchestrationInTx({ taskId, finishingRunId, now, reservedTurnsOut, reservedLocksOut }) {
@@ -1465,9 +1552,19 @@ export class AgentPodHub {
         });
         memberBot = { ...memberBot, soul: combineBotAndGroupPreamble(memberBot.soul, groupCtxBlock) };
 
-        const threadDigest = this.#buildIncrementalThreadDigest(task.thread_id, memberBot.bot_id, memberBot.slug);
+        const digest = this.#buildIncrementalThreadDigest({
+          threadId: task.thread_id,
+          memberKey: memberBot.member_key,
+          botId: memberBot.bot_id,
+          sessionGeneration: memberBot.session_generation,
+          mustIncludeMessageId: `msg_${item.triggeredByRunId}`,
+        });
+        const resumeGroupRefresh = resumeSessionId
+          ? `[UPDATED GROUP CONTEXT SNAPSHOT]\n${groupCtxBlock}`
+          : '';
         const relayPrompt = [
-          threadDigest,
+          resumeGroupRefresh,
+          digest.text,
           `[GROUP CHAT AUTO-RELAY (auto_turn ${Number(orch.auto_turns_used) + launchSpecs.length + 1}/${orch.max_auto_turns})]`,
           `Teammate ${item.triggeredBySlug} explicitly mentioned you (${memberBot.slug}) in Group ${groupRow.slug}. Respond concisely to their point.`,
         ].filter(Boolean).join('\n\n');
@@ -1483,11 +1580,11 @@ export class AgentPodHub {
         this.db
           .prepare(`
             INSERT INTO task_runs
-              (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
+              (run_id, task_id, round_num, bot_id, bot_session_generation, delivered_msg_rowid, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
           `)
           .run(
-            runId, taskId, nextRound, memberBot.bot_id, memberBot.session_generation,
+            runId, taskId, nextRound, memberBot.bot_id, memberBot.session_generation, digest.maxDeliveredRowId,
             memberBot.slug, memberBot.provider, attemptId,
             resumeSessionId, resumeSessionId, metaPath, eventsPath, receiptPath, now
           );
@@ -1564,22 +1661,65 @@ export class AgentPodHub {
     for (const r of runs) counts[r.status] = (counts[r.status] || 0) + 1;
 
     const orchRow = this.db
-      .prepare('SELECT phase FROM group_orchestration_state WHERE task_id = ?')
+      .prepare('SELECT orchestration_kind, current_round, max_rounds, phase, state_json FROM group_orchestration_state WHERE task_id = ?')
       .get(taskId);
+    let orchState = {};
+    if (orchRow?.state_json) {
+      try { orchState = JSON.parse(orchRow.state_json); } catch {}
+    }
+    const stopReason = orchState.stop_reason || null;
+
+    // P1-03: Explicit mode-specific required completion gate — NEVER report SUCCEEDED if required lead synthesis
+    //        or planned debate rounds did NOT complete (e.g. archived group, removed lead, concurrency/budget limit)!
+    let requiredStagesComplete = true;
+    let incompleteReason = null;
+    if (orchRow) {
+      if (orchRow.orchestration_kind === 'lead') {
+        const leadRun = runs.find(
+          (r) => Number(r.round_num) === Number(orchRow.current_round) && r.bot_id === orchState.lead_bot_id
+        );
+        requiredStagesComplete =
+          orchState.stage === 'lead_synthesis' &&
+          stopReason === 'LEAD_SYNTHESIS_COMPLETED' &&
+          Boolean(leadRun && leadRun.status === 'SUCCEEDED');
+        if (!requiredStagesComplete) {
+          incompleteReason = `Lead synthesis did not complete (${stopReason || orchRow.phase})`;
+        }
+      } else if (orchRow.orchestration_kind === 'debate') {
+        requiredStagesComplete =
+          Number(orchRow.current_round) === Number(orchRow.max_rounds) &&
+          stopReason === 'MAX_ROUNDS_COMPLETED';
+        if (!requiredStagesComplete) {
+          incompleteReason = `Debate ended early at round ${orchRow.current_round}/${orchRow.max_rounds} (${stopReason || orchRow.phase})`;
+        }
+      } else if (orchRow.orchestration_kind === 'conversation') {
+        const cleanConversationStops = new Set(['NO_FURTHER_MENTIONS', 'MAX_AUTO_TURNS_REACHED', 'COMPLETED']);
+        requiredStagesComplete = !stopReason || cleanConversationStops.has(stopReason);
+        if (!requiredStagesComplete) {
+          incompleteReason = `Group conversation auto-relay halted abnormally (${stopReason})`;
+        }
+      }
+    }
 
     let nextStatus;
+    let taskErrorMessage = task.error_message || null;
     if (orchRow?.phase === 'interrupted') {
       nextStatus = 'INTERRUPTED';
+      taskErrorMessage = taskErrorMessage || `Multi-round orchestration interrupted (${stopReason || 'HUB_RESTART_RECOVERY'})`;
     } else if (orchRow?.phase === 'cancelled' || (counts.CANCELLED === runs.length && runs.length > 0)) {
       nextStatus = 'CANCELLED';
-    } else if (counts.SUCCEEDED === runs.length && runs.length > 0) {
+      taskErrorMessage = 'Cancelled by user or controller';
+    } else if (counts.SUCCEEDED === runs.length && runs.length > 0 && requiredStagesComplete) {
       nextStatus = 'SUCCEEDED';
     } else if (counts.SUCCEEDED > 0) {
       nextStatus = 'PARTIAL';
+      if (incompleteReason) taskErrorMessage = incompleteReason;
     } else if (counts.INTERRUPTED > 0) {
       nextStatus = 'INTERRUPTED';
+      if (incompleteReason) taskErrorMessage = incompleteReason;
     } else {
       nextStatus = 'FAILED';
+      if (incompleteReason) taskErrorMessage = incompleteReason;
     }
 
     if (orchRow && orchRow.phase === 'running') {
@@ -1596,10 +1736,10 @@ export class AgentPodHub {
     const upd = this.db
       .prepare(`
         UPDATE tasks
-        SET status = ?, updated_at = ?, finished_at = ?
+        SET status = ?, error_message = COALESCE(?, error_message), updated_at = ?, finished_at = ?
         WHERE task_id = ? AND status NOT IN ('SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED')
       `)
-      .run(nextStatus, now, now, taskId);
+      .run(nextStatus, taskErrorMessage, now, now, taskId);
 
     if (upd.changes === 1) {
       this.db
@@ -1618,8 +1758,10 @@ export class AgentPodHub {
           now
         );
 
-      const primaryBot = runs[0]?.bot_slug || '@codex';
-      const firstPreview = (runs.find((r) => r.status === 'SUCCEEDED')?.result_text || runs[0]?.error_message || nextStatus)
+      // P2-08: Prefer the highest-round representative run (e.g. Round 2 Lead synthesis or final debate round) for bot_inbox!
+      const representativeRun = [...runs].reverse().find((r) => r.status === 'SUCCEEDED') || runs[runs.length - 1] || runs[0];
+      const primaryBot = representativeRun?.bot_slug || '@codex';
+      const firstPreview = (representativeRun?.result_text || taskErrorMessage || representativeRun?.error_message || nextStatus)
         .replace(/\s+/g, ' ')
         .slice(0, 220);
       const severity = nextStatus === 'SUCCEEDED' ? 'info' : 'action_required';
@@ -2074,8 +2216,9 @@ export class AgentPodHub {
       resolvedOwnerSlug = groupRow.slug;
       resolvedGroupId = groupRow.group_id;
       resolvedBotId = null;
-    } else if (bot_slug && !bot_id) {
-      const botRow = this.botManager.resolveBotRow(bot_slug);
+    } else if (bot_id || bot_slug) {
+      // P2-01: Unify bot_id and bot_slug resolution so pod_thread(create, bot_id=...) properly binds owner_type='bot'!
+      const botRow = this.botManager.resolveBotRow(bot_id || bot_slug);
       this.botManager.assertBotReadAccess(botRow, ctx);
       if (botRow.status !== 'ACTIVE') {
         throw Object.assign(new Error(`BOT_ARCHIVED: Bot ${botRow.slug} is archived`), { code: 'BOT_ARCHIVED' });
@@ -2851,7 +2994,8 @@ export class AgentPodHub {
         selectedMembers.push(found);
       }
     } else {
-      selectedMembers = allMembers.filter((m) => m.bot_status === 'ACTIVE' && m.response_policy !== 'passive');
+      // P2-04: Only members with response_policy === 'default' auto-join structured panels ('mention' & 'passive' require explicit selection/mention!)
+      selectedMembers = allMembers.filter((m) => m.bot_status === 'ACTIVE' && m.response_policy === 'default');
     }
 
     if (selectedMembers.length === 0) {
@@ -3211,45 +3355,6 @@ export class AgentPodHub {
       existingThread = this.createOrGetThread({ thread_id: params.thread_id }, ctx);
     }
 
-    let groupRow = null;
-    if (params.group_id || params.group_slug) {
-      groupRow = this.groupManager.resolveGroupRow(params.group_id || params.group_slug);
-      if (existingThread && existingThread.group_id !== groupRow.group_id) {
-        throw Object.assign(
-          new Error(`THREAD_GROUP_MISMATCH: Thread ${existingThread.thread_id} does not belong to Group ${groupRow.slug}`),
-          { code: 'THREAD_GROUP_MISMATCH' }
-        );
-      }
-    } else if (existingThread?.group_id) {
-      groupRow = this.groupManager.resolveGroupRow(existingThread.group_id);
-    } else if (existingThread?.owner_type === 'bot' && existingThread.bot_id) {
-      // Single-Bot continuous chat shortcut via `pod_send(thread_id=...)`
-      return await this.#executeTaskSubmission(
-        {
-          prompt: message,
-          thread_id: existingThread.thread_id,
-          mode: 'single',
-          members: [existingThread.bot_id],
-          cwd: params.cwd || existingThread.default_cwd,
-          write_policy: 'readonly',
-          idempotency_key: params.idempotency_key,
-          wait_seconds: params.wait_seconds ?? 45,
-          timeout_ms: params.timeout_ms,
-        },
-        ctx
-      );
-    } else {
-      throw Object.assign(
-        new Error('pod_send requires group_id/group_slug or a Group/Bot thread_id'),
-        { code: 'INVALID_PARAMS' }
-      );
-    }
-
-    if (groupRow.status !== 'ACTIVE') {
-      throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is archived`), { code: 'GROUP_ARCHIVED' });
-    }
-    this.groupManager.assertGroupReadAccess(groupRow, ctx);
-
     const replyToMessageId = params.reply_to_message_id ? String(params.reply_to_message_id).trim() : null;
     let replyTargetRow = null;
     if (replyToMessageId) {
@@ -3266,6 +3371,50 @@ export class AgentPodHub {
         );
       }
     }
+
+    let groupRow = null;
+    if (params.group_id || params.group_slug) {
+      groupRow = this.groupManager.resolveGroupRow(params.group_id || params.group_slug);
+      if (existingThread && existingThread.group_id !== groupRow.group_id) {
+        throw Object.assign(
+          new Error(`THREAD_GROUP_MISMATCH: Thread ${existingThread.thread_id} does not belong to Group ${groupRow.slug}`),
+          { code: 'THREAD_GROUP_MISMATCH' }
+        );
+      }
+    } else if (existingThread?.group_id) {
+      groupRow = this.groupManager.resolveGroupRow(existingThread.group_id);
+    } else if (existingThread?.owner_type === 'bot' && existingThread.bot_id) {
+      // P2-02: Single-Bot continuous chat shortcut via `pod_send(thread_id=...)` with validated reply_to_message_id!
+      const replySnippet = replyTargetRow
+        ? `[IN REPLY TO ${replyTargetRow.message_id} BY ${replyTargetRow.author_slug}]\n${truncateUtf8ByBytes(replyTargetRow.content || '', 1500).text}`
+        : '';
+      const effectivePrompt = replySnippet ? `${replySnippet}\n\n${message}` : message;
+      return await this.#executeTaskSubmission(
+        {
+          prompt: effectivePrompt,
+          thread_id: existingThread.thread_id,
+          mode: 'single',
+          members: [existingThread.bot_id],
+          cwd: params.cwd || existingThread.default_cwd,
+          write_policy: 'readonly',
+          idempotency_key: params.idempotency_key,
+          wait_seconds: params.wait_seconds ?? 45,
+          timeout_ms: params.timeout_ms,
+        },
+        ctx,
+        { replyToMessageId, storedUserMessageContent: message }
+      );
+    } else {
+      throw Object.assign(
+        new Error('pod_send requires group_id/group_slug or a Group/Bot thread_id'),
+        { code: 'INVALID_PARAMS' }
+      );
+    }
+
+    if (groupRow.status !== 'ACTIVE') {
+      throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is archived`), { code: 'GROUP_ARCHIVED' });
+    }
+    this.groupManager.assertGroupReadAccess(groupRow, ctx);
 
     const routingOverride = params.routing_override ? String(params.routing_override) : null;
     if (routingOverride && !['mention', 'lead', 'broadcast', 'passive'].includes(routingOverride)) {
@@ -3289,7 +3438,8 @@ export class AgentPodHub {
     if (parsedMentions.hasAll) {
       routingApplied = 'explicit_all';
       for (const m of allMembers) {
-        if (m.bot_status === 'ACTIVE' && m.response_policy !== 'passive' && !seenTargetIds.has(m.bot_id)) {
+        // P2-04: Both 'passive' and 'mention' members opt out of @all broadcasts!
+        if (m.bot_status === 'ACTIVE' && m.response_policy === 'default' && !seenTargetIds.has(m.bot_id)) {
           seenTargetIds.add(m.bot_id);
           matchedTargets.push(m);
         }
@@ -3332,7 +3482,8 @@ export class AgentPodHub {
         routingApplied = 'lead';
       } else if (effectivePolicy === 'broadcast') {
         for (const m of allMembers) {
-          if (m.bot_status === 'ACTIVE' && m.response_policy !== 'passive') {
+          // P2-04: Only response_policy === 'default' joins broadcast ('mention' and 'passive' wait for explicit mention!)
+          if (m.bot_status === 'ACTIVE' && m.response_policy === 'default') {
             matchedTargets.push(m);
           }
         }
@@ -3367,10 +3518,12 @@ export class AgentPodHub {
       resolvedTargets.push({
         member: m,
         bot: { ...bot, soul: combineBotAndGroupPreamble(bot.soul, groupCtxBlock) },
+        groupCtxBlock,
         adapter,
       });
     }
 
+    // P2-03: Idempotency hash binds strictly caller request inputs (NOT dynamic resolved member list!)
     const requestHash = sha256Hex(
       canonicalJson({
         kind: 'group_send',
@@ -3380,7 +3533,6 @@ export class AgentPodHub {
         reply_to_message_id: replyToMessageId,
         routing_override: routingOverride,
         max_auto_turns: effectiveMaxAutoTurns,
-        targets: matchedTargets.map((m) => m.bot_id),
         cwd,
       })
     );
@@ -3571,10 +3723,26 @@ export class AgentPodHub {
         ? `[IN REPLY TO ${replyTargetRow.message_id} BY ${replyTargetRow.author_slug}]\n${truncateUtf8ByBytes(replyTargetRow.content || '', 1500).text}`
         : '';
 
+      const freshGroup = this.db.prepare('SELECT status, rules_generation FROM groups WHERE group_id = ?').get(groupRow.group_id);
+      if (!freshGroup || freshGroup.status !== 'ACTIVE') {
+        throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is no longer ACTIVE`), { code: 'GROUP_ARCHIVED' });
+      }
+
       for (const item of preparedRuns) {
-        const threadDigest = this.#buildIncrementalThreadDigest(thread.thread_id, item.bot.bot_id, item.bot.slug);
+        const digest = this.#buildIncrementalThreadDigest({
+          threadId: thread.thread_id,
+          memberKey: item.bot.member_key,
+          botId: item.bot.bot_id,
+          sessionGeneration: item.lockedSessionGeneration,
+          mustIncludeMessageId: userMessageId,
+        });
+        // P2-06: On resumed stateful sessions, refresh Group RULES.md/MEMORY.md snapshot so new Group decisions stay visible!
+        const resumeGroupRefresh = item.resumeSessionId && item.groupCtxBlock
+          ? `[UPDATED GROUP CONTEXT SNAPSHOT]\n${item.groupCtxBlock}`
+          : '';
         const turnPrompt = [
-          threadDigest,
+          resumeGroupRefresh,
+          digest.text,
           replySnippet,
           `[GROUP CHAT MESSAGE IN ${groupRow.slug} | routing=${routingApplied}]`,
           message,
@@ -3591,11 +3759,11 @@ export class AgentPodHub {
         this.db
           .prepare(`
             INSERT INTO task_runs
-              (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
-            VALUES (?, ?, 1, ?, ?, ?, ?, ?, 0, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
+              (run_id, task_id, round_num, bot_id, bot_session_generation, delivered_msg_rowid, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 0, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
           `)
           .run(
-            runId, taskId, item.bot.bot_id, item.lockedSessionGeneration, item.bot.slug, item.bot.provider,
+            runId, taskId, item.bot.bot_id, item.lockedSessionGeneration, digest.maxDeliveredRowId, item.bot.slug, item.bot.provider,
             attemptId, item.resumeSessionId, item.resumeSessionId, metaPath, eventsPath, receiptPath, now
           );
 
@@ -3625,7 +3793,7 @@ export class AgentPodHub {
       const orchStateObj = {
         routing_applied: routingApplied,
         original_message: message,
-        group_rules_generation: Number(groupRow.rules_generation || 1),
+        group_rules_generation: Number(freshGroup.rules_generation || 1),
         timeout_ms: timeoutMs,
         write_policy: 'readonly',
         cwd,
@@ -3948,10 +4116,17 @@ export class AgentPodHub {
 
       this.db
         .prepare(`
-          INSERT INTO thread_messages (message_id, thread_id, task_id, role, author_slug, content, is_trusted_result, created_at)
-          VALUES (?, ?, ?, 'user', 'owner', ?, 1, ?)
+          INSERT INTO thread_messages (message_id, thread_id, task_id, role, author_slug, content, reply_to_message_id, is_trusted_result, created_at)
+          VALUES (?, ?, ?, 'user', 'owner', ?, ?, 1, ?)
         `)
-        .run(`msg_u_${taskId}`, thread.thread_id, taskId, prompt, now);
+        .run(
+          `msg_u_${taskId}`,
+          thread.thread_id,
+          taskId,
+          internalMeta.storedUserMessageContent ?? prompt,
+          internalMeta.replyToMessageId || null,
+          now
+        );
 
       for (const item of resolvedRuns) {
         const runId = `run_${randomUUID().slice(0, 12)}`;
@@ -4402,43 +4577,80 @@ export class AgentPodHub {
   }
 
   async #performTaskCancellation(targetTask, ctx) {
-    if (TERMINAL_TASK_STATES.has(targetTask.status)) {
-      return this.getTaskSnapshot({ task_id: targetTask.task_id }, ctx, {
-        includeUiReadToken: Boolean(ctx?.authenticatedByHook),
-      });
+    // P1-01: Persist cancellation intent FIRST in a short synchronous BEGIN IMMEDIATE transaction BEFORE
+    //        any async `fenceWorkerProcesses()` wait, guaranteeing `#advanceGroupOrchestrationInTx` can NEVER
+    //        spawn another round while running processes are being fenced!
+    const cancelStartNow = Date.now();
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const freshTask = this.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(targetTask.task_id);
+      if (!freshTask || TERMINAL_TASK_STATES.has(freshTask.status)) {
+        this.db.exec('COMMIT;');
+        return this.getTaskSnapshot({ task_id: targetTask.task_id }, ctx, {
+          includeUiReadToken: Boolean(ctx?.authenticatedByHook),
+        });
+      }
+      const orch = this.db
+        .prepare("SELECT state_json FROM group_orchestration_state WHERE task_id = ? AND phase = 'running'")
+        .get(targetTask.task_id);
+      if (orch) {
+        let st = {};
+        try { st = JSON.parse(orch.state_json || '{}'); } catch {}
+        st.stop_reason = 'CANCELLED';
+        this.db
+          .prepare("UPDATE group_orchestration_state SET phase = 'cancelled', state_json = ?, updated_at = ? WHERE task_id = ? AND phase = 'running'")
+          .run(JSON.stringify(st), cancelStartNow, targetTask.task_id);
+      }
+      this.db
+        .prepare("UPDATE tasks SET error_message = 'Cancelled by user or controller', updated_at = ? WHERE task_id = ? AND status NOT IN ('SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED')")
+        .run(cancelStartNow, targetTask.task_id);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      throw err;
     }
 
-    const runs = this.db
-      .prepare("SELECT * FROM task_runs WHERE task_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')")
-      .all(targetTask.task_id);
-
+    const fencedRunIds = new Set();
     const unverifiedRuns = new Map(); // run_id -> reason
-    for (const r of runs) {
-      const meta = this.#readRunMeta(r.meta_path, r.attempt_id);
-      const supPid = r.supervisor_pid || meta?.supervisor_pid || null;
-      const supLstart = meta?.supervisor_lstart || null;
-      const pgid = r.worker_pgid || meta?.worker_pgid || null;
-      const workerLstart = meta?.worker_lstart || null;
+    const allFencedRuns = [];
 
-      const fenceRes = await fenceWorkerProcesses({
-        supervisorPid: supPid,
-        supervisorLstart: supLstart,
-        workerPgid: pgid,
-        workerLstart,
-        attemptId: r.attempt_id,
-      });
+    // Fence active runs and re-check once after async waits so no run spawned just before commit is ever missed!
+    for (let pass = 0; pass < 3; pass++) {
+      const activeRuns = this.db
+        .prepare("SELECT * FROM task_runs WHERE task_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')")
+        .all(targetTask.task_id)
+        .filter((r) => !fencedRunIds.has(r.run_id));
+      if (activeRuns.length === 0) break;
 
-      if (fenceRes.unverifiedAlive) {
-        unverifiedRuns.set(r.run_id, fenceRes.reason || 'Unverified live worker process group');
-      } else {
-        const active = this.activeSupervisors.get(r.run_id);
-        if (active && active.attemptId === r.attempt_id) {
-          this.#releaseRunLocks({
-            runId: r.run_id,
-            lockKey: active.lockKey,
-            turnKey: active.turnKey,
-            runTmpDir: active.runTmpDir,
-          });
+      for (const r of activeRuns) {
+        fencedRunIds.add(r.run_id);
+        allFencedRuns.push(r);
+        const meta = this.#readRunMeta(r.meta_path, r.attempt_id);
+        const supPid = r.supervisor_pid || meta?.supervisor_pid || null;
+        const supLstart = meta?.supervisor_lstart || null;
+        const pgid = r.worker_pgid || meta?.worker_pgid || null;
+        const workerLstart = meta?.worker_lstart || null;
+
+        const fenceRes = await fenceWorkerProcesses({
+          supervisorPid: supPid,
+          supervisorLstart: supLstart,
+          workerPgid: pgid,
+          workerLstart,
+          attemptId: r.attempt_id,
+        });
+
+        if (fenceRes.unverifiedAlive) {
+          unverifiedRuns.set(r.run_id, fenceRes.reason || 'Unverified live worker process group');
+        } else {
+          const active = this.activeSupervisors.get(r.run_id);
+          if (active && active.attemptId === r.attempt_id) {
+            this.#releaseRunLocks({
+              runId: r.run_id,
+              lockKey: active.lockKey,
+              turnKey: active.turnKey,
+              runTmpDir: active.runTmpDir,
+            });
+          }
         }
       }
     }
@@ -4447,7 +4659,7 @@ export class AgentPodHub {
     let parentStatus = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      for (const r of runs) {
+      for (const r of allFencedRuns) {
         const unverifiedReason = unverifiedRuns.get(r.run_id);
         if (unverifiedReason) {
           this.db
@@ -4555,6 +4767,7 @@ export class AgentPodHub {
       };
     }
 
+    const isRecordedNoDispatch = task.mode === 'conversation' && runs.length === 0 && task.status === 'SUCCEEDED';
     const out = {
       task_id: task.task_id,
       thread_id: task.thread_id,
@@ -4562,7 +4775,10 @@ export class AgentPodHub {
       mode: task.mode,
       origin: task.origin,
       cwd: task.cwd,
-      status: task.status,
+      status: isRecordedNoDispatch ? 'RECORDED_NO_DISPATCH' : task.status,
+      db_status: task.status,
+      dispatched: runs.length > 0,
+      error_message: task.error_message || null,
       write_policy: task.write_policy,
       created_at: task.created_at,
       updated_at: task.updated_at,

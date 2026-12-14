@@ -16,6 +16,7 @@ import {
   assertPathNoSymlink,
   assertContainedInDir,
   lstatOrNull,
+  fsyncDirSafe,
 } from './memory.mjs';
 
 export const MAX_GROUPS_TOTAL = 64;
@@ -86,57 +87,84 @@ export class GroupManager {
     }
   }
 
-  // --- Durable Per-File Blob Cross-SQLite/Filesystem Transaction Journal (mirrors BotManager Phase 2.1.4) ---
+  // --- Durable Atomic-Publish / Atomic-Retire Cross-SQLite/FS Transaction Journal (P1-04 & P1-05) ---
 
   #writeFsTxnJournal(journal) {
     assertPathNoSymlink(this.paths.groupFsTxnDir);
     const txDir = assertContainedInDir(join(this.paths.groupFsTxnDir, journal.tx_id), this.paths.groupFsTxnDir);
-    mkdirSync(txDir, { recursive: false, mode: 0o700 });
-    chmodSync(txDir, 0o700);
+    const stagingDir = assertContainedInDir(
+      join(this.paths.groupFsTxnDir, `.staging_${journal.tx_id}_${randomUUID().slice(0, 6)}`),
+      this.paths.groupFsTxnDir
+    );
+    mkdirSync(stagingDir, { recursive: false, mode: 0o700 });
+    chmodSync(stagingDir, 0o700);
 
-    const fileEntries = [];
-    for (let i = 0; i < (journal.files || []).length; i++) {
-      const f = journal.files[i];
-      let prevBlob = null;
-      let prevSha = null;
-      if (f.prev_content !== null && f.prev_content !== undefined) {
-        prevBlob = `prev_${i}.blob`;
-        prevSha = sha256Hex(f.prev_content);
-        writeFileAtomicSecure(join(txDir, prevBlob), f.prev_content, this.paths.groupFsTxnDir);
+    try {
+      const fileEntries = [];
+      for (let i = 0; i < (journal.files || []).length; i++) {
+        const f = journal.files[i];
+        let prevBlob = null;
+        let prevSha = null;
+        if (f.prev_content !== null && f.prev_content !== undefined) {
+          prevBlob = `prev_${i}.blob`;
+          prevSha = sha256Hex(f.prev_content);
+          writeFileAtomicSecure(join(stagingDir, prevBlob), f.prev_content, this.paths.groupFsTxnDir);
+        }
+        const nextBlob = `next_${i}.blob`;
+        const nextSha = sha256Hex(f.next_content);
+        writeFileAtomicSecure(join(stagingDir, nextBlob), f.next_content, this.paths.groupFsTxnDir);
+
+        fileEntries.push({
+          rel_name: f.rel_name,
+          prev_blob: prevBlob,
+          prev_sha256: prevSha,
+          next_blob: nextBlob,
+          next_sha256: nextSha,
+        });
       }
-      const nextBlob = `next_${i}.blob`;
-      const nextSha = sha256Hex(f.next_content);
-      writeFileAtomicSecure(join(txDir, nextBlob), f.next_content, this.paths.groupFsTxnDir);
 
-      fileEntries.push({
-        rel_name: f.rel_name,
-        prev_blob: prevBlob,
-        prev_sha256: prevSha,
-        next_blob: nextBlob,
-        next_sha256: nextSha,
-      });
+      const manifest = {
+        tx_id: journal.tx_id,
+        kind: journal.kind,
+        group_id: journal.group_id,
+        base_revision: journal.base_revision ?? null,
+        committed_revision: journal.committed_revision,
+        old_slug: journal.old_slug,
+        new_slug: journal.new_slug || journal.old_slug,
+        is_rename: Boolean(journal.is_rename),
+        files: fileEntries,
+        created_at: journal.created_at,
+      };
+      writeFileAtomicSecure(
+        join(stagingDir, 'manifest.json'),
+        JSON.stringify(manifest, null, 2) + '\n',
+        this.paths.groupFsTxnDir
+      );
+      fsyncDirSafe(stagingDir);
+
+      // Atomic publish: journal only becomes visible to startup recovery AFTER all blobs + manifest are synced!
+      renameSync(stagingDir, txDir);
+      fsyncDirSafe(this.paths.groupFsTxnDir);
+      return txDir;
+    } catch (err) {
+      try { rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+      throw err;
     }
-
-    const manifest = {
-      tx_id: journal.tx_id,
-      kind: journal.kind,
-      group_id: journal.group_id,
-      base_revision: journal.base_revision ?? null,
-      committed_revision: journal.committed_revision,
-      old_slug: journal.old_slug,
-      new_slug: journal.new_slug || journal.old_slug,
-      is_rename: Boolean(journal.is_rename),
-      files: fileEntries,
-      created_at: journal.created_at,
-    };
-    writeFileAtomicSecure(join(txDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', this.paths.groupFsTxnDir);
-    return txDir;
   }
 
   #removeFsTxnJournal(txDir) {
     if (!txDir) return;
     assertContainedInDir(txDir, this.paths.groupFsTxnDir);
-    rmSync(txDir, { recursive: true, force: true });
+    if (lstatOrNull(txDir) === null) return;
+    // Atomic retire: move out of active published recovery namespace FIRST, sync dir, then delete!
+    const retiredDir = assertContainedInDir(
+      join(this.paths.groupFsTxnDir, `.retired_${basename(txDir)}_${randomUUID().slice(0, 6)}`),
+      this.paths.groupFsTxnDir
+    );
+    renameSync(txDir, retiredDir);
+    fsyncDirSafe(this.paths.groupFsTxnDir);
+    rmSync(retiredDir, { recursive: true, force: true });
+    fsyncDirSafe(this.paths.groupFsTxnDir);
   }
 
   #recordCommittedFsTxnInTx(txId, groupId, kind, now) {
@@ -252,18 +280,70 @@ export class GroupManager {
     this.#validateFsTxnManifest(journal, txDir);
 
     const commitReceipt = this.db
-      .prepare('SELECT 1 FROM committed_group_fs_txns WHERE tx_id = ?')
+      .prepare('SELECT tx_id, group_id, kind FROM committed_group_fs_txns WHERE tx_id = ?')
       .get(journal.tx_id);
     const dbCommitted = Boolean(commitReceipt);
 
     const oldFiles = resolveGroupFiles(this.paths, journal.old_slug);
     const newFiles = resolveGroupFiles(this.paths, journal.new_slug);
+    const currentGroupRow = this.db
+      .prepare('SELECT group_id, slug, revision FROM groups WHERE group_id = ?')
+      .get(journal.group_id);
 
     if (dbCommitted) {
+      // P1-04: Verify receipt identity, DB revision & slug BEFORE touching live files!
+      if (commitReceipt.group_id !== journal.group_id || commitReceipt.kind !== journal.kind) {
+        throw new Error(
+          `GROUP_FS_RECEIPT_MISMATCH: receipt (${commitReceipt.group_id}/${commitReceipt.kind}) != journal (${journal.group_id}/${journal.kind})`
+        );
+      }
+      if (!currentGroupRow) {
+        throw new Error(`GROUP_FS_ROLLFORWARD_MISSING_DB_ROW: committed ${journal.tx_id} has no matching group ${journal.group_id}`);
+      }
+      if (Number(currentGroupRow.revision) > Number(journal.committed_revision)) {
+        // Stale committed journal: newer committed revision already exists in SQLite -> NEVER overwrite live disk!
+        const curFiles = resolveGroupFiles(this.paths, currentGroupRow.slug);
+        if (lstatOrNull(curFiles.groupDir) === null) {
+          throw new Error(`GROUP_FS_STALE_COMMITTED_MISMATCH: current groupDir missing for newer rev ${currentGroupRow.revision}`);
+        }
+        const liveJsonRaw = readFileSafeUtf8(curFiles.groupJsonPath, this.paths.groupsDir);
+        const liveRulesRaw = readFileSafeUtf8(curFiles.rulesPath, this.paths.groupsDir);
+        const liveMemRaw = readFileSafeUtf8(curFiles.memoryPath, this.paths.groupsDir);
+        if (liveJsonRaw === null || liveRulesRaw === null || liveMemRaw === null) {
+          throw new Error(`GROUP_FS_STALE_COMMITTED_MISMATCH: live Group files incomplete while discarding stale ${journal.tx_id}`);
+        }
+        let parsedLive;
+        try { parsedLive = JSON.parse(liveJsonRaw); } catch {
+          throw new Error(`GROUP_FS_STALE_COMMITTED_MISMATCH: corrupt live group.json while checking stale ${journal.tx_id}`);
+        }
+        if (
+          parsedLive.group_id !== currentGroupRow.group_id ||
+          parsedLive.slug !== currentGroupRow.slug ||
+          Number(parsedLive.revision) < Number(currentGroupRow.revision)
+        ) {
+          throw new Error(
+            `GROUP_FS_STALE_COMMITTED_MISMATCH: live group.json (${parsedLive.group_id}/${parsedLive.slug}/rev=${parsedLive.revision}) disagrees with DB rev=${currentGroupRow.revision}`
+          );
+        }
+        this.#removeFsTxnJournal(txDir);
+        return { tx_id: journal.tx_id, action: 'DISCARDED_STALE_COMMITTED', group_id: journal.group_id };
+      }
+      if (Number(currentGroupRow.revision) < Number(journal.committed_revision)) {
+        throw new Error(
+          `GROUP_FS_ROLLFORWARD_REV_MISMATCH: DB revision ${currentGroupRow.revision} < journal committed_revision ${journal.committed_revision}`
+        );
+      }
+      if (currentGroupRow.slug !== journal.new_slug) {
+        throw new Error(
+          `GROUP_FS_ROLLFORWARD_SLUG_MISMATCH: DB slug ${currentGroupRow.slug} != journal new_slug ${journal.new_slug}`
+        );
+      }
+
       if (journal.kind === 'group_create') {
         if (lstatOrNull(newFiles.groupDir) === null) {
           mkdirSync(newFiles.groupDir, { recursive: true, mode: 0o700 });
           chmodSync(newFiles.groupDir, 0o700);
+          fsyncDirSafe(this.paths.groupsDir);
         }
       } else {
         if (journal.is_rename) {
@@ -275,6 +355,7 @@ export class GroupManager {
           if (oldExists && !newExists) {
             assertPathNoSymlink(oldFiles.groupDir);
             renameSync(oldFiles.groupDir, newFiles.groupDir);
+            fsyncDirSafe(this.paths.groupsDir);
           }
         }
         if (lstatOrNull(newFiles.groupDir) === null) {
@@ -299,9 +380,6 @@ export class GroupManager {
       return { tx_id: journal.tx_id, action: 'ROLLED_FORWARD', group_id: journal.group_id };
     }
 
-    const currentGroupRow = this.db
-      .prepare('SELECT group_id, slug, revision FROM groups WHERE group_id = ?')
-      .get(journal.group_id);
     if (
       journal.kind !== 'group_create' &&
       currentGroupRow &&
@@ -329,9 +407,38 @@ export class GroupManager {
     }
 
     if (journal.kind === 'group_create') {
+      // P1-04: NEVER blindly delete a directory owned by a DIFFERENT Group reusing the same slug!
+      const slugOwner = this.db.prepare('SELECT group_id FROM groups WHERE slug = ?').get(journal.new_slug);
+      if (slugOwner && slugOwner.group_id !== journal.group_id) {
+        throw new Error(
+          `GROUP_FS_ROLLBACK_FOREIGN_SLUG: slug ${journal.new_slug} is now owned by ${slugOwner.group_id}, refusing to delete dir for ${journal.group_id}`
+        );
+      }
       if (lstatOrNull(newFiles.groupDir) !== null) {
         assertPathNoSymlink(newFiles.groupDir);
+        const existingJson = readFileSafeUtf8(newFiles.groupJsonPath, this.paths.groupsDir);
+        if (existingJson !== null) {
+          let parsedDirJson;
+          try { parsedDirJson = JSON.parse(existingJson); } catch {
+            throw new Error(`GROUP_FS_ROLLBACK_FOREIGN_DIR: unparseable group.json in ${newFiles.groupDir}`);
+          }
+          if (parsedDirJson.group_id !== journal.group_id) {
+            throw new Error(
+              `GROUP_FS_ROLLBACK_FOREIGN_DIR: directory ${newFiles.groupDir} belongs to ${parsedDirJson.group_id}, not ${journal.group_id}`
+            );
+          }
+        } else {
+          // Partial create before group.json: ensure ONLY expected partial Group files exist!
+          const dirEntries = readdirSync(newFiles.groupDir);
+          const allowedPartial = (name) =>
+            ['RULES.md', 'MEMORY.md', 'group.json'].includes(name) ||
+            /^(RULES\.md|MEMORY\.md|group\.json)\.tmp\./.test(name);
+          if (dirEntries.some((name) => !allowedPartial(name))) {
+            throw new Error(`GROUP_FS_ROLLBACK_UNEXPECTED_FILES: unexpected files in partial dir ${newFiles.groupDir}`);
+          }
+        }
         rmSync(newFiles.groupDir, { recursive: true, force: true });
+        fsyncDirSafe(this.paths.groupsDir);
       }
     } else {
       const oldExists = lstatOrNull(oldFiles.groupDir) !== null;
@@ -362,6 +469,7 @@ export class GroupManager {
       if (journal.is_rename && newExists && !oldExists) {
         assertPathNoSymlink(newFiles.groupDir);
         renameSync(newFiles.groupDir, oldFiles.groupDir);
+        fsyncDirSafe(this.paths.groupsDir);
       }
     }
 
@@ -373,9 +481,22 @@ export class GroupManager {
     const recovered = [];
     const failed = [];
     assertPathNoSymlink(this.paths.groupFsTxnDir);
-    const entries = readdirSync(this.paths.groupFsTxnDir).filter((f) => !f.startsWith('.')).sort();
+    const allEntries = readdirSync(this.paths.groupFsTxnDir).sort();
 
-    for (const entryName of entries) {
+    // P1-05: Distinguish unpublished `.staging_*` and already-retired `.retired_*` dirs from formal published journals!
+    for (const entryName of allEntries) {
+      if (entryName.startsWith('.staging_') || entryName.startsWith('.retired_')) {
+        const scratchPath = assertContainedInDir(join(this.paths.groupFsTxnDir, entryName), this.paths.groupFsTxnDir);
+        const st = lstatOrNull(scratchPath);
+        if (st && !st.isSymbolicLink() && st.isDirectory()) {
+          rmSync(scratchPath, { recursive: true, force: true });
+          fsyncDirSafe(this.paths.groupFsTxnDir);
+          recovered.push({ tx_id: entryName, action: entryName.startsWith('.staging_') ? 'CLEANED_UNPUBLISHED_STAGING' : 'CLEANED_RETIRED_JOURNAL' });
+        }
+        continue;
+      }
+      if (entryName.startsWith('.')) continue;
+
       const txDir = assertContainedInDir(join(this.paths.groupFsTxnDir, entryName), this.paths.groupFsTxnDir);
       const st = lstatOrNull(txDir);
       if (!st || st.isSymbolicLink() || !st.isDirectory()) {
@@ -799,6 +920,7 @@ export class GroupManager {
 
       mkdirSync(files.groupDir, { recursive: false, mode: 0o700 });
       chmodSync(files.groupDir, 0o700);
+      fsyncDirSafe(this.paths.groupsDir);
       writeFileAtomicSecure(files.rulesPath, rulesContent, this.paths.groupsDir);
       writeFileAtomicSecure(files.memoryPath, memoryContent, this.paths.groupsDir);
       writeFileAtomicSecure(files.groupJsonPath, groupJsonContent, this.paths.groupsDir);
@@ -984,6 +1106,7 @@ export class GroupManager {
       if (isRenaming) {
         assertPathNoSymlink(oldFiles.groupDir);
         renameSync(oldFiles.groupDir, targetFiles.groupDir);
+        fsyncDirSafe(this.paths.groupsDir);
         this.db.prepare("UPDATE threads SET owner_slug = ? WHERE group_id = ? AND owner_type = 'group'").run(nextSlug, row.group_id);
       }
 
@@ -1210,11 +1333,15 @@ export class GroupManager {
 
       const now = Date.now();
       const nextRev = Number(row.revision) + 1;
-      const nextLeadBotId = row.lead_bot_id === botRow.bot_id ? null : (row.lead_bot_id || null);
+      const removedWasLead = row.lead_bot_id === botRow.bot_id;
+      const nextLeadBotId = removedWasLead ? null : (row.lead_bot_id || null);
+      // P2-04: If lead is removed and routing_policy was 'lead', fall back to 'mention' cleanly!
+      const nextRoutingPolicy = (removedWasLead && row.routing_policy === 'lead') ? 'mention' : row.routing_policy;
       const remainingMembers = currentMembers.filter((m) => m.bot_id !== botRow.bot_id);
       const nextRowPreview = {
         ...row,
         lead_bot_id: nextLeadBotId,
+        routing_policy: nextRoutingPolicy,
         revision: nextRev,
         updated_at: now,
       };
@@ -1236,8 +1363,16 @@ export class GroupManager {
 
       this.db.prepare('DELETE FROM group_members WHERE group_id = ? AND bot_id = ?').run(row.group_id, botRow.bot_id);
       this.db
-        .prepare('UPDATE groups SET lead_bot_id = ?, revision = ?, updated_at = ? WHERE group_id = ?')
-        .run(nextLeadBotId, nextRev, now, row.group_id);
+        .prepare('UPDATE groups SET lead_bot_id = ?, routing_policy = ?, revision = ?, updated_at = ? WHERE group_id = ?')
+        .run(nextLeadBotId, nextRoutingPolicy, nextRev, now, row.group_id);
+      this.db
+        .prepare(`
+          UPDATE provider_sessions
+          SET status = 'INVALIDATED', updated_at = ?
+          WHERE member_key = ? AND status = 'ACTIVE'
+            AND thread_id IN (SELECT thread_id FROM threads WHERE group_id = ?)
+        `)
+        .run(now, botRow.bot_id, row.group_id);
 
       writeFileAtomicSecure(files.groupJsonPath, nextGroupJson, this.paths.groupsDir);
       this.#recordCommittedFsTxnInTx(txId, row.group_id, 'group_membership', now);
@@ -1449,7 +1584,7 @@ export class GroupManager {
     let journalPath = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const latestGroup = this.db.prepare('SELECT revision FROM groups WHERE group_id = ?').get(groupRow.group_id);
+      const latestGroup = this.db.prepare('SELECT * FROM groups WHERE group_id = ?').get(groupRow.group_id);
       const nextRev = Number(latestGroup.revision) + 1;
 
       const freshDisk = readFileSafeUtf8(files.memoryPath, this.paths.groupsDir) ?? '';
@@ -1472,6 +1607,16 @@ export class GroupManager {
         });
       }
 
+      // P2-05: Keep group.json revision & updated_at strictly synchronized with SQLite inside the SAME FS txn!
+      const prevGroupJson = readFileSafeUtf8(files.groupJsonPath, this.paths.groupsDir);
+      if (prevGroupJson === null) {
+        throw Object.assign(new Error(`GROUP_FILE_MISSING: group.json missing on disk for ${groupRow.slug}`), {
+          code: 'GROUP_FILE_MISSING',
+        });
+      }
+      const memberRows = this.listGroupMemberRows(groupRow.group_id);
+      const nextGroupJson = renderGroupJsonContent({ ...latestGroup, revision: nextRev, updated_at: now }, memberRows);
+
       const txId = `gfstx_${now}_${randomUUID().slice(0, 8)}`;
       journalPath = this.#writeFsTxnJournal({
         tx_id: txId,
@@ -1479,14 +1624,18 @@ export class GroupManager {
         group_id: groupRow.group_id,
         base_revision: Number(latestGroup.revision),
         committed_revision: nextRev,
-        old_slug: groupRow.slug,
-        new_slug: groupRow.slug,
+        old_slug: latestGroup.slug,
+        new_slug: latestGroup.slug,
         is_rename: false,
-        files: [{ rel_name: 'MEMORY.md', prev_content: mutation.prevContent, next_content: mutation.nextContent }],
+        files: [
+          { rel_name: 'MEMORY.md', prev_content: mutation.prevContent, next_content: mutation.nextContent },
+          { rel_name: 'group.json', prev_content: prevGroupJson, next_content: nextGroupJson },
+        ],
         created_at: now,
       });
 
       writeFileAtomicSecure(files.memoryPath, mutation.nextContent, this.paths.groupsDir);
+      writeFileAtomicSecure(files.groupJsonPath, nextGroupJson, this.paths.groupsDir);
       this.db
         .prepare(`
           INSERT INTO group_memory_revisions
@@ -1635,7 +1784,7 @@ export class GroupManager {
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const latestGroup = this.db.prepare('SELECT revision FROM groups WHERE group_id = ?').get(groupRow.group_id);
+      const latestGroup = this.db.prepare('SELECT * FROM groups WHERE group_id = ?').get(groupRow.group_id);
       const nextRev = Number(latestGroup.revision) + 1;
 
       const freshDisk = readFileSafeUtf8(files.memoryPath, this.paths.groupsDir) || '';
@@ -1658,6 +1807,16 @@ export class GroupManager {
         });
       }
 
+      // P2-05: Keep group.json revision & updated_at strictly synchronized on undo too!
+      const prevGroupJson = readFileSafeUtf8(files.groupJsonPath, this.paths.groupsDir);
+      if (prevGroupJson === null) {
+        throw Object.assign(new Error(`GROUP_FILE_MISSING: group.json missing on disk for ${groupRow.slug}`), {
+          code: 'GROUP_FILE_MISSING',
+        });
+      }
+      const memberRows = this.listGroupMemberRows(groupRow.group_id);
+      const nextGroupJson = renderGroupJsonContent({ ...latestGroup, revision: nextRev, updated_at: now }, memberRows);
+
       const txId = `gfstx_${now}_${randomUUID().slice(0, 8)}`;
       journalPath = this.#writeFsTxnJournal({
         tx_id: txId,
@@ -1665,14 +1824,18 @@ export class GroupManager {
         group_id: groupRow.group_id,
         base_revision: Number(latestGroup.revision),
         committed_revision: nextRev,
-        old_slug: groupRow.slug,
-        new_slug: groupRow.slug,
+        old_slug: latestGroup.slug,
+        new_slug: latestGroup.slug,
         is_rename: false,
-        files: [{ rel_name: 'MEMORY.md', prev_content: currentDisk, next_content: restoreContent }],
+        files: [
+          { rel_name: 'MEMORY.md', prev_content: currentDisk, next_content: restoreContent },
+          { rel_name: 'group.json', prev_content: prevGroupJson, next_content: nextGroupJson },
+        ],
         created_at: now,
       });
 
       writeFileAtomicSecure(files.memoryPath, restoreContent, this.paths.groupsDir);
+      writeFileAtomicSecure(files.groupJsonPath, nextGroupJson, this.paths.groupsDir);
       this.db
         .prepare(`
           INSERT INTO group_memory_revisions

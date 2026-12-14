@@ -1,24 +1,29 @@
-# Agent Pod · Phase 3 持久 Bot Group 团队协作与持续群聊实现说明
+# Agent Pod · Phase 3.1 持久 Bot Group 团队协作与持续群聊实现说明
 
-本文档严格对照当前源码与已运行通过的 5 文件 12 项自动化测试，总结 Phase 3 落地能力与已验证边界。
+本文档严格对照当前源码（`SCHEMA_VERSION = 11`）与已运行通过的 5 文件 13 项自动化测试，区分已实现机制与已验证边界。
 
 ---
 
-## 1. 核心数据模型与持久化（`SCHEMA_VERSION = 10`）
+## 1. 核心数据模型与持久化（`SCHEMA_VERSION = 11`）
 
 | 模块 | 存储与实现位置 | 核心机制与已验证边界 |
 | :--- | :--- | :--- |
-| **SQLite Schema v10 与平滑迁移** | `src/core/db.mjs` | 新增 `groups`、`group_members`（按不可变 `bot_id` 关联，成员 Bot 改名后群成员关系自动保持）、`group_memory_revisions`、`committed_group_fs_txns` 与 `group_orchestration_state`；为 `threads`/`tasks` 增加 `group_id`，为 `thread_messages` 增加 `reply_to_message_id` 与 `mentions_json`；保留启动前 `readOnly: true` 零写入未来版本预检（`v1/v3/v4/v5/v6 -> v10` 迁移与 `PRAGMA foreign_key_check` 全通过） |
-| **持久 Group 文件与目录化事务恢复** | `src/core/groups.mjs`, `src/core/config.mjs` (`groups/<slug>/{group.json, RULES.md, MEMORY.md}`, `.runtime/group_fs_txn/`) | 不可变 `group_id` + 可变 `@slug`（支持原子重命名并同步更新 `threads.owner_slug`）；所有 Group 创建/更新/成员变更/记忆写与撤销均复用目录化分文件 blob 暂存日志与 `committed_group_fs_txns` 提交凭证；启动恢复严格校验 manifest 字段（含 `group_create` 的 `base_revision: 0`）、必填文件集与目标目录存在性，异常 fail-closed 抛 `GROUP_FS_TXN_RECOVERY_FAILED` 并写 `bot_inbox` 告警；在线补偿失败自动抛 `GROUP_FS_COMPENSATION_FAILED` 并纳入 `quarantinedGroups` 阻断后续写入（`GROUP_RECOVERY_QUARANTINED`） |
-| **可见性与三层记忆边界** | `src/core/groups.mjs`, `src/core/memory.mjs`, `src/core/hub.mjs` | `owner_only` Group 严格隔离跨会话读写；`personal_global` Group 跨会话只读（`can_write: false`，写入拒为 `GROUP_WRITE_DENIED`），且非 owner 执行 Group 时仍对每个成员 Bot 独立执行 `assertBotReadAccess` / `isBotOwnerOrAdmin` 门控（含 `owner_only` 成员时 fail-closed 拒执行；`personal_global` 成员仅注入 `public_summary` 与群共享 `RULES.md`/`MEMORY.md`，绝不泄露 owner 私有 `SOUL.md`/`MEMORY.md`/`USER.md`）；群共享 `MEMORY.md` 完整复用围栏感知 `## User Notes` 保护、`MEMORY.conflict-*.md` 冲突副本、可信来源摘要门控及逐字节 `memory_undo` |
-| **结构化团队协作（`independent` / `lead` / `debate`）** | `src/core/hub.mjs` (`#submitGroupStructuredTask`, `#advanceGroupOrchestrationInTx`) | 全部外部执行保持 `write_policy="readonly"`；Round 1 强制洁净独立会话（`is_ephemeral = 1`，不污染也不复用共享 `provider_sessions`），`passive` 成员默认不参与结构化轮次；`lead` 模式在 Round 1 专家并行完成后于同一 `BEGIN IMMEDIATE` 事务内原子推进 Round 2 组长综合；`debate` 模式按 `max_rounds`（2..4）与 `MAX_GROUP_TOTAL_RUNS = 16` 上限推进多轮交叉评议；中途取消将 `group_orchestration_state.phase` 置为 `cancelled` 杜绝后续轮次启动；Hub 重启中断未完多轮编排时统一收敛为 `INTERRUPTED` |
-| **持续群聊与 `@mention` 自动接力（`pod_send`）** | `src/core/hub.mjs` (`sendGroupMessage`, `#buildIncrementalThreadDigest`), `src/core/memory.mjs` (`extractMentions`) | 同一 Group 支持多条独立 `Thread`（各线程拥有独立 `thread_messages` 与 `provider_sessions`）；围栏/行内代码感知的 `extractMentions` 支持四级路由（`mention` / `lead` / `broadcast` / `passive`）：未点名且策略为 `mention`/`passive` 时返回 `RECORDED_NO_DISPATCH` 并支持载荷绑定 `idempotency_key` 去重；用户显式 `@mention` 可唤醒 `passive` 成员；`@all` 跳过 `passive` 成员；支持 `reply_to_message_id` 同线程校验、各 Bot 独立有状态 Session 续接与增量跨成员消息摘要注入；Bot 间 `@mention` 自动接力受 `max_auto_turns`（默认 3，上限 6）与 `MAX_GROUP_TOTAL_RUNS` 硬熔断，并忽略 Bot 自身发出的 `@all`、自点名与对 `passive` 成员的点名；`RULES.md` 更新或 Group 归档时失效对应群线程的活跃 `provider_sessions`（并校正在途 `group_rules_generation`）；`system_delivery` 窗口期同时拦截 `pod_send` 与 Group `pod_submit` |
+| **SQLite Schema v11 与物理迁移** | `src/core/db.mjs` | 新增 `groups`、`group_members`（按不可变 `bot_id` 关联，成员 Bot 改名后群成员关系自动保持）、`group_memory_revisions`、`committed_group_fs_txns`、`group_orchestration_state` 与 `thread_member_cursors`（按 `(thread_id, member_key)` + `session_generation` 记录真实已投递消息高水位）；为 `threads`/`tasks` 增加 `group_id`，为 `task_runs` 增加 `delivered_msg_rowid`，为 `thread_messages` 增加 `reply_to_message_id` 与 `mentions_json`；保留启动前 `readOnly: true` 零写入未来版本预检（实测 `v1/v3/v4/v5/v6/v9 -> v11` 物理迁移、迁移后 Group CRUD/`pod_send` 与二次打开全部通过） |
+| **原子发布/退休 Group FS 事务与过期保护** | `src/core/groups.mjs`, `src/core/memory.mjs` (`groups/<slug>/{group.json, RULES.md, MEMORY.md}`, `.runtime/group_fs_txn/`) | `writeFileAtomicSecure` 同步父目录 `fsyncDirSafe`；Group 事务先在隐藏 `.staging_<tx>` 目录完整写完并 `fsyncDirSafe` 后原子 `renameSync` 发布为正式 `<tx>`，清理前先原子移至 `.retired_<tx>` 再删除（重启自动清理未发布 `.staging_*` 与已退休 `.retired_*`，不阻断启动）；已提交恢复核验提交凭证身份（`group_id`/`kind`）、DB `revision` 与 `slug`，对过期已提交日志在确认磁盘新版本完整后安全丢弃而绝不覆写新版；未提交 `group_create` 回滚先校验 slug 归属与目录内 `group.json` `group_id` 再清理，防止误删复用目录；`memory_append`/`memory_forget`/`memory_undo` 在同一事务同步更新 `group.json` 的 `revision` 与 `updated_at` |
+| **可见性、独立预算分配与三层记忆保护** | `src/core/groups.mjs`, `src/core/memory.mjs`, `src/core/hub.mjs` | `owner_only` Group 严格隔离跨会话读写；`personal_global` Group 跨会话只读（`can_write: false`，写入拒为 `GROUP_WRITE_DENIED`），且非 owner 执行 Group 时仍对每个成员 Bot 独立执行 `assertBotReadAccess` / `isBotOwnerOrAdmin` 门控（含 `owner_only` 成员时 fail-closed 拒执行；`personal_global` 成员仅注入 `public_summary` 与群共享 `RULES.md`/`MEMORY.md`，绝不泄露 owner 私有 `SOUL.md`/`MEMORY.md`/`USER.md`）；`combineBotAndGroupPreamble` 预留独立 `32 KiB Bot + 16 KiB Group` 预算，防止长 Bot preamble 挤掉群规/群记忆；群共享 `MEMORY.md` 复用围栏感知 `## User Notes` 保护、`MEMORY.conflict-*.md`、可信来源摘要门控及逐字节 `memory_undo` |
+| **结构化协作与终态完成门控（`independent` / `lead` / `debate`）** | `src/core/hub.mjs` (`#submitGroupStructuredTask`, `#advanceGroupOrchestrationInTx`, `#recomputeParentTaskStatusInTx`, `#performTaskCancellation`, `recoverInFlightTasks`) | 全部外部执行保持 `write_policy="readonly"`；Round 1 强制洁净独立会话（`is_ephemeral = 1`，不污染也不复用共享 `provider_sessions`）；仅 `response_policy="default"` 成员自动参与结构化默认面板（`mention` / `passive` 成员需显式点名或指定）；`#recomputeParentTaskStatusInTx` 按模式强制校验必要阶段完成（`lead` 须完成 Round 2 组长综合、`debate` 须完成计划轮数、`conversation` 须正常策略收束），缺失必要阶段绝不返回 `SUCCEEDED`（准确收敛为 `PARTIAL`/`FAILED` 并写 `error_message`）；`bot_inbox` 优先展示最高轮次代表性结果（如 Lead Round 2 综合）；取消操作先于异步 `fenceWorkerProcesses()` 在短 `BEGIN IMMEDIATE` 事务持久化取消意图并多遍复查活动 Run，杜绝取消竞态启动后续轮次；重启恢复先冻结未完成多轮编排为 `interrupted` 再恢复单个残留 Run，杜绝将未完多轮任务误判为 `SUCCEEDED`/`PARTIAL` |
+| **持续群聊、真游标摘要与 `@mention` 熔断（`pod_send`）** | `src/core/hub.mjs` (`sendGroupMessage`, `#buildIncrementalThreadDigest`), `src/core/memory.mjs` (`extractMentions`) | 同一 Group 支持多条独立 `Thread`；`pod_thread(create, bot_id=...)` 统一按 `bot_id`/`bot_slug` 绑定 `owner_type='bot'`，Bot 单聊 `pod_send` 同样校验并持久化 `reply_to_message_id`；`extractMentions` 支持 CommonMark 围栏代码块、多反引号与跨行行内代码过滤；支持四级路由（`mention` / `lead` / `broadcast` / `passive`）与成员三级策略（`default` / `mention` / `passive`）；移除组长时若 `routing_policy='lead'` 自动回退为 `'mention'`；`RECORDED_NO_DISPATCH` 与 `pod_task` 查询终态一致且 `idempotency_key` 仅绑定调用方输入（不受成员动态变动影响）；增量摘要采用 `thread_member_cursors` 真实已投递高水位（绝不使用回复 `rowid`，消除并发漏消息）、倒序最新优先字节预算与接力触发消息保底注入，并在会话 resume 时刷新群共享上下文；Bot 间 `@mention` 自动接力受 `max_auto_turns`（默认 3，上限 6）与 `MAX_GROUP_TOTAL_RUNS=16` 熔断，忽略 Bot `@all`/自点名/`passive` 成员；`RULES.md` 更新、成员移除或 Group 归档自动失效对应群线程活跃 `provider_sessions` 并校验在途 `group_rules_generation`；`system_delivery` 窗口期同时拦截 `pod_send` 与 Group `pod_submit` |
 
 ---
 
-## 2. 新增与扩展 MCP 工具、Hook、工作台与 CLI
+## 2. 已验证测试覆盖与已知边界说明
 
-- **`pod_group_manage`**（仅 `model` 可见，全量受 `PreToolUse` Hook 单次票据、`args_sha256`、`_pod_tool_call_id` 保护）：`list` / `get` / `create` / `update` / `add_member` / `remove_member` / `memory_append` / `memory_forget` / `memory_revisions` / `memory_undo`
-- **`pod_send`**（`['model', 'app']`，绑定 `TASK_CARD_URI`，受 `PreToolUse` Hook 与 `MUTATING_TICKET_ACTIONS` 保护）：向持久化 Group 或 Group/Bot 线程发送持续群聊/单聊消息
-- **`pod_submit`** 与 **`pod_thread`**：`pod_submit` 扩展支持 `group_id`/`group_slug`、`mode`（`independent`/`single`/`lead`/`debate`）与 `max_rounds`；`pod_thread(action="create")` 扩展支持绑定 `group_id`/`group_slug` 或 `bot_id`/`bot_slug`
-- **只读工作台 (`src/mcp/ui/workbench.mjs`) & CLI (`bin/agent-pod.mjs`)**：工作台只读概览新增当前会话可见的 `Bot 协作群组 (Groups)` 展示区；CLI 新增 `agent-pod.mjs groups list`。
+- **已验证测试证据 (`docs/evidence/phase3_1_test_run.txt`)**：5 个测试文件、13 项顶层测试全部通过（`13/13 PASS`，Exit code `0`）：
+  - `T06/T07/T10`（真实 Codex Seatbelt Turn 1 + Resume 读写/IPC/外网隔离）
+  - `T02/T03`（真实 `agentapi` IDLE/RUNNING/ARCHIVED 投递验证）
+  - `T09-1..3` / `T11` / `T12`（含物理 `v1/v3/v4/v5/v6/v9 -> v11` 迁移与二次打开）
+  - `P2-1..P2-4`（Phase 2 持久 Bot、三层记忆、跨 Bot 隐私咨询与工作台异步切换）
+  - `P3-1..P3-4`（Group CRUD/改名/记忆同步/可见性/FS 原子发布退休与过期保护、`independent`/`lead`/`debate` 与取消竞态/重启冻结/必要阶段门控、`pod_send` 四级路由/T1-T4 并发游标/自动接力熔断/Bot 单聊回复/双 `system_delivery` 拦截、以及 `node:vm` 真实工作台 Group DOM 渲染）
+- **已知边界**：
+  - `threads.group_id`、`tasks.group_id` 与 `thread_messages.reply_to_message_id` 当前由应用层事务校验维护，未对历史迁移列追加 SQLite 表级外键约束；
+  - 全部外部 Agent 执行在 Phase 3 仍严格锁定 `write_policy="readonly"`，自主定时调度与受控写权限留待后续阶段。
