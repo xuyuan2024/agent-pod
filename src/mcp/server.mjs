@@ -1,4 +1,5 @@
 import readline from 'node:readline';
+import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { HubRpcClient } from './client.mjs';
 import { truncateUtf8ByBytes } from '../core/hub.mjs';
@@ -457,6 +458,14 @@ function startStdioServer() {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  startStdioServer();
+if (process.argv[1]) {
+  let isEntrypoint = false;
+  try {
+    isEntrypoint = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    isEntrypoint = import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+  if (isEntrypoint) {
+    startStdioServer();
+  }
 }
