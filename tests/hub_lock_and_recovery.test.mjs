@@ -808,6 +808,84 @@ test('T09-3 & T11 (P1-02..P1-07 Phase 1.2.1): Idempotency, PARTIAL, early-finish
       });
       assert.equal(supTurn4.status, 'SUCCEEDED');
       assert.notEqual(supTurn4.runs[0].provider_session_id, supTurn1Uuid, 'Invalidated session UUID MUST NEVER be resumed concurrently');
+      const supTurn4Uuid = supTurn4.runs[0].provider_session_id;
+
+      // Case C (Combined Fault): Independent Supervisor SIGKILL + unverifiedAlive + SQLite session invalidation write FAILURE!
+      // Locks MUST remain quarantined (blocking concurrent reuse with PROVIDER_SESSION_BUSY) until SQLite recovers and invalidates!
+      const supTurn5 = await recoveryAdmin.call('followup_task', {
+        task_id: supTurn4.task_id,
+        prompt: '__SLEEP_MS=25000__ combined unverified + db fail',
+        wait_seconds: 0,
+      });
+      const supRun5 = recoveryHub.db.prepare('SELECT * FROM task_runs WHERE run_id = ?').get(supTurn5.runs[0].run_id);
+      let supMeta5 = null;
+      for (let i = 0; i < 40; i++) {
+        if (existsSync(supRun5.meta_path)) {
+          try {
+            const m = JSON.parse(readFileSync(supRun5.meta_path, 'utf8'));
+            if (m.supervisor_pid > 0 && m.worker_pgid > 0 && m.worker_lstart) {
+              supMeta5 = m;
+              break;
+            }
+          } catch {}
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(supMeta5);
+      try { process.kill(-supMeta5.worker_pgid, 'SIGKILL'); } catch {}
+      writeFileSync(
+        supRun5.meta_path,
+        JSON.stringify({ ...supMeta5, worker_pgid: unrelatedPgid, worker_lstart: 'Mon Jan 1 00:00:00 1999' }) + '\n'
+      );
+      recoveryHub.db.prepare('UPDATE task_runs SET worker_pgid = ? WHERE run_id = ?').run(unrelatedPgid, supRun5.run_id);
+
+      // Inject SQLite write failure specifically on provider_sessions INVALIDATED update!
+      recoveryHub.db.exec(`
+        CREATE TEMP TRIGGER fail_invalidate_session_once
+        BEFORE UPDATE ON provider_sessions
+        WHEN NEW.status = 'INVALIDATED' AND OLD.provider_session_id = '${supTurn4Uuid}'
+        BEGIN
+          SELECT RAISE(ABORT, 'SQLITE_BUSY_SESSION_INVALIDATE');
+        END;
+      `);
+
+      process.kill(supMeta5.supervisor_pid, 'SIGKILL');
+      await new Promise((r) => setTimeout(r, 350));
+
+      // While DB invalidation is failing, locks MUST stay quarantined so concurrent followup CANNOT reuse supTurn4Uuid!
+      assert.equal(recoveryHub.activeProviderSessions.has(`mock:${supTurn4Uuid}`), true, 'lockKey MUST stay quarantined on DB write failure');
+      assert.equal(recoveryHub.activeThreadBotTurns.has(`${supCrashThread.thread_id}::@mock`), true, 'turnKey MUST stay quarantined until DB invalidation commits');
+      await assert.rejects(
+        () =>
+          recoveryAdmin.call('followup_task', {
+            task_id: supTurn4.task_id,
+            prompt: 'attempted concurrent hijack during DB outage',
+            wait_seconds: 1,
+          }),
+        (err) => err.code === 'PROVIDER_SESSION_BUSY',
+        'Concurrent followup MUST be blocked while unverified-PGID session invalidation is pending'
+      );
+
+      // Remove injected DB fault -> poller MUST atomically mark session INVALIDATED + run INTERRUPTED, and next turn gets a fresh UUID!
+      recoveryHub.db.exec('DROP TRIGGER fail_invalidate_session_once;');
+      const supTurn5Settled = await recoveryAdmin.call('get_task', { task_id: supTurn5.task_id, wait_seconds: 5 });
+      assert.equal(supTurn5Settled.status, 'INTERRUPTED');
+      assert.equal(
+        recoveryHub.db.prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?').get(supTurn4Uuid).status,
+        'INVALIDATED'
+      );
+      assert.equal(recoveryHub.activeProviderSessions.has(`mock:${supTurn4Uuid}`), true, 'Old session lockKey remains quarantined');
+
+      const supTurn6 = await recoveryAdmin.call('submit_task', {
+        prompt: 'fresh turn after combined fault recovery',
+        thread_id: supCrashThread.thread_id,
+        mode: 'single',
+        members: ['@mock'],
+        cwd: workspaceDir,
+        wait_seconds: 5,
+      });
+      assert.equal(supTurn6.status, 'SUCCEEDED');
+      assert.notEqual(supTurn6.runs[0].provider_session_id, supTurn4Uuid);
 
       // 7c. P1-02 SQLite transient write-failure fault injection -> pendingFailedRuns auto-retry convergence
       const retryTaskId = 'tsk_sql_retry';

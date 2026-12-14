@@ -1766,26 +1766,51 @@ export class AgentPodHub {
     }
   }
 
-  #applyStartupFailureInDb({ taskId, runId, attemptId, errorMessage }) {
+  #applyStartupFailureInDb({
+    taskId,
+    runId,
+    attemptId,
+    errorMessage,
+    targetStatus = 'FAILED',
+    invalidateThreadId = null,
+    invalidateBotSlug = null,
+    releaseTurnKeyOnCommit = null,
+  }) {
     if (!this.db) return;
     const now = Date.now();
     let parentStatus = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      if (invalidateThreadId && invalidateBotSlug) {
+        this.db
+          .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND bot_slug = ? AND status = 'ACTIVE'")
+          .run(now, invalidateThreadId, invalidateBotSlug);
+      }
       this.db
         .prepare(`
           UPDATE task_runs
-          SET status = 'FAILED', stage = 'failed',
+          SET status = ?, stage = ?,
               error_message = ?,
               updated_at = ?, finished_at = ?
           WHERE run_id = ? AND attempt_id = ? AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED')
         `)
-        .run(errorMessage, now, now, runId, attemptId);
+        .run(
+          targetStatus,
+          targetStatus === 'INTERRUPTED' ? 'interrupted' : 'failed',
+          errorMessage,
+          now,
+          now,
+          runId,
+          attemptId
+        );
       parentStatus = this.#recomputeParentTaskStatusInTx(taskId, now);
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
+    }
+    if (releaseTurnKeyOnCommit) {
+      this.activeThreadBotTurns.delete(releaseTurnKeyOnCommit);
     }
     this.#notifyWaitersIfTerminal(taskId, parentStatus);
   }
@@ -1846,9 +1871,10 @@ export class AgentPodHub {
       sup.on('close', async () => {
         if (settled) return;
         settled = true;
-        let keepSessionLocked = false;
+        // Fail-closed: NEVER release session/turn mutex locks unless finalization cleanly confirms no unverified live worker!
+        let canReleaseSessionLock = false;
+        let canReleaseTurnLock = false;
         try {
-          // Verify/fence worker PGID, commit session binding (or invalidate on incomplete fencing) & terminal status BEFORE releasing locks!
           const res = await this.#finalizeRunFromReceipt({
             taskId,
             runId,
@@ -1857,17 +1883,39 @@ export class AgentPodHub {
             metaPath,
             eventsPath,
             receiptPath,
+            turnKey,
           });
-          if (res?.unverifiedAlive) {
-            keepSessionLocked = true;
+          if (!res?.unverifiedAlive) {
+            canReleaseSessionLock = true;
+            canReleaseTurnLock = true;
+          } else if (res?.sessionInvalidatedInDb) {
+            // Keep lockKey quarantined, but allow a brand-new session on the thread once old session is confirmed INVALIDATED in DB!
+            canReleaseTurnLock = true;
           }
         } catch (finErr) {
-          this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey: null, turnKey: null, runTmpDir: null, error: finErr });
+          // On ANY DB/finalization exception, keep session & turn locks quarantined until pendingFailedRuns converges!
+          const activeRow = (() => {
+            try {
+              return this.db?.prepare('SELECT t.thread_id, tr.bot_slug FROM task_runs tr JOIN tasks t ON t.task_id = tr.task_id WHERE tr.run_id = ?').get(runId);
+            } catch {
+              return null;
+            }
+          })();
+          this.pendingFailedRuns.set(runId, {
+            taskId,
+            runId,
+            attemptId,
+            targetStatus: 'INTERRUPTED',
+            invalidateThreadId: activeRow?.thread_id || null,
+            invalidateBotSlug: activeRow?.bot_slug || bot.slug,
+            releaseTurnKeyOnCommit: turnKey,
+            errorMessage: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 260)}); session invalidated & quarantined.`,
+          });
         } finally {
           this.#releaseRunLocks({
             runId,
-            lockKey: keepSessionLocked ? null : lockKey,
-            turnKey,
+            lockKey: canReleaseSessionLock ? lockKey : null,
+            turnKey: canReleaseTurnLock ? turnKey : null,
             runTmpDir,
           });
         }
@@ -1911,8 +1959,8 @@ export class AgentPodHub {
     }
   }
 
-  async #finalizeRunFromReceipt({ taskId, runId, attemptId, provider, metaPath, eventsPath, receiptPath }) {
-    if (!this.db) return { unverifiedAlive: false };
+  async #finalizeRunFromReceipt({ taskId, runId, attemptId, provider, metaPath, eventsPath, receiptPath, turnKey = null }) {
+    if (!this.db) return { unverifiedAlive: false, sessionInvalidatedInDb: false };
     const current = this.db
       .prepare(`
         SELECT tr.status, tr.supervisor_pid, tr.worker_pgid, tr.bot_slug, t.thread_id
@@ -1922,7 +1970,7 @@ export class AgentPodHub {
       `)
       .get(runId, attemptId);
     if (!current || TERMINAL_RUN_STATES.has(current.status)) {
-      return { unverifiedAlive: false };
+      return { unverifiedAlive: false, sessionInvalidatedInDb: false };
     }
 
     const meta = this.#readRunMeta(metaPath, attemptId);
@@ -1943,6 +1991,7 @@ export class AgentPodHub {
     const pgBefore = verifyWorkerPgidIdentity(pgid, attemptId, workerLstart);
     let fenceRes = { fenced: true, unverifiedAlive: false, reason: null };
     let forcedInterruptReason = null;
+    let sessionInvalidatedInDb = false;
 
     // Fence surviving worker PGID BEFORE committing terminal state or releasing mutex locks!
     if (!verified.validReceipt || !verified.integrityOk || pgBefore.state !== 'DEAD') {
@@ -1955,10 +2004,43 @@ export class AgentPodHub {
       });
 
       if (fenceRes.unverifiedAlive) {
-        this.db
-          .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND bot_slug = ? AND status = 'ACTIVE'")
-          .run(Date.now(), current.thread_id, current.bot_slug);
         forcedInterruptReason = `Supervisor exited abnormally and fencing was incomplete (${fenceRes.reason}); active session invalidated.`;
+        try {
+          // Atomically invalidate ACTIVE session + commit INTERRUPTED in DB; if SQLite throws, queue retry while keeping BOTH locks quarantined!
+          this.db.exec('BEGIN IMMEDIATE;');
+          try {
+            this.db
+              .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND bot_slug = ? AND status = 'ACTIVE'")
+              .run(Date.now(), current.thread_id, current.bot_slug);
+            this.db.exec('COMMIT;');
+            sessionInvalidatedInDb = true;
+          } catch (txErr) {
+            try { this.db.exec('ROLLBACK;'); } catch {}
+            throw txErr;
+          }
+          this.#commitRunTerminalAndParent({
+            taskId,
+            runId,
+            attemptId,
+            verified: { ...verified, validReceipt: null, integrityOk: false },
+            supervisorPid: supPid,
+            workerPgid: pgid,
+            forcedInterruptReason,
+          });
+        } catch (dbErr) {
+          this.pendingFailedRuns.set(runId, {
+            taskId,
+            runId,
+            attemptId,
+            targetStatus: 'INTERRUPTED',
+            invalidateThreadId: current.thread_id,
+            invalidateBotSlug: current.bot_slug,
+            releaseTurnKeyOnCommit: turnKey,
+            errorMessage: forcedInterruptReason,
+          });
+          return { unverifiedAlive: true, sessionInvalidatedInDb: false };
+        }
+        return { unverifiedAlive: true, sessionInvalidatedInDb };
       } else if (!verified.validReceipt) {
         forcedInterruptReason = pgBefore.state !== 'DEAD'
           ? 'Supervisor exited abnormally without valid receipt; verified orphan worker fenced.'
@@ -1980,7 +2062,7 @@ export class AgentPodHub {
       forcedInterruptReason,
     });
 
-    return { unverifiedAlive: fenceRes.unverifiedAlive };
+    return { unverifiedAlive: false, sessionInvalidatedInDb: false };
   }
 
   waitForTask(taskId, maxWaitMs = 45000) {
