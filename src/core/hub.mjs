@@ -1152,6 +1152,9 @@ export class AgentPodHub {
     const opts = this.gitCaptureOptions || {};
     const gitBin = opts.gitBin || DEFAULT_GIT_BIN;
     const totalBudgetMs = Math.max(50, Number(opts.totalBudgetMs) || 3000);
+    if (typeof opts.onCapturePhase === 'function') {
+      await opts.onCapturePhase({ phase: baselineOnly ? 'baseline' : 'post_run', cwd });
+    }
     const statusMaxBuffer = Math.max(256, Number(opts.statusMaxBuffer) || 256 * 1024);
     const diffMaxBuffer = Math.max(256, Number(opts.diffMaxBuffer) || 256 * 1024);
     const statusDisplayByteCap = Math.max(64, Number(opts.statusDisplayByteCap) || 3072);
@@ -5585,10 +5588,14 @@ export class AgentPodHub {
           if (sup?.pid) {
             try { process.kill(sup.pid, 'SIGKILL'); } catch {}
           }
-          this.activeSupervisors.delete(runId);
-          if (runTmpDir && !this.quarantinedRunTmpDirs.has(runTmpDir)) {
-            try { rmSync(runTmpDir, { recursive: true, force: true }); } catch {}
-          }
+          this.#releaseRunLocks({
+            runId,
+            lockKey,
+            turnKey,
+            workspaceWriteLockKey,
+            runTmpDir,
+            preserveRunTmpDir: false,
+          });
           return;
         }
 

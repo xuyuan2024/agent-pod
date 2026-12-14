@@ -566,8 +566,10 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(viewEl.textContent.includes('归因不完整'), true, 'Workbench must warn when attribution_complete=false');
     assert.equal(viewEl.textContent.includes('RW摘要采集状态: timeout'), true, 'Workbench must render timeout capture error');
     assert.equal(viewEl.textContent.includes('工作区无未提交变更'), true, 'Workbench must render clean empty summary');
+    const hasTagDeep = (el, tagName) =>
+      el.tag === tagName || (Array.isArray(el.children) && el.children.some((ch) => hasTagDeep(ch, tagName)));
     assert.equal(viewEl.textContent.includes('<script>alert(1)</script>'), true, 'Workbench must visibly render literal <script> text inside cap window');
-    assert.equal(viewEl.children.some((c) => c.tag === 'script'), false, 'Workbench XSS payload must remain textContent');
+    assert.equal(hasTagDeep(viewEl, 'script'), false, 'Workbench XSS payload must remain textContent across full DOM subtree');
     // Verify Unicode surrogate pairs (🔥) were NOT split when capping code points!
     assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(viewEl.textContent), false, 'Workbench capCodePoints must never split surrogate pairs');
 
@@ -622,7 +624,7 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(tcElements.runs.textContent.includes('[归因已截断]'), true);
     assert.equal(tcElements.runs.textContent.includes('归因不完整'), true);
     assert.equal(tcElements.runs.textContent.includes('<script>alert(1)</script>中文🔥.txt'), true);
-    assert.equal(tcElements.runs.children.some((c) => c.tag === 'script'), false, 'XSS payload must stay textContent, never injected DOM element');
+    assert.equal(hasTagDeep(tcElements.runs, 'script'), false, 'XSS payload must stay textContent across full DOM subtree');
 
     // Case 2: Timeout capture failure rendered clearly (never mislabeled as non-git!)
     tcListeners[0]({
@@ -876,19 +878,36 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       assert.equal(doneUnreadable.workspace_changes?.capture_status, 'ok');
       assert.equal(doneUnreadable.workspace_changes?.unreadable_entries_count >= 1, true, 'Unreadable file MUST increment unreadable_entries_count');
       assert.equal(doneUnreadable.workspace_changes?.attribution_complete, false, 'Unreadable file MUST degrade attribution_complete to false');
+      chmodSync(unreadableFile, 0o600);
+      rmSync(unreadableFile, { force: true });
+
+      // Case 4: Large (>256 KiB) file MUST set sampled_large_entries_count >= 1 AND attribution_complete = false!
+      const largeFile = join(subPkgDir, 'large_300k.bin');
+      writeFileSync(largeFile, Buffer.alloc(300 * 1024, 0x41));
+      const doneLarge = await admSub.call('submit_task', {
+        prompt: 'noop with >256KiB file',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: subPkgDir,
+        wait_seconds: 15,
+      });
+      assert.equal(doneLarge.workspace_changes?.capture_status, 'ok');
+      assert.equal(doneLarge.workspace_changes?.sampled_large_entries_count >= 1, true, '>256KiB file MUST increment sampled_large_entries_count');
+      assert.equal(doneLarge.workspace_changes?.attribution_complete, false, 'Sampled >256KiB file MUST degrade attribution_complete to false');
     } finally {
       try { chmodSync(unreadableFile, 0o600); } catch {}
       await hubSub.stop();
     }
 
-    // 2c. P1-R01: Deterministic 3-way cancel/close/baseline-window serialization verification!
-    const realGitBin = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
-      ? '/Library/Developer/CommandLineTools/usr/bin/git'
-      : '/usr/bin/git';
-    const delayedGitScript = join(baseDir, 'delayed_git.sh');
-    writeFileSync(delayedGitScript, `#!/bin/sh\n/bin/sleep 0.25\nexec "${realGitBin}" "$@"\n`, { mode: 0o755 });
-    chmodSync(delayedGitScript, 0o755);
-
+    // 2c. P1-R01 (Phase 3.2.4): Truly deterministic barrier-synchronized 3-way cancel/close/baseline-window verification
+    //     on a RESUMED fixed session actively holding ALL 3 lock maps (write, provider session, thread turn)!
+    const makeDeferred = () => {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    let capturePhaseHandler = null;
     const raceData = join(baseDir, 'race_data');
     const raceWork = join(baseDir, 'race_work');
     mkdirSync(raceWork, { recursive: true });
@@ -896,87 +915,158 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
     const hubRace = new AgentPodHub({
       dataDir: raceData,
       enableTestMock: true,
-      gitCaptureOptions: { gitBin: delayedGitScript, totalBudgetMs: 4000 },
+      gitCaptureOptions: {
+        onCapturePhase: async (info) => {
+          if (capturePhaseHandler) await capturePhaseHandler(info);
+        },
+      },
     });
     await hubRace.start();
     try {
       const admRace = new HubRpcClient({ dataDir: raceData, role: 'admin' });
+      const assertAllRaceResourcesZero = (label) => {
+        assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0, `${label}: activeWorkspaceWriteLocks must be 0`);
+        assert.equal(hubRace.activeProviderSessions.size, 0, `${label}: activeProviderSessions must be 0`);
+        assert.equal(hubRace.activeThreadBotTurns.size, 0, `${label}: activeThreadBotTurns must be 0`);
+        assert.equal(hubRace.pendingRunReservations.size, 0, `${label}: pendingRunReservations must be 0`);
+        assert.equal(hubRace.activeSupervisors.size, 0, `${label}: activeSupervisors must be 0`);
+        assert.equal(hubRace.runFinalizerChains.size, 0, `${label}: runFinalizerChains must be 0`);
+      };
 
-      // Deterministic Case A: Cancel DURING async pre-run baseline capture (run is still SPAWNING!) -> MUST cancel & NEVER spawn supervisor!
-      const baseCancelSub = await admRace.call('submit_task', {
-        prompt: '__MOCK_WRITE_FILE=never_written.txt__ cancel during baseline',
+      // Seed a fixed persistent session UUID on @mock_rw so Cases A/B/C ALL resume & acquire `activeProviderSessions`!
+      const seedFixed = await admRace.call('submit_task', {
+        prompt: 'seed fixed session for deterministic race tests',
         members: ['@mock_rw'],
         mode: 'single',
-        write_policy: 'workspace_write',
         cwd: raceWork,
+        wait_seconds: 15,
+      });
+      assert.equal(seedFixed.status, 'SUCCEEDED');
+      const seededSessionUuid = seedFixed.runs[0].provider_session_id;
+      assert.ok(seededSessionUuid);
+      assertAllRaceResourcesZero('after_seed');
+
+      // Deterministic Case A: Cancel WHILE paused at pre-run baseline barrier (run strictly SPAWNING, holding all 3 lock maps!)
+      const baseEntered = makeDeferred();
+      const baseRelease = makeDeferred();
+      capturePhaseHandler = async ({ phase }) => {
+        if (phase === 'baseline') {
+          baseEntered.resolve();
+          await baseRelease.promise;
+        }
+      };
+      const baseCancelSub = await admRace.call('followup_task', {
+        task_id: seedFixed.task_id,
+        prompt: '__MOCK_WRITE_FILE=never_written.txt__ cancel during baseline',
+        write_policy: 'workspace_write',
         wait_seconds: 0,
       });
-      await new Promise((r) => setTimeout(r, 60)); // Inside 250ms rev-parse baseline sleep!
-      const baseCancelled = await admRace.call('cancel_task', { task_id: baseCancelSub.task_id });
-      assert.equal(baseCancelled.status, 'CANCELLED', 'Cancel during async baseline MUST deterministically return CANCELLED');
-      // Wait past baseline completion to verify late launch aborts and NEVER spawns or writes!
-      await new Promise((r) => setTimeout(r, 700));
-      const baseRunRow = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(baseCancelSub.task_id);
-      assert.equal(baseRunRow.status, 'CANCELLED');
-      assert.equal(baseRunRow.supervisor_pid, null, 'Cancelled-during-baseline run MUST NEVER spawn a supervisor!');
-      assert.equal(existsSync(join(raceWork, 'never_written.txt')), false);
-      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0);
-      assert.equal(hubRace.pendingRunReservations.size, 0);
-      assert.equal(hubRace.activeSupervisors.size, 0);
-      assert.equal(hubRace.activeThreadBotTurns.size, 0);
-      assert.equal(hubRace.runFinalizerChains.size, 0);
+      await baseEntered.promise; // Synchronized barrier: baseline capture is DEFINITELY in progress!
+      const baseRunPre = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(baseCancelSub.task_id);
+      assert.equal(baseRunPre.status, 'SPAWNING', 'Case A precondition: run MUST be SPAWNING during baseline barrier');
+      assert.equal(baseRunPre.supervisor_pid, null);
+      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 1, 'Case A precondition: workspace write lock held');
+      assert.equal(hubRace.activeProviderSessions.size, 1, 'Case A precondition: provider session lock held');
+      assert.equal(hubRace.activeThreadBotTurns.size, 1, 'Case A precondition: thread turn lock held');
+      assert.equal(hubRace.pendingRunReservations.size, 1, 'Case A precondition: pendingRunReservation registered');
 
-      // Deterministic Case B: Cancel WINS over active RUNNING worker!
-      const cancelWinSub = await admRace.call('submit_task', {
-        prompt: '__SLEEP_MOCK_RW_MS=2500__ cancel wins running',
-        members: ['@mock_rw'],
-        mode: 'single',
+      // Cancel while baseline barrier is STILL held (post-cancel git capture proceeds without blocking!)
+      const baseCancelled = await admRace.call('cancel_task', { task_id: baseCancelSub.task_id });
+      assert.equal(baseCancelled.status, 'CANCELLED', 'Case A: cancel during baseline MUST return CANCELLED');
+      assert.equal(baseCancelled.workspace_changes?.capture_status, 'ok');
+
+      // Now release baseline barrier so late #launchSupervisorForRun executes its serialized SPAWNING check and aborts!
+      capturePhaseHandler = null;
+      baseRelease.resolve();
+      // Wait deterministically for late #launchSupervisorForRun to drain through the finalizer lock
+      await new Promise((r) => setTimeout(r, 120));
+      const baseRunPost = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(baseCancelSub.task_id);
+      assert.equal(baseRunPost.status, 'CANCELLED');
+      assert.equal(baseRunPost.supervisor_pid, null, 'Case A: late launch after baseline MUST abort without spawning supervisor');
+      assert.equal(existsSync(join(raceWork, 'never_written.txt')), false);
+      assertAllRaceResourcesZero('case_A');
+
+      // Deterministic Case B: Cancel WINS over active RUNNING resumed worker holding all 3 lock maps!
+      const cancelWinSub = await admRace.call('followup_task', {
+        task_id: seedFixed.task_id,
+        prompt: '__SLEEP_MOCK_RW_MS=3000__ cancel wins running',
         write_policy: 'workspace_write',
-        cwd: raceWork,
         wait_seconds: 0,
       });
       const waitRunDeadline = Date.now() + 3000;
+      let runRowB = null;
       while (Date.now() < waitRunDeadline) {
-        const rr = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(cancelWinSub.task_id);
-        if (rr?.status === 'RUNNING' && rr.supervisor_pid) break;
-        await new Promise((r) => setTimeout(r, 40));
+        runRowB = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(cancelWinSub.task_id);
+        if (runRowB?.status === 'RUNNING' && runRowB.supervisor_pid) break;
+        await new Promise((r) => setTimeout(r, 25));
       }
-      const cancelWinRes = await admRace.call('cancel_task', { task_id: cancelWinSub.task_id });
-      assert.equal(cancelWinRes.status, 'CANCELLED', 'Cancel over active running worker MUST deterministically win as CANCELLED');
-      assert.equal(cancelWinRes.workspace_changes?.capture_status, 'ok');
-      await new Promise((r) => setTimeout(r, 150));
-      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0);
-      assert.equal(hubRace.activeSupervisors.size, 0);
-      assert.equal(hubRace.activeThreadBotTurns.size, 0);
-      assert.equal(hubRace.runFinalizerChains.size, 0);
+      assert.equal(runRowB?.status, 'RUNNING', 'Case B precondition: run MUST strictly reach RUNNING before cancel');
+      assert.ok(runRowB?.supervisor_pid, 'Case B precondition: supervisor_pid MUST be recorded before cancel');
+      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 1, 'Case B precondition: workspace write lock held');
+      assert.equal(hubRace.activeProviderSessions.size, 1, 'Case B precondition: provider session lock held');
+      assert.equal(hubRace.activeThreadBotTurns.size, 1, 'Case B precondition: thread turn lock held');
 
-      // Deterministic Case C: Close WINS while concurrent cancel_task arrives mid-finalization (blocked on #withRunFinalizerLock during 3x250ms post-run git capture)!
-      const closeWinSub = await admRace.call('submit_task', {
+      const cancelWinRes = await admRace.call('cancel_task', { task_id: cancelWinSub.task_id });
+      assert.equal(cancelWinRes.status, 'CANCELLED', 'Case B: cancel over RUNNING worker MUST return CANCELLED');
+      assert.equal(cancelWinRes.workspace_changes?.capture_status, 'ok');
+      await new Promise((r) => setTimeout(r, 120));
+      assertAllRaceResourcesZero('case_B');
+
+      // Deterministic Case C: Close WINS while concurrent cancel_task ACTUALLY arrives before task is terminal & blocks on #withRunFinalizerLock!
+      const postEntered = makeDeferred();
+      const postRelease = makeDeferred();
+      capturePhaseHandler = async ({ phase }) => {
+        if (phase === 'post_run') {
+          postEntered.resolve();
+          await postRelease.promise;
+        }
+      };
+      const closeWinSub = await admRace.call('followup_task', {
+        task_id: seedFixed.task_id,
         prompt: '__SLEEP_MOCK_RW_MS=40__ __MOCK_WRITE_FILE=close_wins_file.txt__ close wins over cancel',
-        members: ['@mock_rw'],
-        mode: 'single',
         write_policy: 'workspace_write',
-        cwd: raceWork,
         wait_seconds: 0,
       });
-      // Wait until worker finishes & writes close_wins_file.txt (so sup.on('close') holds #withRunFinalizerLock during 750ms post-run git capture!)
-      const waitFileDeadline = Date.now() + 3000;
-      while (!existsSync(join(raceWork, 'close_wins_file.txt')) && Date.now() < waitFileDeadline) {
-        await new Promise((r) => setTimeout(r, 30));
+      const closeWinRunId = closeWinSub.runs[0].run_id;
+      await postEntered.promise; // Synchronized barrier: sup.on('close') is DEFINITELY holding #withRunFinalizerLock!
+      // Prove task is NOT terminal yet & close holds all 3 locks + finalizer lock!
+      assert.equal(hubRace.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(closeWinSub.task_id).status, 'RUNNING', 'Case C precondition: task MUST still be RUNNING while close is at post_run barrier');
+      assert.equal(hubRace.runFinalizerChains.has(closeWinRunId), true, 'Case C precondition: close MUST hold runFinalizerChains');
+      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 1, 'Case C precondition: workspace write lock still held');
+      assert.equal(hubRace.activeProviderSessions.size, 1, 'Case C precondition: provider session lock still held');
+
+      // Fire cancel_task NOW while close is paused inside #withRunFinalizerLock!
+      let cancelSettledEarly = false;
+      const cancelPromise = admRace.call('cancel_task', { task_id: closeWinSub.task_id }).then((r) => {
+        cancelSettledEarly = true;
+        return r;
+      });
+      // Wait deterministically until #performTaskCancellation writes its pre-lock cancel intent to SQLite!
+      const intentDeadline = Date.now() + 2500;
+      let sawCancelIntent = false;
+      while (Date.now() < intentDeadline) {
+        const tRow = hubRace.db.prepare('SELECT status, error_message FROM tasks WHERE task_id = ?').get(closeWinSub.task_id);
+        if (tRow?.status === 'RUNNING' && tRow?.error_message === 'Cancelled by user or controller') {
+          sawCancelIntent = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
       }
-      await new Promise((r) => setTimeout(r, 120)); // sup.on('close') is now inside #withRunFinalizerLock running delayed git capture!
-      const closeWinRes = await admRace.call('cancel_task', { task_id: closeWinSub.task_id });
-      assert.equal(closeWinRes.status, 'SUCCEEDED', 'Close holding finalizer lock MUST deterministically win as SUCCEEDED over late cancel_task!');
-      assert.equal(closeWinRes.error_message, null, 'Winning SUCCEEDED close MUST clear any pre-cancel error_message!');
+      assert.equal(sawCancelIntent, true, 'Case C proof: cancel_task MUST enter while task is RUNNING and write pre-lock cancel intent');
+      assert.equal(cancelSettledEarly, false, 'Case C proof: cancel_task MUST stay blocked waiting on close finalizer lock!');
+
+      // Release close's post_run barrier: close commits SUCCEEDED (clearing error_message!) & summary -> unblocked cancel_task no-ops!
+      capturePhaseHandler = null;
+      postRelease.resolve();
+      const closeWinRes = await cancelPromise;
+      assert.equal(closeWinRes.status, 'SUCCEEDED', 'Case C: winning close MUST settle SUCCEEDED over blocked cancel_task');
+      assert.equal(closeWinRes.error_message, null, 'Case C: winning SUCCEEDED close MUST clear pre-lock cancel error_message');
       assert.equal(closeWinRes.workspace_changes?.capture_status, 'ok');
-      assert.equal(closeWinRes.workspace_changes?.changed_paths_since_baseline.includes('close_wins_file.txt'), true, 'Winning close summary MUST not be overwritten by late cancel_task');
-      await new Promise((r) => setTimeout(r, 150));
-      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0);
-      assert.equal(hubRace.activeSupervisors.size, 0);
-      assert.equal(hubRace.activeThreadBotTurns.size, 0);
-      assert.equal(hubRace.pendingRunReservations.size, 0);
-      assert.equal(hubRace.runFinalizerChains.size, 0);
+      assert.equal(closeWinRes.workspace_changes?.changed_paths_since_baseline.includes('close_wins_file.txt'), true, 'Case C: winning close summary MUST not be overwritten by blocked cancel_task');
+      await new Promise((r) => setTimeout(r, 120));
+      assertAllRaceResourcesZero('case_C');
     } finally {
+      capturePhaseHandler = null;
       await hubRace.stop();
     }
 
