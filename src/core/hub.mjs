@@ -5424,6 +5424,7 @@ export class AgentPodHub {
 
     // Phase 3.2.3 (P1-R01): Serialize launch authorization with cancel & close through `#withRunFinalizerLock`!
     // If the run was already cancelled (e.g. during async pre-run baseline capture), NEVER spawn a supervisor!
+    let abortedStatus = null;
     await this.#withRunFinalizerLock(runId, async () => {
       if (!this.db) return;
       const preCheck = this.db
@@ -5431,6 +5432,7 @@ export class AgentPodHub {
         .get(runId, attemptId);
       if (!preCheck || preCheck.status !== 'SPAWNING') {
         this.pendingRunReservations.delete(runId);
+        abortedStatus = preCheck?.status || 'MISSING';
         return;
       }
 
@@ -5628,6 +5630,9 @@ export class AgentPodHub {
         }
       }
     });
+    if (abortedStatus !== null && typeof this.gitCaptureOptions?.onLaunchAborted === 'function') {
+      try { this.gitCaptureOptions.onLaunchAborted({ taskId, runId, attemptId, status: abortedStatus }); } catch {}
+    }
   }
 
   async #finalizeRunFromReceipt({

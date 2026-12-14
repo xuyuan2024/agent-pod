@@ -625,6 +625,7 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(tcElements.runs.textContent.includes('归因不完整'), true);
     assert.equal(tcElements.runs.textContent.includes('<script>alert(1)</script>中文🔥.txt'), true);
     assert.equal(hasTagDeep(tcElements.runs, 'script'), false, 'XSS payload must stay textContent across full DOM subtree');
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(tcElements.runs.textContent), false, 'Task Card must never contain unpaired Unicode surrogates');
 
     // Case 2: Timeout capture failure rendered clearly (never mislabeled as non-git!)
     tcListeners[0]({
@@ -679,19 +680,27 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
     await hubTmpFail.start();
     try {
       const adminTf = new HubRpcClient({ dataDir: tmpFailData, role: 'admin' });
-      const failedRw = await adminTf.call('submit_task', {
-        prompt: '__MOCK_WRITE_FILE=x.txt__ fail tmp alloc',
+      // Seed a fixed session first so the rwTmpRoot failure exercises releasing write, provider session, AND turn locks!
+      const seedTf = await adminTf.call('submit_task', {
+        prompt: 'seed ro session before rwTmpRoot failure',
         members: ['@mock_rw'],
         mode: 'single',
-        write_policy: 'workspace_write',
         cwd: tmpFailWork,
+        wait_seconds: 10,
+      });
+      assert.equal(seedTf.status, 'SUCCEEDED');
+      assert.ok(seedTf.runs[0].provider_session_id);
+      const failedRw = await adminTf.call('followup_task', {
+        task_id: seedTf.task_id,
+        prompt: '__MOCK_WRITE_FILE=x.txt__ fail tmp alloc',
+        write_policy: 'workspace_write',
         wait_seconds: 10,
       });
       assert.equal(failedRw.status, 'FAILED', 'rwTmpRoot allocation failure MUST converge to FAILED');
       assert.match(failedRw.runs[0].error_message || '', /Supervisor startup error/);
       assert.equal(hubTmpFail.activeWorkspaceWriteLocks.size, 0, 'Workspace write lock MUST be released on rwTmpRoot failure');
-      assert.equal(hubTmpFail.activeProviderSessions.size, 0, 'Provider session locks MUST be released on rwTmpRoot failure');
-      assert.equal(hubTmpFail.activeThreadBotTurns.size, 0, 'Thread turn locks MUST be released on rwTmpRoot failure');
+      assert.equal(hubTmpFail.activeProviderSessions.size, 0, 'Provider session lock MUST be released on rwTmpRoot failure');
+      assert.equal(hubTmpFail.activeThreadBotTurns.size, 0, 'Thread turn lock MUST be released on rwTmpRoot failure');
       // Subsequent readonly task MUST succeed cleanly!
       const afterFailRo = await adminTf.call('submit_task', {
         prompt: 'ro after tmp fail',
@@ -908,6 +917,7 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       return { promise, resolve };
     };
     let capturePhaseHandler = null;
+    let launchAbortedHandler = null;
     const raceData = join(baseDir, 'race_data');
     const raceWork = join(baseDir, 'race_work');
     mkdirSync(raceWork, { recursive: true });
@@ -918,6 +928,9 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       gitCaptureOptions: {
         onCapturePhase: async (info) => {
           if (capturePhaseHandler) await capturePhaseHandler(info);
+        },
+        onLaunchAborted: (info) => {
+          if (launchAbortedHandler) launchAbortedHandler(info);
         },
       },
     });
@@ -949,12 +962,14 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       // Deterministic Case A: Cancel WHILE paused at pre-run baseline barrier (run strictly SPAWNING, holding all 3 lock maps!)
       const baseEntered = makeDeferred();
       const baseRelease = makeDeferred();
+      const launchAborted = makeDeferred();
       capturePhaseHandler = async ({ phase }) => {
         if (phase === 'baseline') {
           baseEntered.resolve();
           await baseRelease.promise;
         }
       };
+      launchAbortedHandler = (info) => launchAborted.resolve(info);
       const baseCancelSub = await admRace.call('followup_task', {
         task_id: seedFixed.task_id,
         prompt: '__MOCK_WRITE_FILE=never_written.txt__ cancel during baseline',
@@ -975,11 +990,16 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       assert.equal(baseCancelled.status, 'CANCELLED', 'Case A: cancel during baseline MUST return CANCELLED');
       assert.equal(baseCancelled.workspace_changes?.capture_status, 'ok');
 
-      // Now release baseline barrier so late #launchSupervisorForRun executes its serialized SPAWNING check and aborts!
+      // Release baseline barrier and deterministically AWAIT the late #launchSupervisorForRun abort completion signal!
       capturePhaseHandler = null;
       baseRelease.resolve();
-      // Wait deterministically for late #launchSupervisorForRun to drain through the finalizer lock
-      await new Promise((r) => setTimeout(r, 120));
+      const abortedInfo = await Promise.race([
+        launchAborted.promise,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Timed out waiting for late launch abort signal')), 5000)),
+      ]);
+      launchAbortedHandler = null;
+      assert.equal(abortedInfo.runId, baseCancelSub.runs[0].run_id, 'Case A: exact cancelled run MUST observe late launch abort');
+      assert.equal(abortedInfo.status, 'CANCELLED', 'Case A: late launch MUST see CANCELLED status inside finalizer lock');
       const baseRunPost = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(baseCancelSub.task_id);
       assert.equal(baseRunPost.status, 'CANCELLED');
       assert.equal(baseRunPost.supervisor_pid, null, 'Case A: late launch after baseline MUST abort without spawning supervisor');
@@ -1034,6 +1054,7 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       assert.equal(hubRace.runFinalizerChains.has(closeWinRunId), true, 'Case C precondition: close MUST hold runFinalizerChains');
       assert.equal(hubRace.activeWorkspaceWriteLocks.size, 1, 'Case C precondition: workspace write lock still held');
       assert.equal(hubRace.activeProviderSessions.size, 1, 'Case C precondition: provider session lock still held');
+      assert.equal(hubRace.activeThreadBotTurns.size, 1, 'Case C precondition: thread turn lock still held');
 
       // Fire cancel_task NOW while close is paused inside #withRunFinalizerLock!
       let cancelSettledEarly = false;
@@ -1067,6 +1088,7 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       assertAllRaceResourcesZero('case_C');
     } finally {
       capturePhaseHandler = null;
+      launchAbortedHandler = null;
       await hubRace.stop();
     }
 
