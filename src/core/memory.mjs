@@ -449,14 +449,16 @@ export function extractAllowedUserSections(dataPaths, allowedSections = [], gran
 }
 
 /**
- * Fence-aware `MEMORY.md` parser (P2-02):
- * - Ignores `## ` headings inside fenced code blocks (``` / ~~~).
- * - Rejects duplicate or indented `## Learned Facts` headings (`MALFORMED_MEMORY_STRUCTURE`).
- * - Slices `protectedPrefix` and `trailingAfterLearned` directly from original string bytes so
- *   `## User Notes` and any trailing human sections remain BYTE-FOR-BYTE IDENTICAL!
+ * Single-pass fence-aware `MEMORY.md` parser (F-04 / P2-02):
+ * - Tracks Markdown fenced code blocks (``` / ~~~) continuously across BOTH headings AND learned-fact lines!
+ * - Fake `- [fact:...]` or `## Learned Facts` lines inside fenced code blocks stay verbatim `{ kind: 'raw' }`
+ *   in their exact original positions and NEVER get parsed, deleted, or moved outside the code fence!
+ * - Rejects duplicate or indented `## Learned Facts` headings outside fences (`MALFORMED_MEMORY_STRUCTURE`).
+ * - Slices `protectedPrefix` and `trailingAfterLearned` directly from original bytes (`## User Notes` byte-for-byte!).
  */
 export function parseMemoryMarkdown(content) {
   const text = String(content || '');
+  const linesMeta = [];
   const headings = [];
   let activeFence = null;
   let pos = 0;
@@ -467,8 +469,12 @@ export function parseMemoryMarkdown(content) {
     const rawLine = text.slice(pos, lineEnd);
     const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
 
+    const wasInFence = activeFence !== null;
     const nextFence = updateFenceState(lineNoCr, activeFence);
-    if (activeFence === null && nextFence === null) {
+    const isFenceBoundary = (!wasInFence && nextFence !== null) || (wasInFence && nextFence === null);
+    const inFenceOrBoundary = wasInFence || isFenceBoundary;
+
+    if (!inFenceOrBoundary) {
       if (/^[ \t]+##\s+Learned Facts\s*$/i.test(lineNoCr)) {
         throw Object.assign(
           new Error('MALFORMED_MEMORY_STRUCTURE: ambiguous indented ## Learned Facts heading'),
@@ -482,9 +488,16 @@ export function parseMemoryMarkdown(content) {
           rawLine: lineNoCr,
           start: pos,
           afterLine: nl === -1 ? text.length : nl + 1,
+          lineIndex: linesMeta.length,
         });
       }
     }
+
+    linesMeta.push({
+      text: lineNoCr,
+      start: pos,
+      inFenceOrBoundary,
+    });
     activeFence = nextFence;
 
     if (nl === -1) break;
@@ -505,7 +518,9 @@ export function parseMemoryMarkdown(content) {
       hasLearnedHeader: false,
       protectedPrefix: cleanPrefix,
       learnedHeader: '## Learned Facts',
-      learnedCommentLines: ['<!-- Managed append/forget entries with provenance and revision snapshots. -->'],
+      learnedTokens: [
+        { kind: 'raw', line: '<!-- Managed append/forget entries with provenance and revision snapshots. -->' },
+      ],
       facts: [],
       trailingAfterLearned: '',
     };
@@ -516,54 +531,90 @@ export function parseMemoryMarkdown(content) {
   const nextHeading = lhIdx + 1 < headings.length ? headings[lhIdx + 1] : null;
 
   const protectedPrefix = text.slice(0, lh.start);
-  const learnedBody = nextHeading
-    ? text.slice(lh.afterLine, nextHeading.start)
-    : text.slice(lh.afterLine);
   const trailingAfterLearned = nextHeading ? text.slice(nextHeading.start) : '';
+  const bodyStartIdx = lh.lineIndex + 1;
+  const bodyEndIdx = nextHeading ? nextHeading.lineIndex : linesMeta.length;
 
-  const learnedCommentLines = [];
+  const learnedTokens = [];
   const facts = [];
-  for (const rawLine of learnedBody.split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    const m = line.match(FACT_LINE_RE);
-    if (m) {
-      facts.push({
-        fact_id: m[1],
-        meta: m[2].trim(),
-        text: m[3].trim(),
-        rawLine: line,
-      });
-    } else if (line.trim().startsWith('<!--')) {
-      learnedCommentLines.push(line);
-    } else if (line.trim().length > 0) {
-      learnedCommentLines.push(line);
+  for (let i = bodyStartIdx; i < bodyEndIdx; i++) {
+    const entry = linesMeta[i];
+    // Trim trailing synthetic empty line caused by final '\n' when at EOF
+    if (i === bodyEndIdx - 1 && !nextHeading && entry.text === '' && text.endsWith('\n')) {
+      continue;
     }
+    if (!entry.inFenceOrBoundary) {
+      const m = entry.text.match(FACT_LINE_RE);
+      if (m) {
+        const factObj = {
+          fact_id: m[1],
+          meta: m[2].trim(),
+          text: m[3].trim(),
+          rawLine: entry.text,
+        };
+        facts.push(factObj);
+        learnedTokens.push({ kind: 'fact', fact: factObj });
+        continue;
+      }
+    }
+    learnedTokens.push({ kind: 'raw', line: entry.text });
   }
 
   return {
     hasLearnedHeader: true,
     protectedPrefix,
     learnedHeader: lh.rawLine,
-    learnedCommentLines,
+    learnedTokens,
     facts,
     trailingAfterLearned,
   };
 }
 
+function formatFactLine(f) {
+  return `- [fact:${f.fact_id} | ${f.meta}] ${f.text}`;
+}
+
+/**
+ * Reconstructs `## Learned Facts` while keeping ALL raw non-fact lines (comments, blank lines,
+ * and Markdown fenced code blocks with fake `- [fact:...]` inside) in their EXACT original order!
+ */
 function reconstructMemoryMarkdown(parsed, nextFacts) {
   const prefix = parsed.hasLearnedHeader
     ? parsed.protectedPrefix
     : (parsed.protectedPrefix ? `${parsed.protectedPrefix}\n` : '');
+
+  const nextById = new Map(nextFacts.map((f) => [f.fact_id, f]));
+  const emittedIds = new Set();
   const bodyLines = [parsed.learnedHeader];
-  for (const c of parsed.learnedCommentLines) {
-    bodyLines.push(c);
+
+  for (const tok of parsed.learnedTokens) {
+    if (tok.kind === 'raw') {
+      bodyLines.push(tok.line);
+    } else if (tok.kind === 'fact') {
+      const kept = nextById.get(tok.fact.fact_id);
+      if (kept && !emittedIds.has(kept.fact_id)) {
+        bodyLines.push(formatFactLine(kept));
+        emittedIds.add(kept.fact_id);
+      }
+    }
   }
-  for (const f of nextFacts) {
-    bodyLines.push(`- [fact:${f.fact_id} | ${f.meta}] ${f.text}`);
+
+  // Append newly added or restored facts cleanly before any trailing blank lines preceding trailingAfterLearned
+  const remaining = nextFacts.filter((f) => !emittedIds.has(f.fact_id));
+  if (remaining.length > 0) {
+    let insertAt = bodyLines.length;
+    if (parsed.trailingAfterLearned) {
+      while (insertAt > 1 && bodyLines[insertAt - 1] === '') {
+        insertAt -= 1;
+      }
+    }
+    const newLines = remaining.map(formatFactLine);
+    bodyLines.splice(insertAt, 0, ...newLines);
   }
+
   let learnedSection = bodyLines.join('\n') + '\n';
   if (parsed.trailingAfterLearned) {
-    learnedSection += '\n' + parsed.trailingAfterLearned;
+    learnedSection += parsed.trailingAfterLearned;
   }
   return prefix + learnedSection;
 }

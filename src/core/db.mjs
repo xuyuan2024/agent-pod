@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -19,48 +20,62 @@ function hasTable(db, tableName) {
   );
 }
 
+function readAndValidateSchemaVersion(db) {
+  if (!hasTable(db, 'schema_meta')) return 0;
+  const prevRow = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
+  if (!prevRow) return 0;
+  const parsed = Number(prevRow.value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw Object.assign(
+      new Error(`CORRUPT_SCHEMA_VERSION: invalid schema_version "${prevRow.value}"`),
+      { code: 'UNSUPPORTED_FUTURE_SCHEMA_VERSION' }
+    );
+  }
+  if (parsed > SCHEMA_VERSION) {
+    throw Object.assign(
+      new Error(
+        `UNSUPPORTED_FUTURE_SCHEMA_VERSION: database schema_version=${parsed} is newer than supported SCHEMA_VERSION=${SCHEMA_VERSION}`
+      ),
+      { code: 'UNSUPPORTED_FUTURE_SCHEMA_VERSION' }
+    );
+  }
+  return parsed;
+}
+
 export function openStateDb(dbPath) {
+  // F-05 / P2-05: True zero-write future schema pre-check in read-only mode BEFORE opening RW or setting WAL!
+  if (dbPath && dbPath !== ':memory:' && existsSync(dbPath)) {
+    const roDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      readAndValidateSchemaVersion(roDb);
+    } finally {
+      try { roDb.close(); } catch {}
+    }
+  }
+
   const db = new DatabaseSync(dbPath);
+  let prevVersion = 0;
+  try {
+    // Also validate before PRAGMA journal_mode = WAL for :memory: or freshly opened handles
+    prevVersion = readAndValidateSchemaVersion(db);
+  } catch (err) {
+    try { db.close(); } catch {}
+    throw err;
+  }
+
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
-  `);
 
-  // P2-05: Fail-closed future schema version check BEFORE executing ANY DDL!
-  let prevVersion = 0;
-  if (hasTable(db, 'schema_meta')) {
-    const prevRow = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
-    if (prevRow) {
-      const parsed = Number(prevRow.value);
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        db.close();
-        throw Object.assign(
-          new Error(`CORRUPT_SCHEMA_VERSION: invalid schema_version "${prevRow.value}"`),
-          { code: 'UNSUPPORTED_FUTURE_SCHEMA_VERSION' }
-        );
-      }
-      if (parsed > SCHEMA_VERSION) {
-        db.close();
-        throw Object.assign(
-          new Error(
-            `UNSUPPORTED_FUTURE_SCHEMA_VERSION: database schema_version=${parsed} is newer than supported SCHEMA_VERSION=${SCHEMA_VERSION}`
-          ),
-          { code: 'UNSUPPORTED_FUTURE_SCHEMA_VERSION' }
-        );
-      }
-      prevVersion = parsed;
-    }
-  }
-
-  db.exec(`
     CREATE TABLE IF NOT EXISTS schema_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
 
-    -- 0. Persistent Bots with immutable bot_id, mutable slug, admin-only USER.md grant ceiling, and explicit public_summary
+    -- 0. Persistent Bots with immutable bot_id, mutable slug, admin-only USER.md grant ceiling,
+    --    explicit public_summary, and monotonic session_generation for in-flight run coordination (F-02)
     CREATE TABLE IF NOT EXISTS bots (
       bot_id TEXT PRIMARY KEY,
       slug TEXT NOT NULL UNIQUE,
@@ -75,6 +90,7 @@ export function openStateDb(dbPath) {
       public_summary_markdown TEXT NOT NULL DEFAULT '',
       allow_cross_bot_ask INTEGER NOT NULL DEFAULT 1,
       revision INTEGER NOT NULL DEFAULT 1,
+      session_generation INTEGER NOT NULL DEFAULT 1,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -154,12 +170,13 @@ export function openStateDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_tasks_thread ON tasks(thread_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC);
 
-    -- 4. Per-member / per-round execution attempts
+    -- 4. Per-member / per-round execution attempts (recording bot_session_generation at launch)
     CREATE TABLE IF NOT EXISTS task_runs (
       run_id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
       round_num INTEGER NOT NULL DEFAULT 1,
       bot_id TEXT,
+      bot_session_generation INTEGER,
       bot_slug TEXT NOT NULL,
       provider TEXT NOT NULL,
       attempt_id TEXT NOT NULL,
@@ -326,6 +343,9 @@ function runMigrations(db, prevVersion) {
     if (!botCols.has('public_summary_markdown')) {
       db.exec("ALTER TABLE bots ADD COLUMN public_summary_markdown TEXT NOT NULL DEFAULT '';");
     }
+    if (!botCols.has('session_generation')) {
+      db.exec('ALTER TABLE bots ADD COLUMN session_generation INTEGER NOT NULL DEFAULT 1;');
+    }
 
     const threadCols = getColumnNames(db, 'threads');
     if (!threadCols.has('owner_conversation_id')) {
@@ -361,6 +381,9 @@ function runMigrations(db, prevVersion) {
     if (!runCols.has('bot_id')) {
       db.exec('ALTER TABLE task_runs ADD COLUMN bot_id TEXT;');
     }
+    if (!runCols.has('bot_session_generation')) {
+      db.exec('ALTER TABLE task_runs ADD COLUMN bot_session_generation INTEGER;');
+    }
 
     const inboxCols = getColumnNames(db, 'bot_inbox');
     if (!inboxCols.has('owner_conversation_id')) {
@@ -392,7 +415,7 @@ function runMigrations(db, prevVersion) {
 
     if (needsTasksTableRebuild) {
       db.exec(`
-        CREATE TABLE tasks_v6_new (
+        CREATE TABLE tasks_v7_new (
           task_id TEXT PRIMARY KEY,
           thread_id TEXT NOT NULL REFERENCES threads(thread_id),
           mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
@@ -415,7 +438,7 @@ function runMigrations(db, prevVersion) {
           finished_at INTEGER,
           UNIQUE (idempotency_scope, idempotency_key)
         );
-        INSERT INTO tasks_v6_new
+        INSERT INTO tasks_v7_new
           (task_id, thread_id, mode, origin, caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at)
         SELECT
           task_id, thread_id, mode,
@@ -426,7 +449,7 @@ function runMigrations(db, prevVersion) {
           caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at
         FROM tasks;
         DROP TABLE tasks;
-        ALTER TABLE tasks_v6_new RENAME TO tasks;
+        ALTER TABLE tasks_v7_new RENAME TO tasks;
         CREATE INDEX idx_tasks_thread ON tasks(thread_id, created_at DESC);
         CREATE INDEX idx_tasks_status ON tasks(status, updated_at DESC);
       `);
@@ -438,18 +461,92 @@ function runMigrations(db, prevVersion) {
       if (!taskCols.has('bot_id')) db.exec('ALTER TABLE tasks ADD COLUMN bot_id TEXT;');
     }
 
-    // P1-01: Backfill provider_sessions.bot_id and immutable member_key (bot_id for persistent Bots, canonical slug for built-ins)
+    // F-01 / P1-01: Safe historical provider_sessions identity backfill (NEVER infer from mutable bots.slug!):
+    //   1) Prefer immutable `task_runs(provider, provider_session_id -> bot_id)` when unique & timestamp-consistent.
+    //   2) Built-in reserved advisor slugs (`@codex`, `@mock`, `@mock2`, `@mock_fail`) with zero persistent bot_id runs -> `LOWER(bot_slug)`.
+    //   3) Single-bot owned threads (`threads.owner_type = 'bot' AND threads.bot_id IS NOT NULL`) where Bot existed before session (`bots.created_at <= ps.created_at`) and zero contradicting runs.
+    //   4) Everything else (e.g. legacy v5 multi-member session after rename/slug reuse with missing run evidence):
+    //      FAIL-CLOSED: invalidate session & assign `legacy_unverified:<binding_id>` so it can NEVER be misattributed!
+    if (prevVersion < 7) {
+      db.exec(`
+        -- Corrective check if upgrading from v6 where a session was misattributed to a Bot created AFTER the session!
+        UPDATE provider_sessions
+        SET bot_id = NULL,
+            member_key = NULL
+        WHERE bot_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM bots b
+            WHERE b.bot_id = provider_sessions.bot_id
+              AND b.created_at > provider_sessions.created_at
+          );
+
+        -- Step 1: Exact immutable evidence from task_runs (unique non-null bot_id matching provider + provider_session_id)
+        UPDATE provider_sessions
+        SET bot_id = (
+          SELECT MIN(tr.bot_id)
+          FROM task_runs tr
+          JOIN bots b ON b.bot_id = tr.bot_id
+          WHERE tr.provider = provider_sessions.provider
+            AND tr.provider_session_id = provider_sessions.provider_session_id
+            AND tr.bot_id IS NOT NULL
+            AND b.created_at <= provider_sessions.created_at
+          GROUP BY tr.provider, tr.provider_session_id
+          HAVING COUNT(DISTINCT tr.bot_id) = 1
+        )
+        WHERE bot_id IS NULL AND (member_key IS NULL OR TRIM(member_key) = '');
+
+        UPDATE provider_sessions
+        SET member_key = bot_id,
+            bot_slug = COALESCE((SELECT b.slug FROM bots b WHERE b.bot_id = provider_sessions.bot_id), bot_slug)
+        WHERE bot_id IS NOT NULL AND (member_key IS NULL OR TRIM(member_key) = '');
+
+        -- Step 2: Built-in engines with zero persistent bot_id task_runs for that session
+        UPDATE provider_sessions
+        SET member_key = LOWER(bot_slug)
+        WHERE (member_key IS NULL OR TRIM(member_key) = '')
+          AND LOWER(bot_slug) IN ('@codex', '@mock', '@mock2', '@mock_fail')
+          AND NOT EXISTS (
+            SELECT 1 FROM task_runs tr
+            WHERE tr.provider = provider_sessions.provider
+              AND tr.provider_session_id = provider_sessions.provider_session_id
+              AND tr.bot_id IS NOT NULL
+          );
+
+        -- Step 3: Single-bot owned thread where Bot existed at/before session creation & zero contradicting task_runs
+        UPDATE provider_sessions
+        SET bot_id = (
+          SELECT th.bot_id
+          FROM threads th
+          JOIN bots b ON b.bot_id = th.bot_id
+          WHERE th.thread_id = provider_sessions.thread_id
+            AND th.owner_type = 'bot'
+            AND th.bot_id IS NOT NULL
+            AND b.created_at <= provider_sessions.created_at
+            AND NOT EXISTS (
+              SELECT 1 FROM task_runs tr
+              WHERE tr.provider = provider_sessions.provider
+                AND tr.provider_session_id = provider_sessions.provider_session_id
+                AND tr.bot_id IS NOT NULL
+                AND tr.bot_id != th.bot_id
+            )
+        )
+        WHERE bot_id IS NULL AND (member_key IS NULL OR TRIM(member_key) = '');
+
+        UPDATE provider_sessions
+        SET member_key = bot_id,
+            bot_slug = COALESCE((SELECT b.slug FROM bots b WHERE b.bot_id = provider_sessions.bot_id), bot_slug)
+        WHERE bot_id IS NOT NULL AND (member_key IS NULL OR TRIM(member_key) = '');
+
+        -- Step 4: Fail-closed invalidation for ANY remaining ambiguous historical session!
+        UPDATE provider_sessions
+        SET status = 'INVALIDATED',
+            bot_id = NULL,
+            member_key = 'legacy_unverified:' || binding_id
+        WHERE member_key IS NULL OR TRIM(member_key) = '';
+      `);
+    }
+
     db.exec(`
-      UPDATE provider_sessions
-      SET bot_id = (
-        SELECT b.bot_id FROM bots b WHERE b.slug = provider_sessions.bot_slug
-      )
-      WHERE bot_id IS NULL;
-
-      UPDATE provider_sessions
-      SET member_key = COALESCE(bot_id, LOWER(bot_slug))
-      WHERE member_key IS NULL OR TRIM(member_key) = '';
-
       DROP INDEX IF EXISTS idx_provider_sessions_one_active;
 
       UPDATE provider_sessions

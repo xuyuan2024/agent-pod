@@ -1,4 +1,4 @@
-import { mkdirSync, renameSync, chmodSync, rmSync } from 'node:fs';
+import { mkdirSync, renameSync, chmodSync, rmSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
@@ -19,6 +19,7 @@ import {
   computeLearnedFactsUndo,
   writeMemoryConflictArtifact,
   assertPathNoSymlink,
+  assertContainedInDir,
   lstatOrNull,
 } from './memory.mjs';
 
@@ -36,8 +37,7 @@ function parseJsonArraySafe(raw) {
   }
 }
 
-function writeBotJson(dataPaths, botRow) {
-  const files = resolveBotFiles(dataPaths, botRow.slug);
+function renderBotJsonContent(botRow) {
   const grantedSections = parseJsonArraySafe(botRow.granted_user_sections_json);
   const allowedSections = parseJsonArraySafe(botRow.allowed_user_sections_json);
   const manifest = {
@@ -54,10 +54,11 @@ function writeBotJson(dataPaths, botRow) {
     public_summary: botRow.public_summary_markdown || '',
     allow_cross_bot_ask: Boolean(botRow.allow_cross_bot_ask),
     revision: botRow.revision,
+    session_generation: botRow.session_generation ?? 1,
     created_at: botRow.created_at,
     updated_at: botRow.updated_at,
   };
-  writeFileAtomicSecure(files.botJsonPath, JSON.stringify(manifest, null, 2) + '\n', dataPaths.botsDir);
+  return JSON.stringify(manifest, null, 2) + '\n';
 }
 
 export class BotManager {
@@ -71,6 +72,172 @@ export class BotManager {
 
   get paths() {
     return this.hub.paths;
+  }
+
+  // --- Durable Write-Ahead FS Transaction Journal & Startup Crash Recovery (F-03) ---
+
+  #writeFsTxnJournal(journal) {
+    const fileName = `${journal.tx_id}.json`;
+    const journalPath = assertContainedInDir(join(this.paths.fsTxnDir, fileName), this.paths.fsTxnDir);
+    writeFileAtomicSecure(journalPath, JSON.stringify(journal, null, 2) + '\n', this.paths.fsTxnDir);
+    return journalPath;
+  }
+
+  #removeFsTxnJournal(journalPath) {
+    if (!journalPath) return;
+    assertContainedInDir(journalPath, this.paths.fsTxnDir);
+    try {
+      unlinkSync(journalPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+
+  #recordRecoveryFailureAlert(txId, botSlug, detail) {
+    try {
+      this.db
+        .prepare(`
+          INSERT INTO bot_inbox
+            (inbox_id, bot_slug, owner_conversation_id, severity, unread, title, summary, detail_markdown, created_at)
+          VALUES (?, ?, NULL, 'action_required', 1, ?, ?, ?, ?)
+        `)
+        .run(
+          `inb_fs_${randomUUID().slice(0, 10)}`,
+          botSlug || '@system',
+          `文件系统事务恢复异常 (${txId})`,
+          'Bot 文件与 SQLite 状态恢复补偿失败，已保留暂存日志待人工排查。',
+          String(detail || '').slice(0, 4000),
+          Date.now()
+        );
+    } catch {}
+  }
+
+  /**
+   * Deterministically reconciles ONE durable FS transaction journal against SQLite authoritative state:
+   * - If SQLite committed (`bots.revision >= journal.committed_revision`): ROLL FORWARD disk state!
+   * - If SQLite did NOT commit (`bot missing` or `bots.revision < journal.committed_revision`): ROLL BACK disk state!
+   * Never silently swallows errors — throws on compensation failure while keeping the journal intact on disk!
+   */
+  reconcileSingleFsTransaction(journalPath) {
+    const raw = readFileSafeUtf8(journalPath, this.paths.fsTxnDir);
+    if (!raw) return { status: 'MISSING' };
+    const journal = JSON.parse(raw);
+
+    const botRow = this.db
+      .prepare('SELECT bot_id, slug, revision FROM bots WHERE bot_id = ?')
+      .get(journal.bot_id);
+    const dbCommitted = Boolean(botRow && Number(botRow.revision) >= Number(journal.committed_revision));
+
+    const oldFiles = resolveBotFiles(this.paths, journal.old_slug);
+    const newFiles = resolveBotFiles(this.paths, journal.new_slug || journal.old_slug);
+
+    if (dbCommitted) {
+      // ROLL FORWARD: SQLite committed -> ensure directory, rename, and target files match next_content!
+      if (journal.kind === 'bot_create') {
+        if (lstatOrNull(newFiles.botDir) === null) {
+          mkdirSync(newFiles.botDir, { recursive: true, mode: 0o700 });
+          try { chmodSync(newFiles.botDir, 0o700); } catch {}
+        }
+        if (lstatOrNull(newFiles.checksDir) === null) mkdirSync(newFiles.checksDir, { recursive: true, mode: 0o700 });
+        if (lstatOrNull(newFiles.skillsDir) === null) mkdirSync(newFiles.skillsDir, { recursive: true, mode: 0o700 });
+      } else if (journal.is_rename) {
+        const oldExists = lstatOrNull(oldFiles.botDir) !== null;
+        const newExists = lstatOrNull(newFiles.botDir) !== null;
+        if (oldExists && !newExists) {
+          assertPathNoSymlink(oldFiles.botDir);
+          renameSync(oldFiles.botDir, newFiles.botDir);
+        }
+      }
+
+      for (const f of journal.files || []) {
+        const targetPath = assertContainedInDir(join(newFiles.botDir, f.rel_name), this.paths.botsDir);
+        writeFileAtomicSecure(targetPath, f.next_content, this.paths.botsDir);
+        const verify = readFileSafeUtf8(targetPath, this.paths.botsDir);
+        if (sha256Hex(verify || '') !== sha256Hex(f.next_content)) {
+          throw new Error(`FS_ROLLFORWARD_SHA_MISMATCH: ${f.rel_name}`);
+        }
+      }
+
+      this.#removeFsTxnJournal(journalPath);
+      return { tx_id: journal.tx_id, action: 'ROLLED_FORWARD', bot_id: journal.bot_id };
+    }
+
+    // ROLL BACK: SQLite did NOT commit -> undo any half-applied disk mutations!
+    if (journal.kind === 'bot_create') {
+      if (lstatOrNull(newFiles.botDir) !== null) {
+        assertPathNoSymlink(newFiles.botDir);
+        rmSync(newFiles.botDir, { recursive: true, force: true });
+      }
+    } else {
+      const oldExists = lstatOrNull(oldFiles.botDir) !== null;
+      const newExists = lstatOrNull(newFiles.botDir) !== null;
+      const activeDir = (journal.is_rename && newExists && !oldExists) ? newFiles.botDir : oldFiles.botDir;
+
+      if (lstatOrNull(activeDir) !== null) {
+        for (const f of journal.files || []) {
+          const filePath = assertContainedInDir(join(activeDir, f.rel_name), this.paths.botsDir);
+          if (f.prev_content !== null && f.prev_content !== undefined) {
+            writeFileAtomicSecure(filePath, f.prev_content, this.paths.botsDir);
+            const verify = readFileSafeUtf8(filePath, this.paths.botsDir);
+            if (sha256Hex(verify || '') !== sha256Hex(f.prev_content)) {
+              throw new Error(`FS_ROLLBACK_SHA_MISMATCH: ${f.rel_name}`);
+            }
+          }
+        }
+      }
+
+      if (journal.is_rename && newExists && !oldExists) {
+        assertPathNoSymlink(newFiles.botDir);
+        renameSync(newFiles.botDir, oldFiles.botDir);
+      }
+    }
+
+    this.#removeFsTxnJournal(journalPath);
+    return { tx_id: journal.tx_id, action: 'ROLLED_BACK', bot_id: journal.bot_id };
+  }
+
+  /**
+   * Startup recovery sweep over `.runtime/fs_txn/*.json` (called from Hub `recoverInFlightTasks()`).
+   */
+  reconcilePendingFsTransactions() {
+    const recovered = [];
+    const failed = [];
+    let entries = [];
+    try {
+      entries = readdirSync(this.paths.fsTxnDir)
+        .filter((f) => f.endsWith('.json'))
+        .sort();
+    } catch {
+      return { recovered, failed };
+    }
+
+    for (const fileName of entries) {
+      const journalPath = join(this.paths.fsTxnDir, fileName);
+      try {
+        const res = this.reconcileSingleFsTransaction(journalPath);
+        recovered.push(res);
+      } catch (err) {
+        const detail = `Failed reconciling ${fileName}: ${String(err?.message || err)}`;
+        failed.push({ fileName, error: detail });
+        this.#recordRecoveryFailureAlert(fileName, '@system', detail);
+      }
+    }
+    return { recovered, failed };
+  }
+
+  #compensateOrThrow(journalPath, botSlug, originalErr) {
+    if (!journalPath) throw originalErr;
+    try {
+      this.reconcileSingleFsTransaction(journalPath);
+    } catch (compErr) {
+      const detail = `Original error: ${String(originalErr?.message || originalErr)}; Compensation error: ${String(compErr?.message || compErr)}`;
+      this.#recordRecoveryFailureAlert(journalPath, botSlug, detail);
+      throw Object.assign(
+        new Error(`FS_COMPENSATION_FAILED: ${detail}`),
+        { code: 'FS_COMPENSATION_FAILED', cause: originalErr, compensationError: compErr }
+      );
+    }
+    throw originalErr;
   }
 
   isBotOwnerOrAdmin(botRow, ctx) {
@@ -143,6 +310,7 @@ export class BotManager {
       public_summary: row.public_summary_markdown || '',
       allow_cross_bot_ask: Boolean(row.allow_cross_bot_ask),
       revision: row.revision,
+      session_generation: row.session_generation ?? 1,
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
@@ -188,8 +356,6 @@ export class BotManager {
     const row = this.resolveBotRow(bot_id || slug);
     this.assertBotReadAccess(row, ctx);
 
-    // P2-01: Non-owner conversations viewing a `personal_global` Bot ONLY receive metadata & public_summary —
-    // NEVER raw SOUL.md, MEMORY.md, learned_facts, or memory_revisions!
     if (!this.isBotOwnerOrAdmin(row, ctx)) {
       return {
         bot: this.formatBotSummary(row),
@@ -277,7 +443,6 @@ export class BotManager {
       );
     }
 
-    // P0-02: Only local_admin may grant USER.md sections! MCP callers CANNOT self-grant USER.md access.
     if (params.granted_user_sections !== undefined && ctx.callerRole !== 'local_admin') {
       throw Object.assign(
         new Error('FORBIDDEN_ROLE: only local_admin may set granted_user_sections'),
@@ -307,7 +472,26 @@ export class BotManager {
       ? (params.owner_conversation_id || null)
       : ctx.conversationId;
 
-    let createdBotDir = false;
+    const syntheticRow = {
+      bot_id: botId,
+      slug,
+      display_name: displayName,
+      provider,
+      status: 'ACTIVE',
+      visibility,
+      write_policy_max: writePolicyMax,
+      granted_user_sections_json: JSON.stringify(grantedUserSections),
+      allowed_user_sections_json: JSON.stringify(allowedUserSections),
+      public_summary_markdown: publicSummary,
+      allow_cross_bot_ask: allowCrossBotAsk,
+      revision: 1,
+      session_generation: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    const botJsonContent = renderBotJsonContent(syntheticRow);
+
+    let journalPath = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const existingRow = this.db.prepare('SELECT 1 FROM bots WHERE slug = ?').get(slug);
@@ -318,11 +502,27 @@ export class BotManager {
         });
       }
 
+      journalPath = this.#writeFsTxnJournal({
+        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        kind: 'bot_create',
+        bot_id: botId,
+        committed_revision: 1,
+        old_slug: slug,
+        new_slug: slug,
+        is_rename: false,
+        files: [
+          { rel_name: 'SOUL.md', prev_content: null, next_content: soulContent },
+          { rel_name: 'MEMORY.md', prev_content: null, next_content: memoryContent },
+          { rel_name: 'bot.json', prev_content: null, next_content: botJsonContent },
+        ],
+        created_at: now,
+      });
+
       this.db
         .prepare(`
           INSERT INTO bots
-            (bot_id, slug, display_name, provider, status, owner_conversation_id, visibility, write_policy_max, granted_user_sections_json, allowed_user_sections_json, public_summary_markdown, allow_cross_bot_ask, revision, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            (bot_id, slug, display_name, provider, status, owner_conversation_id, visibility, write_policy_max, granted_user_sections_json, allowed_user_sections_json, public_summary_markdown, allow_cross_bot_ask, revision, session_generation, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
         `)
         .run(
           botId,
@@ -332,8 +532,8 @@ export class BotManager {
           ownerConvId,
           visibility,
           writePolicyMax,
-          JSON.stringify(grantedUserSections),
-          JSON.stringify(allowedUserSections),
+          syntheticRow.granted_user_sections_json,
+          syntheticRow.allowed_user_sections_json,
           publicSummary,
           allowCrossBotAsk,
           now,
@@ -341,15 +541,13 @@ export class BotManager {
         );
 
       mkdirSync(files.botDir, { recursive: false, mode: 0o700 });
-      createdBotDir = true;
       try { chmodSync(files.botDir, 0o700); } catch {}
       mkdirSync(files.checksDir, { recursive: true, mode: 0o700 });
       mkdirSync(files.skillsDir, { recursive: true, mode: 0o700 });
 
       writeFileAtomicSecure(files.soulPath, soulContent, this.paths.botsDir);
       writeFileAtomicSecure(files.memoryPath, memoryContent, this.paths.botsDir);
-      const createdRow = this.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(botId);
-      writeBotJson(this.paths, createdRow);
+      writeFileAtomicSecure(files.botJsonPath, botJsonContent, this.paths.botsDir);
 
       this.db
         .prepare(`
@@ -364,21 +562,19 @@ export class BotManager {
         );
 
       this.db.exec('COMMIT;');
+      this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      if (createdBotDir) {
-        try { rmSync(files.botDir, { recursive: true, force: true }); } catch {}
-      }
-      throw err;
+      this.#compensateOrThrow(journalPath, slug, err);
     }
 
     return this.getBotDetail({ bot_id: botId }, ctx);
   }
 
   /**
-   * P0-02 & P1-01: Strictly `local_admin`-only USER.md section grant/revocation.
-   * Automatically narrows `allowed_user_sections` to remain a subset of `granted_user_sections`
-   * and invalidates ALL `ACTIVE` provider_sessions for this Bot whenever grants change!
+   * P0-02 + F-02 + F-03: Strictly `local_admin`-only USER.md section grant/revocation.
+   * Atomically narrows `allowed_user_sections`, increments `session_generation` (blocking any in-flight
+   * older-generation run from establishing an ACTIVE session!), invalidates ACTIVE sessions, and uses durable fs_txn!
    */
   grantUserSections({ bot_id, slug, sections = [] }, ctx) {
     if (ctx.callerRole !== 'local_admin') {
@@ -388,48 +584,74 @@ export class BotManager {
     }
     const granted = sanitizeUserSectionList(sections);
     const now = Date.now();
-    let botRowId;
-    let prevBotJson = null;
-    let botFiles = null;
-    let wroteBotJson = false;
+    let botRowId = null;
+    let botSlug = null;
+    let journalPath = null;
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const row = this.resolveBotRow(bot_id || slug);
       botRowId = row.bot_id;
-      botFiles = resolveBotFiles(this.paths, row.slug);
-      prevBotJson = readFileSafeUtf8(botFiles.botJsonPath, this.paths.botsDir);
+      botSlug = row.slug;
+      const botFiles = resolveBotFiles(this.paths, row.slug);
+      const prevBotJson = readFileSafeUtf8(botFiles.botJsonPath, this.paths.botsDir);
 
       const prevAllowed = parseJsonArraySafe(row.allowed_user_sections_json);
       const nextAllowed = intersectUserSections(prevAllowed, granted);
+      const nextRev = Number(row.revision) + 1;
+      const nextGen = Number(row.session_generation || 1) + 1;
+
+      const updatedPreview = {
+        ...row,
+        granted_user_sections_json: JSON.stringify(granted),
+        allowed_user_sections_json: JSON.stringify(nextAllowed),
+        revision: nextRev,
+        session_generation: nextGen,
+        updated_at: now,
+      };
+      const nextBotJson = renderBotJsonContent(updatedPreview);
+
+      journalPath = this.#writeFsTxnJournal({
+        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        kind: 'bot_grant',
+        bot_id: row.bot_id,
+        committed_revision: nextRev,
+        old_slug: row.slug,
+        new_slug: row.slug,
+        is_rename: false,
+        files: [{ rel_name: 'bot.json', prev_content: prevBotJson, next_content: nextBotJson }],
+        created_at: now,
+      });
 
       this.db
         .prepare(`
           UPDATE bots
           SET granted_user_sections_json = ?,
               allowed_user_sections_json = ?,
-              revision = revision + 1,
+              revision = ?,
+              session_generation = ?,
               updated_at = ?
           WHERE bot_id = ?
         `)
-        .run(JSON.stringify(granted), JSON.stringify(nextAllowed), now, row.bot_id);
+        .run(
+          updatedPreview.granted_user_sections_json,
+          updatedPreview.allowed_user_sections_json,
+          nextRev,
+          nextGen,
+          now,
+          row.bot_id
+        );
 
-      // P1-01: Invalidate all ACTIVE sessions bound to this Bot so revoked/changed USER.md sections cannot linger in resumed context!
       this.db
         .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE member_key = ? AND status = 'ACTIVE'")
         .run(now, row.bot_id);
 
-      const updatedRow = this.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(row.bot_id);
-      writeBotJson(this.paths, updatedRow);
-      wroteBotJson = true;
-
+      writeFileAtomicSecure(botFiles.botJsonPath, nextBotJson, this.paths.botsDir);
       this.db.exec('COMMIT;');
+      this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      if (wroteBotJson && prevBotJson !== null && botFiles) {
-        try { writeFileAtomicSecure(botFiles.botJsonPath, prevBotJson, this.paths.botsDir); } catch {}
-      }
-      throw err;
+      this.#compensateOrThrow(journalPath, botSlug, err);
     }
 
     return this.getBotDetail({ bot_id: botRowId }, ctx);
@@ -448,19 +670,15 @@ export class BotManager {
       );
     }
 
-    let didRenameDir = false;
-    let wroteSoul = false;
-    let wroteBotJson = false;
-    let oldFiles = null;
-    let targetFiles = null;
-    let prevSoulContent = null;
-    let prevBotJsonContent = null;
+    let journalPath = null;
     let targetBotId = null;
+    let targetBotSlug = null;
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const row = this.resolveBotRow(params.bot_id || params.slug);
       targetBotId = row.bot_id;
+      targetBotSlug = row.slug;
       this.assertBotWriteAccess(row, ctx);
 
       let nextSlug = row.slug;
@@ -533,11 +751,10 @@ export class BotManager {
         : row.allow_cross_bot_ask;
 
       const now = Date.now();
-      oldFiles = resolveBotFiles(this.paths, row.slug);
-      targetFiles = resolveBotFiles(this.paths, nextSlug);
-      prevBotJsonContent = readFileSafeUtf8(oldFiles.botJsonPath, this.paths.botsDir);
+      const oldFiles = resolveBotFiles(this.paths, row.slug);
+      const targetFiles = resolveBotFiles(this.paths, nextSlug);
+      const prevBotJsonContent = readFileSafeUtf8(oldFiles.botJsonPath, this.paths.botsDir);
 
-      // P1-05: Read & verify SOUL.md SHA-256 INSIDE the BEGIN IMMEDIATE transaction!
       let soulUpdate = null;
       if (params.soul !== undefined) {
         if (ctx.callerRole !== 'local_admin' && ctx.origin !== 'user_request') {
@@ -545,7 +762,7 @@ export class BotManager {
             code: 'SOUL_WRITE_FORBIDDEN',
           });
         }
-        prevSoulContent = readFileSafeUtf8(oldFiles.soulPath, this.paths.botsDir) || '';
+        const prevSoulContent = readFileSafeUtf8(oldFiles.soulPath, this.paths.botsDir) || '';
         const prevSoulSha = sha256Hex(prevSoulContent);
         if (params.expected_soul_sha256 && params.expected_soul_sha256 !== prevSoulSha) {
           throw Object.assign(
@@ -557,20 +774,57 @@ export class BotManager {
         soulUpdate = { prevSoul: prevSoulContent, prevSoulSha, nextSoul, nextSoulSha: sha256Hex(nextSoul) };
       }
 
-      const shouldInvalidateSessions =
+      const shouldBumpSessionGen =
         nextProvider !== row.provider ||
+        nextStatus !== 'ACTIVE' ||
         Boolean(soulUpdate) ||
         JSON.stringify(nextAllowedSections) !== row.allowed_user_sections_json ||
         JSON.stringify(nextGrantedSections) !== row.granted_user_sections_json;
 
+      const nextRev = Number(row.revision) + 1;
+      const nextGen = Number(row.session_generation || 1) + (shouldBumpSessionGen ? 1 : 0);
+
+      const nextRowPreview = {
+        ...row,
+        slug: nextSlug,
+        display_name: nextDisplayName,
+        provider: nextProvider,
+        status: nextStatus,
+        visibility: nextVisibility,
+        granted_user_sections_json: JSON.stringify(nextGrantedSections),
+        allowed_user_sections_json: JSON.stringify(nextAllowedSections),
+        public_summary_markdown: nextPublicSummary,
+        allow_cross_bot_ask: nextAllowCrossBotAsk,
+        revision: nextRev,
+        session_generation: nextGen,
+        updated_at: now,
+      };
+      const nextBotJsonContent = renderBotJsonContent(nextRowPreview);
+
+      const journalFiles = [{ rel_name: 'bot.json', prev_content: prevBotJsonContent, next_content: nextBotJsonContent }];
+      if (soulUpdate) {
+        journalFiles.unshift({ rel_name: 'SOUL.md', prev_content: soulUpdate.prevSoul, next_content: soulUpdate.nextSoul });
+      }
+
+      // F-03: Write durable journal BEFORE touching live directory/files!
+      journalPath = this.#writeFsTxnJournal({
+        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        kind: 'bot_update',
+        bot_id: row.bot_id,
+        committed_revision: nextRev,
+        old_slug: row.slug,
+        new_slug: nextSlug,
+        is_rename: isRenaming,
+        files: journalFiles,
+        created_at: now,
+      });
+
       if (isRenaming) {
         assertPathNoSymlink(oldFiles.botDir);
         renameSync(oldFiles.botDir, targetFiles.botDir);
-        didRenameDir = true;
         this.db.prepare('UPDATE pinned_items SET bot_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
         this.db.prepare('UPDATE threads SET owner_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
         this.db.prepare('UPDATE task_runs SET bot_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
-        // P1-01: Update ALL provider_sessions bound to immutable member_key = bot_id (including multi-member threads!)
         this.db
           .prepare('UPDATE provider_sessions SET bot_slug = ?, updated_at = ? WHERE member_key = ?')
           .run(nextSlug, now, row.bot_id);
@@ -582,7 +836,7 @@ export class BotManager {
           SET slug = ?, display_name = ?, provider = ?, status = ?, visibility = ?,
               granted_user_sections_json = ?, allowed_user_sections_json = ?,
               public_summary_markdown = ?, allow_cross_bot_ask = ?,
-              revision = revision + 1, updated_at = ?
+              revision = ?, session_generation = ?, updated_at = ?
           WHERE bot_id = ?
         `)
         .run(
@@ -591,15 +845,17 @@ export class BotManager {
           nextProvider,
           nextStatus,
           nextVisibility,
-          JSON.stringify(nextGrantedSections),
-          JSON.stringify(nextAllowedSections),
+          nextRowPreview.granted_user_sections_json,
+          nextRowPreview.allowed_user_sections_json,
           nextPublicSummary,
           nextAllowCrossBotAsk,
+          nextRev,
+          nextGen,
           now,
           row.bot_id
         );
 
-      if (shouldInvalidateSessions) {
+      if (shouldBumpSessionGen) {
         this.db
           .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE member_key = ? AND status = 'ACTIVE'")
           .run(now, row.bot_id);
@@ -607,7 +863,6 @@ export class BotManager {
 
       if (soulUpdate) {
         writeFileAtomicSecure(targetFiles.soulPath, soulUpdate.nextSoul, this.paths.botsDir);
-        wroteSoul = true;
         this.db
           .prepare(`
             INSERT INTO memory_revisions
@@ -628,23 +883,12 @@ export class BotManager {
           );
       }
 
-      const updatedRow = this.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(row.bot_id);
-      writeBotJson(this.paths, updatedRow);
-      wroteBotJson = true;
+      writeFileAtomicSecure(targetFiles.botJsonPath, nextBotJsonContent, this.paths.botsDir);
       this.db.exec('COMMIT;');
+      this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      // P1-05: Reverse-order disk rollback compensation so SQLite rollback NEVER leaves disk diverged!
-      if (wroteBotJson && prevBotJsonContent !== null && targetFiles) {
-        try { writeFileAtomicSecure(targetFiles.botJsonPath, prevBotJsonContent, this.paths.botsDir); } catch {}
-      }
-      if (wroteSoul && prevSoulContent !== null && targetFiles) {
-        try { writeFileAtomicSecure(targetFiles.soulPath, prevSoulContent, this.paths.botsDir); } catch {}
-      }
-      if (didRenameDir && oldFiles && targetFiles) {
-        try { renameSync(targetFiles.botDir, oldFiles.botDir); } catch {}
-      }
-      throw err;
+      this.#compensateOrThrow(journalPath, targetBotSlug, err);
     }
 
     return this.getBotDetail({ bot_id: targetBotId }, ctx);
@@ -716,7 +960,6 @@ export class BotManager {
           { code: 'UNTRUSTED_MEMORY_SOURCE' }
         );
       }
-      // P1-06: Task-only source MUST also verify EVERY child run is SUCCEEDED with a valid 64-hex events_sha256!
       const runs = this.db
         .prepare('SELECT run_id, status, events_sha256 FROM task_runs WHERE task_id = ?')
         .all(t.task_id);
@@ -847,9 +1090,12 @@ export class BotManager {
       ? `Append learned fact ${mutation.createdFactId}`
       : `Forget learned fact ${mutation.removedFact?.fact_id}`;
 
-    let wroteDisk = false;
+    let journalPath = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      const latestBot = this.db.prepare('SELECT revision FROM bots WHERE bot_id = ?').get(botRow.bot_id);
+      const nextRev = Number(latestBot.revision) + 1;
+
       const freshDisk = readFileSafeUtf8(files.memoryPath, this.paths.botsDir) ?? '';
       const freshSha = sha256Hex(freshDisk);
       if (freshSha !== mutation.prevSha256) {
@@ -870,8 +1116,19 @@ export class BotManager {
         });
       }
 
+      journalPath = this.#writeFsTxnJournal({
+        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        kind: 'memory_mutate',
+        bot_id: botRow.bot_id,
+        committed_revision: nextRev,
+        old_slug: botRow.slug,
+        new_slug: botRow.slug,
+        is_rename: false,
+        files: [{ rel_name: 'MEMORY.md', prev_content: mutation.prevContent, next_content: mutation.nextContent }],
+        created_at: now,
+      });
+
       writeFileAtomicSecure(files.memoryPath, mutation.nextContent, this.paths.botsDir);
-      wroteDisk = true;
       this.db
         .prepare(`
           INSERT INTO memory_revisions
@@ -894,15 +1151,12 @@ export class BotManager {
           summaryText,
           now
         );
-      this.db.prepare('UPDATE bots SET revision = revision + 1, updated_at = ? WHERE bot_id = ?').run(now, botRow.bot_id);
+      this.db.prepare('UPDATE bots SET revision = ?, updated_at = ? WHERE bot_id = ?').run(nextRev, now, botRow.bot_id);
       this.db.exec('COMMIT;');
+      this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      // P1-05: Rollback disk file if SQLite write/commit failed!
-      if (wroteDisk) {
-        try { writeFileAtomicSecure(files.memoryPath, mutation.prevContent, this.paths.botsDir); } catch {}
-      }
-      throw err;
+      this.#compensateOrThrow(journalPath, botRow.slug, err);
     }
 
     return {
@@ -919,7 +1173,6 @@ export class BotManager {
 
   listMemoryRevisions({ bot_id, slug, limit = 20 }, ctx) {
     const botRow = this.resolveBotRow(bot_id || slug);
-    // P2-01: Memory revision history is private to owner or local_admin (NOT readable by non-owner conversations)!
     if (!this.isBotOwnerOrAdmin(botRow, ctx)) {
       throw Object.assign(
         new Error(`RESOURCE_OWNERSHIP_DENIED: Only owner or local_admin may read memory revisions of ${botRow.slug}`),
@@ -948,8 +1201,6 @@ export class BotManager {
     const botRow = this.resolveBotRow(bot_id || slug);
     this.assertBotWriteAccess(botRow, ctx);
 
-    // P0-03: STRICTLY allow undoing ONLY managed revisions ('append', 'forget', 'undo') — NEVER 'init' or 'conflict'!
-    // And only allow undoing the LATEST managed revision so intermediate managed/human changes cannot be silently bypassed.
     const latestReversible = this.db
       .prepare("SELECT * FROM memory_revisions WHERE bot_id = ? AND file_kind = 'MEMORY' AND operation IN ('append', 'forget', 'undo') ORDER BY rowid DESC LIMIT 1")
       .get(botRow.bot_id);
@@ -989,14 +1240,11 @@ export class BotManager {
     const currentDisk = readFileSafeUtf8(files.memoryPath, this.paths.botsDir) || '';
     const currentSha = sha256Hex(currentDisk);
 
-    // Learned-Facts-only restore content (guarantees ## User Notes byte-for-byte safety even in proposed conflict artifacts!)
     const restoreContent = computeLearnedFactsUndo({
       currentDiskContent: currentDisk,
       targetPrevContent: targetRev.prev_content,
     });
 
-    // P0-03: INDEPENDENTLY enforce BOTH caller `expected_sha256` AND latest managed baseline `latestApplied.next_sha256`!
-    // Passing current human-edited disk SHA-256 in `expected_sha256` CANNOT bypass the managed baseline check!
     const latestApplied = this.db
       .prepare("SELECT next_sha256 FROM memory_revisions WHERE bot_id = ? AND file_kind = 'MEMORY' AND operation != 'conflict' ORDER BY rowid DESC LIMIT 1")
       .get(botRow.bot_id);
@@ -1024,10 +1272,13 @@ export class BotManager {
     const restoreSha = sha256Hex(restoreContent);
     const undoRevId = `rev_${randomUUID().slice(0, 12)}`;
     const now = Date.now();
-    let wroteDisk = false;
+    let journalPath = null;
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      const latestBot = this.db.prepare('SELECT revision FROM bots WHERE bot_id = ?').get(botRow.bot_id);
+      const nextRev = Number(latestBot.revision) + 1;
+
       const freshDisk = readFileSafeUtf8(files.memoryPath, this.paths.botsDir) || '';
       const freshSha = sha256Hex(freshDisk);
       if (freshSha !== currentSha) {
@@ -1048,8 +1299,19 @@ export class BotManager {
         });
       }
 
+      journalPath = this.#writeFsTxnJournal({
+        tx_id: `fstx_${now}_${randomUUID().slice(0, 8)}`,
+        kind: 'memory_undo',
+        bot_id: botRow.bot_id,
+        committed_revision: nextRev,
+        old_slug: botRow.slug,
+        new_slug: botRow.slug,
+        is_rename: false,
+        files: [{ rel_name: 'MEMORY.md', prev_content: currentDisk, next_content: restoreContent }],
+        created_at: now,
+      });
+
       writeFileAtomicSecure(files.memoryPath, restoreContent, this.paths.botsDir);
-      wroteDisk = true;
       this.db
         .prepare(`
           INSERT INTO memory_revisions
@@ -1069,14 +1331,12 @@ export class BotManager {
           `Undo revision ${targetRev.revision_id}`,
           now
         );
-      this.db.prepare('UPDATE bots SET revision = revision + 1, updated_at = ? WHERE bot_id = ?').run(now, botRow.bot_id);
+      this.db.prepare('UPDATE bots SET revision = ?, updated_at = ? WHERE bot_id = ?').run(nextRev, now, botRow.bot_id);
       this.db.exec('COMMIT;');
+      this.#removeFsTxnJournal(journalPath);
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      if (wroteDisk) {
-        try { writeFileAtomicSecure(files.memoryPath, currentDisk, this.paths.botsDir); } catch {}
-      }
-      throw err;
+      this.#compensateOrThrow(journalPath, botRow.slug, err);
     }
 
     return {

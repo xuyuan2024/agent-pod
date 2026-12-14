@@ -555,6 +555,9 @@ export class AgentPodHub {
   }
 
   async recoverInFlightTasks() {
+    // F-03: Reconcile any uncommitted or partially-applied Bot FS transactions FIRST!
+    this.botManager.reconcilePendingFsTransactions();
+
     const residuals = this.db
       .prepare("SELECT * FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
       .all();
@@ -784,7 +787,7 @@ export class AgentPodHub {
     if (!this.db) return null;
     const runMetaRow = this.db
       .prepare(`
-        SELECT tr.run_id, tr.attempt_id, tr.bot_id, tr.bot_slug, tr.provider, tr.is_ephemeral, tr.resumed_from_session_id,
+        SELECT tr.run_id, tr.attempt_id, tr.bot_id, tr.bot_session_generation, tr.bot_slug, tr.provider, tr.is_ephemeral, tr.resumed_from_session_id,
                t.thread_id, t.mode
         FROM task_runs tr
         JOIN tasks t ON t.task_id = tr.task_id
@@ -883,6 +886,24 @@ export class AgentPodHub {
       // (before releasing this member's turn mutex!), preventing multi-member stateful session splits!
       if (runUpd.changes === 1 && finalStatus === 'SUCCEEDED') {
         if (trustedSessionId && runMetaRow.mode !== 'independent') {
+          // F-02: Coordinate in-flight run completion against Bot's current session_generation!
+          // If provider, SOUL.md, USER.md grants/allows, or Bot ACTIVE status changed after this run started,
+          // NEVER establish an ACTIVE session binding — record it directly as INVALIDATED!
+          let targetSessionStatus = 'ACTIVE';
+          if (runMetaRow.bot_id) {
+            const botNow = this.db
+              .prepare('SELECT status, session_generation FROM bots WHERE bot_id = ?')
+              .get(runMetaRow.bot_id);
+            if (
+              !botNow ||
+              botNow.status !== 'ACTIVE' ||
+              runMetaRow.bot_session_generation === null ||
+              runMetaRow.bot_session_generation === undefined ||
+              Number(botNow.session_generation) !== Number(runMetaRow.bot_session_generation)
+            ) {
+              targetSessionStatus = 'INVALIDATED';
+            }
+          }
           this.#bindProviderSession({
             threadId: runMetaRow.thread_id,
             botId: runMetaRow.bot_id || null,
@@ -890,6 +911,7 @@ export class AgentPodHub {
             botSlug: runMetaRow.bot_slug,
             provider: runMetaRow.provider,
             providerSessionId: trustedSessionId,
+            targetStatus: targetSessionStatus,
             now,
           });
         }
@@ -1020,7 +1042,7 @@ export class AgentPodHub {
     }
   }
 
-  #bindProviderSession({ threadId, botId = null, memberKey, botSlug, provider, providerSessionId, now }) {
+  #bindProviderSession({ threadId, botId = null, memberKey, botSlug, provider, providerSessionId, targetStatus = 'ACTIVE', now }) {
     const resolvedKey = memberKey || botId || String(botSlug || '').toLowerCase();
     const existingByUuid = this.db
       .prepare('SELECT * FROM provider_sessions WHERE provider = ? AND provider_session_id = ?')
@@ -1032,23 +1054,31 @@ export class AgentPodHub {
           `SECURITY_VIOLATION: provider_session_id ${providerSessionId} already owned by (${existingByUuid.thread_id}, ${existingByUuid.member_key})`
         );
       }
+      if (targetStatus === 'INVALIDATED') {
+        this.db
+          .prepare("UPDATE provider_sessions SET bot_slug = ?, status = 'INVALIDATED', updated_at = ? WHERE binding_id = ?")
+          .run(botSlug, now, existingByUuid.binding_id);
+        return;
+      }
       this.db
         .prepare('UPDATE provider_sessions SET bot_slug = ?, turn_count = turn_count + 1, updated_at = ? WHERE binding_id = ?')
         .run(botSlug, now, existingByUuid.binding_id);
       return;
     }
 
-    this.db
-      .prepare("UPDATE provider_sessions SET status = 'ROTATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
-      .run(now, threadId, resolvedKey);
+    if (targetStatus === 'ACTIVE') {
+      this.db
+        .prepare("UPDATE provider_sessions SET status = 'ROTATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
+        .run(now, threadId, resolvedKey);
+    }
 
     this.db
       .prepare(`
         INSERT INTO provider_sessions
           (binding_id, thread_id, bot_id, member_key, bot_slug, provider, provider_session_id, storage_mode, status, turn_count, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'native', 'ACTIVE', 1, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'native', ?, 1, ?, ?)
       `)
-      .run(`ps_${randomUUID().slice(0, 12)}`, threadId, botId, resolvedKey, botSlug, provider, providerSessionId, now, now);
+      .run(`ps_${randomUUID().slice(0, 12)}`, threadId, botId, resolvedKey, botSlug, provider, providerSessionId, targetStatus, now, now);
   }
 
   // --- Ticket & Role Authorization ---
@@ -1577,6 +1607,7 @@ export class AgentPodHub {
       if (builtin) {
         return {
           bot_id: null,
+          session_generation: null,
           member_key: builtin.slug,
           slug: builtin.slug,
           name: builtin.name,
@@ -1606,6 +1637,7 @@ export class AgentPodHub {
 
     return {
       bot_id: row.bot_id,
+      session_generation: Number(row.session_generation || 1),
       member_key: row.bot_id,
       slug: row.slug,
       name: row.display_name,
@@ -2226,6 +2258,27 @@ export class AgentPodHub {
         let resumeSessionId = null;
         let turnKey = null;
         let lockKey = null;
+        let lockedSessionGeneration = bot.session_generation ?? null;
+
+        // F-02: Re-verify Bot ACTIVE status and session_generation INSIDE BEGIN IMMEDIATE so concurrent
+        // config mutations cannot race with preamble preparation!
+        if (bot.bot_id) {
+          const freshBot = this.db
+            .prepare('SELECT status, session_generation FROM bots WHERE bot_id = ?')
+            .get(bot.bot_id);
+          if (!freshBot || freshBot.status !== 'ACTIVE') {
+            throw Object.assign(new Error(`BOT_ARCHIVED: Bot "${bot.slug}" is no longer ACTIVE`), {
+              code: 'BOT_ARCHIVED',
+            });
+          }
+          if (Number(freshBot.session_generation) !== Number(bot.session_generation)) {
+            throw Object.assign(
+              new Error(`BOT_CONFIG_CHANGED: Bot "${bot.slug}" configuration changed concurrently; retry submission`),
+              { code: 'BOT_CONFIG_CHANGED' }
+            );
+          }
+          lockedSessionGeneration = Number(freshBot.session_generation);
+        }
 
         if (mode !== 'independent') {
           turnKey = `${thread.thread_id}::${bot.member_key}`;
@@ -2264,7 +2317,7 @@ export class AgentPodHub {
           txReservedTurnKeys.add(turnKey);
           if (lockKey) txReservedLockKeys.add(lockKey);
         }
-        resolvedRuns.push({ bot, adapter, resumeSessionId, turnKey, lockKey });
+        resolvedRuns.push({ bot, adapter, resumeSessionId, turnKey, lockKey, lockedSessionGeneration });
       }
 
       this.db
@@ -2317,13 +2370,14 @@ export class AgentPodHub {
         this.db
           .prepare(`
             INSERT INTO task_runs
-              (run_id, task_id, round_num, bot_id, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
-            VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
+              (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
           `)
           .run(
             runId,
             taskId,
             item.bot.bot_id || null,
+            item.lockedSessionGeneration ?? null,
             item.bot.slug,
             item.bot.provider,
             attemptId,

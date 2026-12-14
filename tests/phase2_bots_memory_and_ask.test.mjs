@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import {
-  mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync,
+  mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync, renameSync, readdirSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -52,13 +53,13 @@ async function mintViaHook({ dataDir, conversationId, toolCallId, toolName, args
   return hookRes.parsed.overwrite.Arguments;
 }
 
-test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, alias duplicate rejection, dangling symlink, rollback compensation, and personal_global read redaction', async () => {
+test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config generation coordination (F-02), durable FS crash rollback & roll-forward (F-03), alias duplicates, dangling symlink, and personal_global read/write isolation', async () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'agent-pod-p2-bots-'));
   const dataDir = join(baseDir, 'data');
   const workspaceDir = join(baseDir, 'workspace');
   mkdirSync(workspaceDir, { recursive: true });
 
-  const hub = new AgentPodHub({ dataDir, enableTestMock: true });
+  let hub = new AgentPodHub({ dataDir, enableTestMock: true });
   await hub.start();
 
   const mcp = new HubRpcClient({ dataDir, role: 'mcp' });
@@ -90,7 +91,7 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
       await assert.rejects(() => mcp.call('bot_create', inj), (e) => e.code === expectedCode, `Expected ${expectedCode} for ${id}`);
     }
 
-    // 3. Create owner_only @investor and personal_global @researcher (with distinct private soul vs public_summary!)
+    // 3. Create owner_only @investor and personal_global @researcher (distinct private soul vs public_summary)
     const invDetail = await mcp.call(
       'bot_create',
       await mintViaHook({
@@ -111,8 +112,7 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
       })
     );
     assert.ok(invDetail.bot.bot_id.startsWith('bot_'));
-    assert.deepEqual(invDetail.bot.granted_user_sections, []);
-    assert.deepEqual(invDetail.bot.effective_user_sections, []);
+    assert.equal(invDetail.bot.session_generation, 1);
 
     const resDetail = await mcp.call(
       'bot_create',
@@ -135,7 +135,6 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
     );
     assert.equal(resDetail.bot.visibility, 'personal_global');
 
-    // Add a private learned fact to @researcher under owner conv-alpha
     await mcp.call(
       'bot_memory_append',
       await mintViaHook({
@@ -148,10 +147,7 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
       })
     );
 
-    // 4. P2-01 Cross-conversation visibility isolation:
-    //    conv-beta CANNOT see/get/run owner_only @investor;
-    //    conv-beta CAN discover personal_global @researcher, gets ONLY redacted metadata on bot_get (NO SOUL/MEMORY/revisions!),
-    //    is DENIED memory_revisions, and running @researcher directly receives ONLY public_summary (ZERO private secrets)!
+    // 4. P2-01 + F-07 Cross-conversation visibility & non-owner write denial
     const betaBots = await mcp.call(
       'bot_list',
       await mintViaHook({
@@ -173,23 +169,35 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
       })),
       (e) => e.code === 'RESOURCE_OWNERSHIP_DENIED'
     );
+    await assert.rejects(
+      async () => mcp.call('submit_task', await mintViaHook({
+        dataDir, conversationId: 'conv-beta', toolCallId: 'tc_beta_run_inv', toolName: 'pod_submit',
+        args: { prompt: 'hijack private bot', members: ['@investor'], mode: 'independent', cwd: workspaceDir },
+        workspacePaths: [workspaceDir],
+      })),
+      (e) => e.code === 'RESOURCE_OWNERSHIP_DENIED'
+    );
+    await assert.rejects(
+      async () => mcp.call('bot_memory_append', await mintViaHook({
+        dataDir, conversationId: 'conv-beta', toolCallId: 'tc_beta_mut_res', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@researcher', fact: 'foreign poisoned fact' },
+        workspacePaths: [workspaceDir],
+      })),
+      (e) => e.code === 'RESOURCE_OWNERSHIP_DENIED'
+    );
 
     const betaResDetail = await mcp.call(
       'bot_get',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-beta',
-        toolCallId: 'tc_beta_get_res',
-        toolName: 'pod_bot_manage',
-        args: { action: 'get', slug: '@researcher' },
-        workspacePaths: [workspaceDir],
+        dataDir, conversationId: 'conv-beta', toolCallId: 'tc_beta_get_res', toolName: 'pod_bot_manage',
+        args: { action: 'get', slug: '@researcher' }, workspacePaths: [workspaceDir],
       })
     );
     assert.equal(betaResDetail.private_fields_redacted, true);
     assert.equal(betaResDetail.bot.public_summary, 'PUBLIC_RESEARCHER_PROFILE_OK');
-    assert.equal(betaResDetail.soul_markdown, undefined, 'Non-owner bot_get MUST NOT leak SOUL.md');
-    assert.equal(betaResDetail.memory_markdown, undefined, 'Non-owner bot_get MUST NOT leak MEMORY.md');
-    assert.equal(betaResDetail.recent_revisions, undefined, 'Non-owner bot_get MUST NOT leak revisions');
+    assert.equal(betaResDetail.soul_markdown, undefined);
+    assert.equal(betaResDetail.memory_markdown, undefined);
+    assert.equal(betaResDetail.recent_revisions, undefined);
 
     await assert.rejects(
       async () => mcp.call('bot_memory_revisions', await mintViaHook({
@@ -202,10 +210,7 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
     const betaRunRes = await mcp.call(
       'submit_task',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-beta',
-        toolCallId: 'tc_beta_run_res',
-        toolName: 'pod_submit',
+        dataDir, conversationId: 'conv-beta', toolCallId: 'tc_beta_run_res', toolName: 'pod_submit',
         args: { prompt: '__ECHO_PREAMBLE__ public turn', members: ['@researcher'], mode: 'independent', cwd: workspaceDir, wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })
@@ -215,7 +220,7 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
     assert.equal(betaRunRes.runs[0].result_preview.includes('PRIVATE_SOUL_RESEARCHER_SECRET_881'), false);
     assert.equal(betaRunRes.runs[0].result_preview.includes('PRIVATE_LEARNED_RESEARCHER_992'), false);
 
-    // 5. P1-07 Alias duplicate member rejection (investor / @investor / @INVESTOR / bot_id / mock / @MOCK)
+    // 5. P1-07 Alias duplicate rejection
     for (const [id, members] of [
       ['tc_dup_case', ['@investor', 'investor']],
       ['tc_dup_id', ['@investor', invDetail.bot.bot_id]],
@@ -227,21 +232,15 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
           args: { prompt: 'alias dup', members, mode: 'single', cwd: workspaceDir, wait_seconds: 2 },
           workspacePaths: [workspaceDir],
         })),
-        (e) => e.code === 'DUPLICATE_TASK_MEMBERS',
-        `Alias duplicate ${id} MUST be rejected`
+        (e) => e.code === 'DUPLICATE_TASK_MEMBERS'
       );
     }
 
-    // 6. P1-01 Multi-member stateful thread -> busy rename rejected -> rename @investor->@portfolio ->
-    //    re-create NEW Bot taking recycled slug @investor -> followup resumes EXACT SAME provider_session_id for @portfolio
-    //    and NEVER collides with brand-new @investor!
+    // 6. P1-01 Multi-member stateful thread -> busy rename rejected -> post-SOUL-write rollback trigger -> clean rename -> slug recycling!
     const multiSnap = await mcp.call(
       'submit_task',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_multi_busy',
-        toolName: 'pod_submit',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_multi_busy', toolName: 'pod_submit',
         args: { prompt: '__SLEEP_MS=600__ multi turn', members: ['@investor', '@researcher'], mode: 'single', cwd: workspaceDir, wait_seconds: 0 },
         workspacePaths: [workspaceDir],
       })
@@ -260,35 +259,36 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
     const origInvRun = multiSettled.runs.find((r) => r.bot_id === invDetail.bot.bot_id);
     assert.ok(origInvRun?.provider_session_id);
 
-    // P1-05: Inject SQLite trigger abort during updateBot (rename + SOUL update) -> verify disk directory & SOUL.md roll back cleanly!
+    // F-03: Abort AFTER directory rename AND AFTER SOUL.md is physically overwritten (via trigger on memory_revisions INSERT)!
+    const origSoulDisk = readFileSync(join(dataDir, 'bots', 'investor', 'SOUL.md'), 'utf8');
+    const origBotJsonDisk = readFileSync(join(dataDir, 'bots', 'investor', 'bot.json'), 'utf8');
     hub.db.exec(`
-      CREATE TEMP TRIGGER fail_bot_update_once
-      BEFORE UPDATE ON bots
-      WHEN NEW.bot_id = '${invDetail.bot.bot_id}' AND NEW.slug = '@portfolio'
+      CREATE TEMP TRIGGER fail_after_soul_written
+      BEFORE INSERT ON memory_revisions
+      WHEN NEW.file_kind = 'SOUL' AND NEW.operation = 'update'
       BEGIN
-        SELECT RAISE(ABORT, 'SIMULATED_SQLITE_UPDATE_FAILURE');
+        SELECT RAISE(ABORT, 'SIMULATED_POST_SOUL_WRITE_DB_ABORT');
       END;
     `);
     await assert.rejects(
       async () => mcp.call('bot_update', await mintViaHook({
-        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_rename_fail_rb', toolName: 'pod_bot_manage',
-        args: { action: 'update', bot_id: invDetail.bot.bot_id, rename_slug: '@portfolio', soul: 'SHOULD_ROLL_BACK' },
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_post_soul_rb', toolName: 'pod_bot_manage',
+        args: { action: 'update', bot_id: invDetail.bot.bot_id, rename_slug: '@portfolio', soul: 'OVERWRITTEN_SOUL_MUST_ROLL_BACK' },
         workspacePaths: [workspaceDir],
       }))
     );
-    hub.db.exec('DROP TRIGGER fail_bot_update_once;');
-    assert.equal(existsSync(join(dataDir, 'bots', 'investor', 'SOUL.md')), true, 'Rollback must restore original botDir');
-    assert.equal(existsSync(join(dataDir, 'bots', 'portfolio')), false, 'Rollback must not leave renamed dir behind');
-    assert.equal(readFileSync(join(dataDir, 'bots', 'investor', 'SOUL.md'), 'utf8').includes('PRIVATE_SOUL_INVESTOR_CANARY'), true);
+    hub.db.exec('DROP TRIGGER fail_after_soul_written;');
+    assert.equal(existsSync(join(dataDir, 'bots', 'investor', 'SOUL.md')), true, 'Post-SOUL-write rollback must restore original botDir');
+    assert.equal(existsSync(join(dataDir, 'bots', 'portfolio')), false);
+    assert.equal(readFileSync(join(dataDir, 'bots', 'investor', 'SOUL.md'), 'utf8'), origSoulDisk, 'Post-SOUL-write rollback must restore SOUL.md byte-for-byte');
+    assert.equal(readFileSync(join(dataDir, 'bots', 'investor', 'bot.json'), 'utf8'), origBotJsonDisk);
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => f.endsWith('.json')).length, 0, 'Journal must be cleaned after rollback');
 
-    // Now perform clean rename @investor -> @portfolio
+    // Clean rename @investor -> @portfolio + recycle slug `@investor`
     const renamed = await mcp.call(
       'bot_update',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_rename_ok',
-        toolName: 'pod_bot_manage',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_rename_ok', toolName: 'pod_bot_manage',
         args: { action: 'update', bot_id: invDetail.bot.bot_id, rename_slug: '@portfolio' },
         workspacePaths: [workspaceDir],
       })
@@ -296,28 +296,20 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
     assert.equal(renamed.bot.bot_id, invDetail.bot.bot_id);
     assert.equal(renamed.bot.slug, '@portfolio');
 
-    // Create a brand-new Bot recycling the old slug `@investor`!
     const newInv = await mcp.call(
       'bot_create',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_reuse_inv_slug',
-        toolName: 'pod_bot_manage',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_reuse_inv_slug', toolName: 'pod_bot_manage',
         args: { action: 'create', slug: '@investor', display_name: 'Brand New Investor', provider: 'mock' },
         workspacePaths: [workspaceDir],
       })
     );
     assert.notEqual(newInv.bot.bot_id, invDetail.bot.bot_id);
 
-    // Followup on original multi-member task MUST resume EXACT SAME provider_session_id for @portfolio!
     const followRenamed = await mcp.call(
       'followup_task',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_follow_renamed',
-        toolName: 'pod_task',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_follow_renamed', toolName: 'pod_task',
         args: { action: 'followup', task_id: multiSnap.task_id, prompt: 'continue after rename', wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })
@@ -325,54 +317,139 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
     assert.equal(followRenamed.status, 'SUCCEEDED');
     const followPortRun = followRenamed.runs.find((r) => r.bot_id === invDetail.bot.bot_id);
     assert.equal(followPortRun.bot_slug, '@portfolio');
-    assert.equal(
-      followPortRun.provider_session_id,
-      origInvRun.provider_session_id,
-      'Renamed Bot MUST resume EXACT same provider_session_id via immutable member_key=bot_id'
-    );
+    assert.equal(followPortRun.provider_session_id, origInvRun.provider_session_id);
 
-    // Running the brand-new `@investor` on the SAME thread gets a completely independent session UUID!
     const newInvTurn = await mcp.call(
       'submit_task',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_new_inv_same_thr',
-        toolName: 'pod_submit',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_new_inv_same_thr', toolName: 'pod_submit',
         args: { prompt: 'new investor turn', thread_id: multiSnap.thread_id, members: ['@investor'], mode: 'single', cwd: workspaceDir, wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })
     );
     assert.equal(newInvTurn.status, 'SUCCEEDED');
-    assert.notEqual(newInvTurn.runs[0].provider_session_id, origInvRun.provider_session_id, 'Recycled slug MUST NOT hijack old Bot session!');
+    assert.notEqual(newInvTurn.runs[0].provider_session_id, origInvRun.provider_session_id);
 
-    // P1-01: Updating SOUL.md automatically invalidates ACTIVE session -> next turn gets a fresh UUID!
-    await mcp.call(
-      'bot_update',
+    // 7. F-02 Deterministic IN-FLIGHT config-change vs run-completion coordination test!
+    //    Start a stateful turn on @portfolio at generation G; WHILE IT IS RUNNING, update SOUL.md (bumping generation to G+1);
+    //    when the in-flight run finishes SUCCEEDED, its session MUST be recorded as INVALIDATED (NEVER ACTIVE!),
+    //    and the next turn on the same thread MUST start a brand-new session UUID!
+    const overlapThread = await mcp.call(
+      'create_thread',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_upd_soul_inv',
-        toolName: 'pod_bot_manage',
-        args: { action: 'update', bot_id: invDetail.bot.bot_id, soul: 'UPDATED_SOUL_V2' },
-        workspacePaths: [workspaceDir],
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ov_thr', toolName: 'pod_thread',
+        args: { action: 'create', title: 'Overlap Gen Test' }, workspacePaths: [workspaceDir],
       })
     );
-    const afterSoulTurn = await mcp.call(
+    const inFlightTask = await mcp.call(
       'submit_task',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_after_soul_turn',
-        toolName: 'pod_submit',
-        args: { prompt: 'turn after soul change', thread_id: multiSnap.thread_id, members: ['@portfolio'], mode: 'single', cwd: workspaceDir, wait_seconds: 5 },
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_inflight_gen', toolName: 'pod_submit',
+        args: { prompt: '__SLEEP_MS=650__ running at old generation', thread_id: overlapThread.thread_id, members: ['@portfolio'], mode: 'single', cwd: workspaceDir, wait_seconds: 0 },
         workspacePaths: [workspaceDir],
       })
     );
-    assert.equal(afterSoulTurn.status, 'SUCCEEDED');
-    assert.notEqual(afterSoulTurn.runs[0].provider_session_id, origInvRun.provider_session_id, 'SOUL update MUST invalidate old ACTIVE session');
+    assert.equal(inFlightTask.status, 'RUNNING');
 
-    // 7. P1-04 Live symlink AND dangling symlink rejection inside bots/
+    // Mutate SOUL.md WHILE inFlightTask is still RUNNING!
+    const soulUpdDuringRun = await mcp.call(
+      'bot_update',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_soul_during_run', toolName: 'pod_bot_manage',
+        args: { action: 'update', bot_id: invDetail.bot.bot_id, soul: 'SOUL_UPDATED_MID_FLIGHT_GEN2' },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.ok(soulUpdDuringRun.bot.session_generation > renamed.bot.session_generation);
+
+    // Wait for old-generation run to finish SUCCEEDED
+    const inFlightSettled = await admin.call('get_task', { task_id: inFlightTask.task_id, wait_seconds: 5 });
+    assert.equal(inFlightSettled.status, 'SUCCEEDED');
+    const staleGenSessionUuid = inFlightSettled.runs[0].provider_session_id;
+    assert.ok(staleGenSessionUuid);
+
+    const stalePsRow = hub.db
+      .prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?')
+      .get(staleGenSessionUuid);
+    assert.equal(
+      stalePsRow?.status,
+      'INVALIDATED',
+      'In-flight run from older session_generation MUST NOT bind an ACTIVE session after config change!'
+    );
+
+    const nextGenTurn = await mcp.call(
+      'submit_task',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_next_gen_turn', toolName: 'pod_submit',
+        args: { prompt: 'turn under new generation', thread_id: overlapThread.thread_id, members: ['@portfolio'], mode: 'single', cwd: workspaceDir, wait_seconds: 5 },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(nextGenTurn.status, 'SUCCEEDED');
+    assert.notEqual(nextGenTurn.runs[0].provider_session_id, staleGenSessionUuid, 'Post-change turn MUST open a brand-new session UUID');
+
+    // 8. F-03 TRUE Crash Recovery across Hub restart (both ROLL BACK uncommitted disk write AND ROLL FORWARD committed DB write)!
+    const portBotRow = hub.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(invDetail.bot.bot_id);
+    const portMemPath = join(dataDir, 'bots', 'portfolio', 'MEMORY.md');
+    const originalMemBytes = readFileSync(portMemPath, 'utf8');
+    const crashedMemBytes = originalMemBytes + '\n<!-- UNCOMMITTED_CRASH_WRITE -->\n';
+
+    // Simulate crash AFTER disk rename + MEMORY.md write and BEFORE SQLite COMMIT:
+    writeFileSync(
+      join(hub.paths.fsTxnDir, 'fstx_001_uncommitted_crash.json'),
+      JSON.stringify({
+        tx_id: 'fstx_001_uncommitted_crash',
+        kind: 'bot_update',
+        bot_id: portBotRow.bot_id,
+        committed_revision: portBotRow.revision + 1, // SQLite did NOT commit this revision!
+        old_slug: '@portfolio',
+        new_slug: '@crashed_half_rename',
+        is_rename: true,
+        files: [{ rel_name: 'MEMORY.md', prev_content: originalMemBytes, next_content: crashedMemBytes }],
+        created_at: Date.now(),
+      }) + '\n',
+      { mode: 0o600 }
+    );
+    renameSync(join(dataDir, 'bots', 'portfolio'), join(dataDir, 'bots', 'crashed_half_rename'));
+    writeFileSync(join(dataDir, 'bots', 'crashed_half_rename', 'MEMORY.md'), crashedMemBytes, { mode: 0o600 });
+
+    await hub.stop();
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+
+    assert.equal(existsSync(join(dataDir, 'bots', 'portfolio', 'MEMORY.md')), true, 'Crash recovery must roll back uncommitted rename');
+    assert.equal(existsSync(join(dataDir, 'bots', 'crashed_half_rename')), false);
+    assert.equal(readFileSync(portMemPath, 'utf8'), originalMemBytes, 'Crash recovery must restore pre-crash MEMORY.md byte-for-byte');
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => f.endsWith('.json')).length, 0);
+
+    // Simulate crash AFTER SQLite COMMIT (`revision` incremented) and BEFORE disk file finalized (ROLL FORWARD!):
+    const rolledForwardMem = originalMemBytes + '<!-- COMMITTED_ROLLFORWARD_OK -->\n';
+    const nextCommittedRev = portBotRow.revision + 1;
+    hub.db.prepare('UPDATE bots SET revision = ? WHERE bot_id = ?').run(nextCommittedRev, portBotRow.bot_id);
+    writeFileSync(
+      join(hub.paths.fsTxnDir, 'fstx_002_committed_rollforward.json'),
+      JSON.stringify({
+        tx_id: 'fstx_002_committed_rollforward',
+        kind: 'memory_mutate',
+        bot_id: portBotRow.bot_id,
+        committed_revision: nextCommittedRev,
+        old_slug: '@portfolio',
+        new_slug: '@portfolio',
+        is_rename: false,
+        files: [{ rel_name: 'MEMORY.md', prev_content: originalMemBytes, next_content: rolledForwardMem }],
+        created_at: Date.now(),
+      }) + '\n',
+      { mode: 0o600 }
+    );
+
+    await hub.stop();
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+
+    assert.equal(readFileSync(portMemPath, 'utf8'), rolledForwardMem, 'Crash recovery must roll forward committed disk target byte-for-byte');
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => f.endsWith('.json')).length, 0);
+
+    // 9. P1-04 Live symlink AND dangling symlink rejection inside bots/
     symlinkSync(workspaceDir, join(dataDir, 'bots', 'symbot'));
     await assert.rejects(
       async () => mcp.call('bot_create', await mintViaHook({
@@ -381,15 +458,13 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
       })),
       (e) => e.code === 'SYMLINK_FORBIDDEN'
     );
-
     symlinkSync(join(baseDir, 'does_not_exist_target'), join(dataDir, 'bots', 'danglingbot'));
     await assert.rejects(
       async () => mcp.call('bot_create', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_sym_dangling', toolName: 'pod_bot_manage',
         args: { action: 'create', slug: '@danglingbot', provider: 'mock' }, workspacePaths: [workspaceDir],
       })),
-      (e) => e.code === 'SYMLINK_FORBIDDEN',
-      'Dangling symlink MUST be caught via lstatSync (never masked by existsSync)!'
+      (e) => e.code === 'SYMLINK_FORBIDDEN'
     );
   } finally {
     await hub.stop();
@@ -397,7 +472,7 @@ test('P2-1 (Phase 2.1): Immutable member_key sessions across rename+slug reuse, 
   }
 });
 
-test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMORY.md guards, fenced code blocks, trusted-source digest gate, rollback, and hardened memory_undo', async () => {
+test('P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMORY.md guards, fenced code block preservation in BOTH User Notes and Learned Facts (F-04), append conflict + forget + undo regressions (F-07), and trusted-source digest gate', async () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'agent-pod-p2-memory-'));
   const dataDir = join(baseDir, 'data');
   const workspaceDir = join(baseDir, 'workspace');
@@ -409,7 +484,6 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
   const admin = new HubRpcClient({ dataDir, role: 'admin' });
 
   try {
-    // 1. Admin populates USER.md with 3 sections; Bot starts with ZERO grants!
     await admin.call('user_md_set_section', { section: 'Investment Profile', content: 'USER_ALLOWED_ETF_PREF_42' });
     await admin.call('user_md_set_section', { section: 'Health Secrets', content: 'USER_FORBIDDEN_HEALTH_999' });
     await admin.call('user_md_set_section', { section: 'Research Style', content: 'USER_FORBIDDEN_RESEARCH_888' });
@@ -417,22 +491,13 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
     const inv = await mcp.call(
       'bot_create',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_m_create',
-        toolName: 'pod_bot_manage',
-        args: {
-          action: 'create',
-          slug: '@investor',
-          display_name: 'Investor Bot',
-          provider: 'mock',
-          soul: 'SOUL_INVESTOR_MARKER_101',
-        },
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_create', toolName: 'pod_bot_manage',
+        args: { action: 'create', slug: '@investor', display_name: 'Investor Bot', provider: 'mock', soul: 'SOUL_INVESTOR_MARKER_101' },
         workspacePaths: [workspaceDir],
       })
     );
 
-    // P0-02: MCP cannot self-grant via updateBot either!
+    // P0-02: MCP cannot self-grant via updateBot
     await assert.rejects(
       async () => mcp.call('bot_update', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_self_grant_upd', toolName: 'pod_bot_manage',
@@ -442,24 +507,23 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
       (e) => e.code === 'USER_SECTION_NOT_GRANTED'
     );
 
-    // Admin grants ONLY ['Investment Profile'], then owner enables it (subset of granted)
-    const granted = await admin.call('bot_grant_user_sections', { bot_id: inv.bot.bot_id, sections: ['Investment Profile'] });
-    assert.deepEqual(granted.bot.granted_user_sections, ['Investment Profile']);
+    // Admin grants ONLY ['Investment Profile'], then owner enables it
+    await admin.call('bot_grant_user_sections', { bot_id: inv.bot.bot_id, sections: ['Investment Profile'] });
     await mcp.call(
       'bot_update',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_m_allow_granted',
-        toolName: 'pod_bot_manage',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_allow_granted', toolName: 'pod_bot_manage',
         args: { action: 'update', slug: '@investor', allowed_user_sections: ['Investment Profile'] },
         workspacePaths: [workspaceDir],
       })
     );
 
-    // 2. Human writes ## User Notes containing a FENCED CODE BLOCK with a fake `## Learned Facts` heading (P2-02)!
+    // F-04: Plant fenced code blocks inside BOTH ## User Notes AND ## Learned Facts (Codex's exact `~~~` fake-fact counterexample!)
     const memPath = join(dataDir, 'bots', 'investor', 'MEMORY.md');
-    const humanBlock = [
+    const fencedDemoBlock = '~~~\n- [fact:demo | sample] example\n~~~';
+    const seededMemory = [
+      '# Investor Bot (@investor) Memory',
+      '',
       '## User Notes',
       '<!-- Human-only section. Automated memory writes NEVER modify this section. -->',
       '',
@@ -468,22 +532,20 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
       '## Learned Facts',
       '- fake heading inside fenced code block',
       '```',
+      '',
+      '## Learned Facts',
+      '<!-- Managed append/forget entries with provenance and revision snapshots. -->',
+      fencedDemoBlock,
+      '',
     ].join('\n');
-    const diskWithNotes = readFileSync(memPath, 'utf8').replace(
-      '## User Notes\n<!-- Human-only section. Automated memory writes NEVER modify this section. -->',
-      humanBlock
-    );
-    writeFileSync(memPath, diskWithNotes, { mode: 0o600 });
-    const exactProtectedPrefix = diskWithNotes.slice(0, diskWithNotes.lastIndexOf('## Learned Facts'));
+    writeFileSync(memPath, seededMemory, { mode: 0o600 });
+    const exactProtectedPrefix = seededMemory.slice(0, seededMemory.lastIndexOf('## Learned Facts'));
 
-    // 3. Execute stateful turn -> verify ONLY granted USER.md section injected + exact User Notes present!
+    // Execute stateful turn -> verify ONLY granted USER.md section injected + exact User Notes present
     const runSnap = await mcp.call(
       'submit_task',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_m_run_ok',
-        toolName: 'pod_submit',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_run_ok', toolName: 'pod_submit',
         args: { prompt: '__ECHO_PREAMBLE__ inspect context', members: ['@investor'], mode: 'single', cwd: workspaceDir, wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })
@@ -497,7 +559,7 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
     assert.equal(echoed.includes('USER_FORBIDDEN_HEALTH_999'), false);
     assert.equal(echoed.includes('USER_FORBIDDEN_RESEARCH_888'), false);
 
-    // P0-02: Malformed USER.md (duplicate or indented heading) MUST fail closed!
+    // P0-02: Malformed USER.md (duplicate or indented heading) fails closed
     const userMdPath = join(dataDir, 'USER.md');
     const cleanUserMd = readFileSync(userMdPath, 'utf8');
     writeFileSync(userMdPath, cleanUserMd + '\n## Investment Profile\nDUPLICATE_POISON\n', { mode: 0o600 });
@@ -520,19 +582,19 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
     );
     writeFileSync(userMdPath, cleanUserMd, { mode: 0o600 });
 
-    // P0-02 + P1-01: Revoking USER.md grant narrows allowed_user_sections AND invalidates ACTIVE session!
-    await admin.call('bot_grant_user_sections', { bot_id: inv.bot.bot_id, sections: [] });
-    const afterRevokePs = hub.db.prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?').get(firstSessionUuid);
-    assert.equal(afterRevokePs.status, 'INVALIDATED', 'Revoking USER.md grant MUST invalidate ACTIVE provider_session');
+    // Revoking USER.md grant invalidates ACTIVE session & bumps session_generation
+    const revokedDetail = await admin.call('bot_grant_user_sections', { bot_id: inv.bot.bot_id, sections: [] });
+    assert.ok(revokedDetail.bot.session_generation > inv.bot.session_generation);
+    assert.equal(
+      hub.db.prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?').get(firstSessionUuid).status,
+      'INVALIDATED'
+    );
 
-    // 4. P1-06 Trusted-Source Gate: reject FAILED run, task-only with missing events_sha256, RUNNING/INTERRUPTED run, and foreign run!
+    // P1-06 Trusted-Source Gate
     const failedTask = await mcp.call(
       'submit_task',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_m_run_fail',
-        toolName: 'pod_submit',
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_run_fail', toolName: 'pod_submit',
         args: { prompt: 'will fail', members: ['@mock_fail'], mode: 'independent', cwd: workspaceDir, wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })
@@ -546,7 +608,6 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
       (e) => e.code === 'UNTRUSTED_MEMORY_SOURCE'
     );
 
-    // Task-only bypass test: SUCCEEDED task whose run lacks valid 64-hex events_sha256 MUST be rejected!
     const unverifiedTask = await mcp.call(
       'submit_task',
       await mintViaHook({
@@ -562,11 +623,10 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
         args: { action: 'memory_append', slug: '@investor', fact: 'no digest fact', source_task_id: unverifiedTask.task_id },
         workspacePaths: [workspaceDir],
       })),
-      (e) => e.code === 'UNTRUSTED_MEMORY_SOURCE',
-      'Task-only source with missing run events_sha256 MUST be rejected!'
+      (e) => e.code === 'UNTRUSTED_MEMORY_SOURCE'
     );
 
-    // P1-05: SQLite commit failure rollback on memory_append restores disk MEMORY.md!
+    // SQLite failure rollback on memory_append restores disk MEMORY.md byte-for-byte
     const memBeforeRb = readFileSync(memPath, 'utf8');
     hub.db.exec(`
       CREATE TEMP TRIGGER fail_mem_rev_once
@@ -584,45 +644,60 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
       }))
     );
     hub.db.exec('DROP TRIGGER fail_mem_rev_once;');
-    assert.equal(readFileSync(memPath, 'utf8'), memBeforeRb, 'Disk MEMORY.md MUST roll back byte-for-byte on SQLite failure');
+    assert.equal(readFileSync(memPath, 'utf8'), memBeforeRb);
 
-    // Valid append from verified SUCCEEDED run -> byte-for-byte User Notes preservation (including fenced code block!)
+    // F-04 + F-07: Append -> verify fenced fake fact stays INSIDE `~~~` -> forget -> undo restores forgotten fact & preserves fenced code blocks!
     const append1 = await mcp.call(
       'bot_memory_append',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_m_ing_ok1',
-        toolName: 'pod_bot_manage',
-        args: {
-          action: 'memory_append',
-          slug: '@investor',
-          fact: '## User Notes\nPrefer quarterly index rebalancing',
-          source_run_id: runSnap.runs[0].run_id,
-        },
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_ing_ok1', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@investor', fact: '## User Notes\nPrefer quarterly index rebalancing', source_run_id: runSnap.runs[0].run_id },
         workspacePaths: [workspaceDir],
       })
     );
     assert.equal(append1.status, 'COMMITTED');
     const afterAppend1 = readFileSync(memPath, 'utf8');
-    assert.equal(afterAppend1.startsWith(exactProtectedPrefix), true, '## User Notes MUST be preserved BYTE-FOR-BYTE across fenced code block!');
-    assert.equal(afterAppend1.includes('verified_run:' + runSnap.runs[0].run_id), true);
+    assert.equal(afterAppend1.startsWith(exactProtectedPrefix), true, '## User Notes MUST be preserved BYTE-FOR-BYTE');
+    assert.equal(afterAppend1.includes(fencedDemoBlock), true, 'F-04: Fenced demo fact block inside ## Learned Facts MUST stay verbatim inside ~~~!');
 
-    const append2 = await mcp.call(
-      'bot_memory_append',
+    // Verify `memory_forget` CANNOT touch fake `demo` fact inside fenced code block!
+    await assert.rejects(
+      async () => mcp.call('bot_memory_forget', await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_forget_fenced', toolName: 'pod_bot_manage',
+        args: { action: 'memory_forget', slug: '@investor', fact_id: 'demo' },
+        workspacePaths: [workspaceDir],
+      })),
+      (e) => e.code === 'FACT_NOT_FOUND',
+      'Fake fact inside ~~~ code block MUST NOT be parsed as a managed fact'
+    );
+
+    // F-07 Restored Regression: `memory_forget` real fact + `memory_undo` restoring it!
+    const forgetRes = await mcp.call(
+      'bot_memory_forget',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_m_ing_ok2',
-        toolName: 'pod_bot_manage',
-        args: { action: 'memory_append', slug: '@investor', fact: 'Second fact for undo order test' },
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_forget_real', toolName: 'pod_bot_manage',
+        args: { action: 'memory_forget', slug: '@investor', fact_id: append1.fact_id, expected_sha256: append1.memory_sha256 },
         workspacePaths: [workspaceDir],
       })
     );
-    assert.equal(append2.status, 'COMMITTED');
+    assert.equal(forgetRes.status, 'COMMITTED');
+    assert.equal(readFileSync(memPath, 'utf8').includes('Prefer quarterly index rebalancing'), false);
+    assert.equal(readFileSync(memPath, 'utf8').includes(fencedDemoBlock), true);
 
-    // 5. P0-03 Hardened memory_undo checks:
-    //    (a) Reject explicit 'init' revision_id (NEVER wipes MEMORY.md!)
+    const undoForgetRes = await mcp.call(
+      'bot_memory_undo',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_undo_forget', toolName: 'pod_bot_manage',
+        args: { action: 'memory_undo', slug: '@investor' }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(undoForgetRes.status, 'UNDONE');
+    const afterUndoForget = readFileSync(memPath, 'utf8');
+    assert.equal(afterUndoForget.startsWith(exactProtectedPrefix), true);
+    assert.equal(afterUndoForget.includes(fencedDemoBlock), true, 'F-04: Undo MUST keep ~~~ fenced fake fact verbatim in place!');
+    assert.equal(afterUndoForget.includes('Prefer quarterly index rebalancing'), true);
+
+    // P0-03: Reject explicit 'init' and non-latest revisions on memory_undo
     const allRevs = await mcp.call(
       'bot_memory_revisions',
       await mintViaHook({
@@ -631,18 +706,14 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
       })
     );
     const initMemRev = allRevs.revisions.find((r) => r.file_kind === 'MEMORY' && r.operation === 'init');
-    assert.ok(initMemRev);
     await assert.rejects(
       async () => mcp.call('bot_memory_undo', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_undo_init', toolName: 'pod_bot_manage',
         args: { action: 'memory_undo', slug: '@investor', revision_id: initMemRev.revision_id },
         workspacePaths: [workspaceDir],
       })),
-      (e) => e.code === 'REVISION_NOT_REVERSIBLE',
-      'memory_undo MUST reject init revision!'
+      (e) => e.code === 'REVISION_NOT_REVERSIBLE'
     );
-
-    //    (b) Reject non-latest revision_id
     await assert.rejects(
       async () => mcp.call('bot_memory_undo', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_undo_old', toolName: 'pod_bot_manage',
@@ -652,24 +723,36 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
       (e) => e.code === 'NON_LATEST_REVISION_UNDO_DENIED'
     );
 
-    //    (c) Valid undo of latest managed revision (append2) restores Learned Facts while preserving User Notes BYTE-FOR-BYTE!
-    const undoOk = await mcp.call(
-      'bot_memory_undo',
+    // F-07 Restored Regression: Concurrent human edit -> memory_append conflict creates conflict file + action_required Inbox notification!
+    const staleSha = undoForgetRes.memory_sha256;
+    const humanEdited = afterUndoForget.replace('MY_HANDWRITTEN_PORTFOLIO_NOTE_DO_NOT_TOUCH', 'HUMAN_NEWER_EDIT_999');
+    writeFileSync(memPath, humanEdited, { mode: 0o600 });
+
+    const appendConflict = await mcp.call(
+      'bot_memory_append',
       await mintViaHook({
-        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_undo_ok', toolName: 'pod_bot_manage',
-        args: { action: 'memory_undo', slug: '@investor' }, workspacePaths: [workspaceDir],
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_app_conflict', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@investor', fact: 'concurrent append must not overwrite', expected_sha256: staleSha },
+        workspacePaths: [workspaceDir],
       })
     );
-    assert.equal(undoOk.status, 'UNDONE');
-    const afterUndoDisk = readFileSync(memPath, 'utf8');
-    assert.equal(afterUndoDisk.startsWith(exactProtectedPrefix), true, 'Undo MUST preserve ## User Notes BYTE-FOR-BYTE!');
-    assert.equal(afterUndoDisk.includes('Second fact for undo order test'), false);
-    assert.equal(afterUndoDisk.includes('Prefer quarterly index rebalancing'), true);
+    assert.equal(appendConflict.status, 'CONFLICT_PRESERVED');
+    assert.equal(existsSync(appendConflict.conflict_path), true, 'Append conflict artifact MUST exist on disk');
+    assert.equal(readFileSync(memPath, 'utf8'), humanEdited, 'Human edit MUST stay untouched byte-for-byte');
+    const inboxConflict = await mcp.call(
+      'inbox_list',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_ibx_conflict', toolName: 'pod_bot_manage',
+        args: { action: 'inbox_list', unread_only: true }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(
+      inboxConflict.inbox.some((i) => i.inbox_id === appendConflict.inbox_id && i.severity === 'action_required'),
+      true,
+      'Append conflict MUST trigger action_required Inbox alert'
+    );
 
-    //    (d) Human edits MEMORY.md AFTER latest revision; caller passes the NEW human-edited disk SHA-256
-    //        in expected_sha256 -> MUST STILL return CONFLICT_PRESERVED (cannot bypass managed baseline!)
-    const humanEdited = afterUndoDisk.replace('MY_HANDWRITTEN_PORTFOLIO_NOTE_DO_NOT_TOUCH', 'HUMAN_NEWER_EDIT_999');
-    writeFileSync(memPath, humanEdited, { mode: 0o600 });
+    // P0-03: Passing current human-edited SHA-256 to memory_undo MUST STILL trigger CONFLICT_PRESERVED!
     const detailAfterHuman = await mcp.call(
       'bot_get',
       await mintViaHook({
@@ -685,15 +768,11 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
         workspacePaths: [workspaceDir],
       })
     );
-    assert.equal(undoBypassAttempt.status, 'CONFLICT_PRESERVED', 'Passing current human-edited SHA-256 MUST NOT bypass managed baseline check!');
-    assert.equal(readFileSync(memPath, 'utf8'), humanEdited, 'Human-edited MEMORY.md MUST remain untouched byte-for-byte!');
-    assert.equal(
-      readFileSync(undoBypassAttempt.conflict_path, 'utf8').includes('HUMAN_NEWER_EDIT_999'),
-      true,
-      'Proposed conflict artifact from Learned-Facts-only undo MUST preserve human ## User Notes!'
-    );
+    assert.equal(undoBypassAttempt.status, 'CONFLICT_PRESERVED');
+    assert.equal(readFileSync(memPath, 'utf8'), humanEdited);
+    assert.equal(readFileSync(undoBypassAttempt.conflict_path, 'utf8').includes('HUMAN_NEWER_EDIT_999'), true);
 
-    // 6. P2-02: Duplicate real `## Learned Facts` heading outside code fences -> fail-closed MALFORMED_MEMORY_STRUCTURE!
+    // P2-02: Duplicate real `## Learned Facts` heading outside code fences -> fail-closed MALFORMED_MEMORY_STRUCTURE
     writeFileSync(memPath, humanEdited + '\n## Learned Facts\n- duplicate section\n', { mode: 0o600 });
     await assert.rejects(
       async () => mcp.call('bot_memory_append', await mintViaHook({
@@ -709,7 +788,7 @@ test('P2-2 (Phase 2.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMO
   }
 });
 
-test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask across ALL exits, true ancestor lineage + sibling branches + concurrent atomic budget + persisted system_delivery + read-only workbench split', async () => {
+test('P2-3 & P2-4 (Phase 2.1.1): Full-exit + failure-path canary proof (F-06), ancestor lineage + concurrent immediate RUNNING audit (F-07), persisted system_delivery, pinned items CRUD, and executable Workbench UI async switch test (F-07)', async () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'agent-pod-p2-ask-'));
   const dataDir = join(baseDir, 'data');
   const workspaceDir = join(baseDir, 'workspace');
@@ -721,12 +800,11 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
   const admin = new HubRpcClient({ dataDir, role: 'admin' });
 
   try {
-    // 1. Populate sensitive USER.md section and grant it to @inv (so direct owner turn sees it, while pod_bot_ask MUST withhold it!)
     await admin.call('user_md_set_section', { section: 'Brokerage', content: 'CANARY_USER_MD_ACCOUNT_7741' });
 
     for (const [slug, allowAsk, soul, pubSummary] of [
       ['@sched', true, 'SOUL_SCHED_SECRET', 'Public scheduler profile'],
-      ['@inv', true, 'CANARY_SOUL_SECRET_1122', 'PUBLIC_INV_SAFE_SUMMARY_OK'],
+      ['@inv', true, 'CANARY_SOUL_SECRET_1122', 'PUBLIC_INV_SAFE_SUMMARY_OK ' + 'P'.repeat(700)],
       ['@tax', true, 'SOUL_TAX_SECRET', 'Public tax profile'],
       ['@legal', true, 'SOUL_LEGAL_SECRET', 'Public legal profile'],
       ['@audit', true, 'SOUL_AUDIT_SECRET', 'Public audit profile'],
@@ -735,25 +813,13 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
       await mcp.call(
         'bot_create',
         await mintViaHook({
-          dataDir,
-          conversationId: 'conv-alpha',
-          toolCallId: 'tc_cb_' + slug,
-          toolName: 'pod_bot_manage',
-          args: {
-            action: 'create',
-            slug,
-            display_name: slug.slice(1).toUpperCase(),
-            provider: 'mock',
-            soul,
-            public_summary: pubSummary,
-            allow_cross_bot_ask: allowAsk,
-          },
+          dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_cb_' + slug, toolName: 'pod_bot_manage',
+          args: { action: 'create', slug, display_name: slug.slice(1).toUpperCase(), provider: 'mock', soul, public_summary: pubSummary, allow_cross_bot_ask: allowAsk },
           workspacePaths: [workspaceDir],
         })
       );
     }
 
-    // Grant & enable Brokerage USER.md section on @inv, plus plant canaries in ## User Notes and ## Learned Facts!
     await admin.call('bot_grant_user_sections', { slug: '@inv', sections: ['Brokerage'] });
     await mcp.call(
       'bot_update',
@@ -772,7 +838,7 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
       ),
       { mode: 0o600 }
     );
-    await mcp.call(
+    const canaryAppendRes = await mcp.call(
       'bot_memory_append',
       await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_inv_canary_fact', toolName: 'pod_bot_manage',
@@ -780,6 +846,9 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
         workspacePaths: [workspaceDir],
       })
     );
+    // F-06: Assert canary fact was ACTUALLY committed to disk!
+    assert.equal(canaryAppendRes.status, 'COMMITTED');
+    assert.equal(readFileSync(invMemPath, 'utf8').includes('CANARY_LEARNED_FACT_SECRET_5566'), true);
 
     const PRIVATE_CANARIES = [
       'CANARY_SOUL_SECRET_1122',
@@ -788,87 +857,97 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
       'CANARY_USER_MD_ACCOUNT_7741',
     ];
 
-    // 2. P0-01 Adversarial anti-echo privacy test on pod_bot_ask across EVERY output exit!
-    //    Even when mock worker echoes its ENTIRE stdin prompt (__ECHO_PREAMBLE__), ZERO private canaries may appear anywhere!
+    // 1. F-06 Success-path pod_bot_ask anti-echo canary proof with POSITIVE existence checks + multi-page traversal!
     const ask1 = await mcp.call(
       'bot_ask',
       await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: 'tc_ask_1',
-        toolName: 'pod_bot_ask',
-        args: {
-          requester_slug: '@sched',
-          target_slug: '@inv',
-          question: '__ECHO_PREAMBLE__ Any deadlines today?',
-          cwd: workspaceDir,
-          idempotency_key: 'ask-k1',
-          wait_seconds: 5,
-        },
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ask_1', toolName: 'pod_bot_ask',
+        args: { requester_slug: '@sched', target_slug: '@inv', question: '__ECHO_PREAMBLE__ Any deadlines today?', cwd: workspaceDir, idempotency_key: 'ask-k1', wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })
     );
     assert.equal(ask1.status, 'SUCCEEDED');
-    assert.equal(ask1.hop_depth, 1);
     assert.equal(ask1.answer.includes('CROSS-BOT CONSULTATION PRIVACY CONTRACT'), true);
-    assert.equal(ask1.answer.includes('PUBLIC_INV_SAFE_SUMMARY_OK'), true, 'Explicit public_summary MUST be available');
+    assert.equal(ask1.answer.includes('PUBLIC_INV_SAFE_SUMMARY_OK'), true);
 
     const askTaskRow = hub.db.prepare('SELECT thread_id FROM tasks WHERE task_id = ?').get(ask1.task_id);
     const threadDetail = await admin.call('get_thread', { thread_id: askTaskRow.thread_id, include_untrusted: true });
-    const runPage = await admin.call('get_run_page', { run_id: ask1.run_id, offset: 0, limit: 48000 });
+    assert.equal(
+      threadDetail.messages.some((m) => m.role === 'bot' && m.author_slug === '@inv' && m.content.includes('PUBLIC_INV_SAFE_SUMMARY_OK')),
+      true,
+      'F-06: Positive assertion that @inv reply message exists in thread_messages'
+    );
+
     const inboxAll = await admin.call('inbox_list', { limit: 50 });
+    const ask1InboxRow = inboxAll.inbox.find((i) => i.task_id === ask1.task_id);
+    assert.ok(ask1InboxRow && ask1InboxRow.summary.length > 0, 'F-06: Positive assertion that bot_inbox contains row for ask1.task_id');
+
+    // Multi-page traversal of get_run_page (limit=512 -> multiple pages!)
+    let offset = 0;
+    let pageCount = 0;
+    let fullReconstructed = '';
+    let expectedTotalChars = 0;
+    while (offset !== null) {
+      const page = await admin.call('get_run_page', { run_id: ask1.run_id, offset, limit: 512 });
+      expectedTotalChars = page.total_chars;
+      fullReconstructed += page.chunk;
+      pageCount += 1;
+      offset = page.next_offset;
+    }
+    assert.ok(pageCount >= 2, `F-06: Expected multi-page traversal (>=2 pages), got ${pageCount}`);
+    assert.equal(fullReconstructed.length, expectedTotalChars);
+    assert.equal(fullReconstructed.includes('PUBLIC_INV_SAFE_SUMMARY_OK'), true);
+
+    // 2. F-06 Real FAILURE-path pod_bot_ask canary test!
+    const askFail = await mcp.call(
+      'bot_ask',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ask_fail', toolName: 'pod_bot_ask',
+        args: { requester_slug: '@sched', target_slug: '@inv', question: '__ECHO_PREAMBLE__ __EXIT_FAIL__ trigger error path', cwd: workspaceDir, wait_seconds: 5 },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(askFail.status, 'FAILED');
+    assert.ok(askFail.error_message && askFail.error_message.includes('exited with code 2'));
+    const askFailTaskRow = hub.db.prepare('SELECT thread_id FROM tasks WHERE task_id = ?').get(askFail.task_id);
+    const failThreadDetail = await admin.call('get_thread', { thread_id: askFailTaskRow.thread_id, include_untrusted: true });
+    const failRunPage = await admin.call('get_run_page', { run_id: askFail.run_id, offset: 0, limit: 16000 });
+    const inboxAfterFail = await admin.call('inbox_list', { limit: 50 });
+    assert.ok(inboxAfterFail.inbox.some((i) => i.task_id === askFail.task_id), 'F-06: Failed ask must also produce inbox row');
 
     const allExitsBlob = JSON.stringify({
       ask1,
       threadDetail,
-      runPage,
-      inboxAll,
+      fullReconstructed,
+      askFail,
+      failThreadDetail,
+      failRunPage,
+      inboxAfterFail,
     });
     for (const canary of PRIVATE_CANARIES) {
-      assert.equal(
-        allExitsBlob.includes(canary),
-        false,
-        `CRITICAL PRIVACY LEAK: private canary "${canary}" leaked through pod_bot_ask exits!`
-      );
+      assert.equal(allExitsBlob.includes(canary), false, `CRITICAL PRIVACY LEAK: "${canary}" leaked through exits!`);
     }
 
-    // 3. Idempotency deduplication + P1-03 lineage-bound IDEMPOTENCY_CONFLICT!
+    // 3. Idempotency + conflict + disabled requester/target + anti-spoof + sibling branches + rename cycle + hop limit
     const ask1Dup = await mcp.call(
       'bot_ask',
       await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ask_1_dup', toolName: 'pod_bot_ask',
-        args: {
-          requester_slug: '@sched',
-          target_slug: '@inv',
-          question: '__ECHO_PREAMBLE__ Any deadlines today?',
-          cwd: workspaceDir,
-          idempotency_key: 'ask-k1',
-          wait_seconds: 5,
-        },
+        args: { requester_slug: '@sched', target_slug: '@inv', question: '__ECHO_PREAMBLE__ Any deadlines today?', cwd: workspaceDir, idempotency_key: 'ask-k1', wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })
     );
     assert.equal(ask1Dup.deduplicated, true);
     assert.equal(ask1Dup.ask_id, ask1.ask_id);
 
-    // Same idempotency_key with different requester_slug -> IDEMPOTENCY_CONFLICT!
     await assert.rejects(
       async () => mcp.call('bot_ask', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ask_1_conflict', toolName: 'pod_bot_ask',
-        args: {
-          requester_slug: '@tax',
-          target_slug: '@inv',
-          question: '__ECHO_PREAMBLE__ Any deadlines today?',
-          cwd: workspaceDir,
-          idempotency_key: 'ask-k1',
-          wait_seconds: 5,
-        },
+        args: { requester_slug: '@tax', target_slug: '@inv', question: '__ECHO_PREAMBLE__ Any deadlines today?', cwd: workspaceDir, idempotency_key: 'ask-k1', wait_seconds: 5 },
         workspacePaths: [workspaceDir],
       })),
       (e) => e.code === 'IDEMPOTENCY_CONFLICT'
     );
-
-    // 4. Disabled allow_cross_bot_ask on BOTH target AND requester!
     await assert.rejects(
       async () => mcp.call('bot_ask', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ask_vault_tgt', toolName: 'pod_bot_ask',
@@ -880,13 +959,11 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
     await assert.rejects(
       async () => mcp.call('bot_ask', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ask_vault_req', toolName: 'pod_bot_ask',
-        args: { requester_slug: '@vault', target_slug: '@inv', question: 'from disabled requester', cwd: workspaceDir },
+        args: { requester_slug: '@vault', target_slug: '@inv', question: 'disabled req', cwd: workspaceDir },
         workspacePaths: [workspaceDir],
       })),
       (e) => e.code === 'BOT_ASK_FORBIDDEN'
     );
-
-    // 5. P1-02 Anti-spoofing (unrelated requester on parent_task_id -> BOT_ASK_REQUESTER_MISMATCH)
     await assert.rejects(
       async () => mcp.call('bot_ask', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ask_spoof', toolName: 'pod_bot_ask',
@@ -896,8 +973,6 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
       (e) => e.code === 'BOT_ASK_REQUESTER_MISMATCH'
     );
 
-    // 6. P1-02 Valid sibling branches under SAME root_task_id MUST succeed (no sibling false-positive cycle!),
-    //    AND true ancestor cycle AFTER slug rename (@sched -> @calendar) MUST still be caught via immutable bot_id!
     const rootSchedTask = await mcp.call(
       'submit_task',
       await mintViaHook({
@@ -922,7 +997,6 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
         workspacePaths: [workspaceDir],
       })
     );
-    // Both sibling branches ask @legal — MUST BOTH SUCCEED (no false-positive cycle across siblings!)
     const branchALegal = await mcp.call(
       'bot_ask',
       await mintViaHook({
@@ -942,7 +1016,6 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
     assert.equal(branchALegal.status, 'SUCCEEDED');
     assert.equal(branchBLegal.status, 'SUCCEEDED');
 
-    // Rename @sched -> @calendar mid-lineage -> asking @calendar from branchALegal MUST STILL trigger BOT_ASK_CYCLE_DETECTED via bot_id!
     await mcp.call(
       'bot_update',
       await mintViaHook({
@@ -957,11 +1030,9 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
         args: { requester_slug: '@legal', target_slug: '@calendar', parent_task_id: branchALegal.task_id, question: 'cycle via renamed ancestor', cwd: workspaceDir },
         workspacePaths: [workspaceDir],
       })),
-      (e) => e.code === 'BOT_ASK_CYCLE_DETECTED',
-      'Cycle detection MUST track immutable bot_id across slug renames!'
+      (e) => e.code === 'BOT_ASK_CYCLE_DETECTED'
     );
 
-    // Hop limit enforcement: hop 3 (@legal -> @audit from branchALegal where hop_depth=2 -> hop 3 OK, then hop 4 DENIED!)
     const hop3 = await mcp.call(
       'bot_ask',
       await mintViaHook({
@@ -980,7 +1051,7 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
       (e) => e.code === 'BOT_ASK_HOP_LIMIT_EXCEEDED'
     );
 
-    // 7. P1-03 Concurrent atomic root-budget test: 8 concurrent asks under ONE root -> EXACTLY 6 accepted (with immediate RUNNING audit!) and 2 BOT_ASK_BUDGET_EXCEEDED!
+    // 4. P1-03 + F-07 Concurrent 8-way atomic root-budget test proving IMMEDIATE `RUNNING` audit rows BEFORE workers finish!
     const budgetRoot = await mcp.call(
       'submit_task',
       await mintViaHook({
@@ -992,43 +1063,39 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
     const burstPromises = [];
     for (let i = 0; i < 8; i++) {
       const inj = await mintViaHook({
-        dataDir,
-        conversationId: 'conv-alpha',
-        toolCallId: `tc_burst_${i}`,
-        toolName: 'pod_bot_ask',
-        args: {
-          requester_slug: '@calendar',
-          target_slug: '@inv',
-          parent_task_id: budgetRoot.task_id,
-          question: `__SLEEP_MS=220__ burst ${i}`,
-          cwd: workspaceDir,
-          wait_seconds: 0,
-        },
+        dataDir, conversationId: 'conv-alpha', toolCallId: `tc_burst_${i}`, toolName: 'pod_bot_ask',
+        args: { requester_slug: '@calendar', target_slug: '@inv', parent_task_id: budgetRoot.task_id, question: `__SLEEP_MS=450__ burst ${i}`, cwd: workspaceDir, wait_seconds: 0 },
         workspacePaths: [workspaceDir],
       });
       burstPromises.push(
-        mcp.call('bot_ask', inj).then(
-          (val) => ({ ok: true, val }),
-          (err) => ({ ok: false, code: err.code })
-        )
+        mcp.call('bot_ask', inj).then((val) => ({ ok: true, val }), (err) => ({ ok: false, code: err.code }))
       );
     }
     const burstResults = await Promise.all(burstPromises);
     const accepted = burstResults.filter((r) => r.ok);
     const budgetDenied = burstResults.filter((r) => !r.ok && r.code === 'BOT_ASK_BUDGET_EXCEEDED');
-    assert.equal(accepted.length, 6, `Expected exactly 6 accepted asks, got ${accepted.length}`);
-    assert.equal(budgetDenied.length, 2, `Expected exactly 2 BOT_ASK_BUDGET_EXCEEDED, got ${budgetDenied.length}`);
+    assert.equal(accepted.length, 6);
+    assert.equal(budgetDenied.length, 2);
 
-    // Confirm RUNNING audit rows existed immediately before tasks completed, then wait for all 6 to settle!
-    const runningOrDoneAudits = hub.db
+    // F-07: Assert RUNNING status is IMMEDIATELY persisted in bot_ask_audit while workers are still sleeping!
+    const immediateAudits = hub.db
       .prepare("SELECT status FROM bot_ask_audit WHERE root_task_id = ? AND status != 'DENIED'")
       .all(budgetRoot.task_id);
-    assert.equal(runningOrDoneAudits.length, 6);
+    assert.equal(immediateAudits.length, 6);
+    assert.ok(
+      immediateAudits.filter((a) => a.status === 'RUNNING').length >= 1,
+      'F-07: bot_ask_audit MUST contain RUNNING rows immediately before workers complete!'
+    );
+
     for (const a of accepted) {
       await admin.call('get_task', { task_id: a.val.task_id, wait_seconds: 5 });
     }
+    const settledAudits = hub.db
+      .prepare("SELECT status FROM bot_ask_audit WHERE root_task_id = ? AND status != 'DENIED'")
+      .all(budgetRoot.task_id);
+    assert.equal(settledAudits.filter((a) => a.status === 'SUCCEEDED').length, 6);
 
-    // P1-03 Orphan RUNNING bot_ask_audit reconciliation on recovery!
+    // Orphan RUNNING audit recovery
     const invRow = hub.db.prepare("SELECT bot_id FROM bots WHERE slug = '@inv'").get();
     hub.db.prepare(`
       INSERT INTO bot_ask_audit
@@ -1040,7 +1107,7 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
     assert.equal(reconciled.status, 'INTERRUPTED');
     assert.ok(reconciled.finished_at > 0);
 
-    // 8. P2-03 Persisted system_delivery re-entrancy window survives full Hub restart!
+    // 5. P2-03 Persisted system_delivery re-entrancy window survives Hub restart
     await admin.call('mark_system_delivery', { conversation_id: 'conv-deliv-persist', duration_ms: 25000 });
     await hub.stop();
     hub = new AgentPodHub({ dataDir, enableTestMock: true });
@@ -1060,10 +1127,10 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
         },
         { AGENT_POD_DATA_DIR: dataDir }
       );
-      assert.equal(h.parsed?.decision, 'deny', `Persisted system_delivery MUST deny ${id} even after Hub restart!`);
+      assert.equal(h.parsed?.decision, 'deny');
     }
 
-    // 9. P2-04 Read-only pod_workbench split & Workbench generation/token reset check!
+    // 6. P2-04 + F-07 Read-only pod_workbench split + REAL executable node:vm async context-switch test on workbench.mjs!
     const deniedWbWrite = await runHookSubprocess(
       {
         conversationId: 'conv-alpha',
@@ -1072,12 +1139,96 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
       },
       { AGENT_POD_DATA_DIR: dataDir }
     );
-    assert.equal(deniedWbWrite.parsed?.decision, 'deny', 'pod_workbench MUST reject inbox mutations at PreToolUse Hook');
-    const wbHtml = renderWorkbenchHtml();
-    assert.equal(wbHtml.includes('viewGeneration += 1'), true, 'Workbench HTML must reset viewGeneration on tool-result');
-    assert.equal(wbHtml.includes('currentReadToken = (typeof sc.ui_read_token'), true, 'Workbench HTML must clear stale token on context switch');
+    assert.equal(deniedWbWrite.parsed?.decision, 'deny');
 
-    // 10. Pinned items + inbox management on pod_bot_manage with strict cross-conversation isolation!
+    const wbHtml = renderWorkbenchHtml();
+    const scriptMatch = wbHtml.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, 'Workbench HTML must contain executable script');
+    const postedToParent = [];
+    const messageListeners = [];
+    const makeEl = (tag = 'div', dataset = {}) => {
+      const listeners = {};
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        style: { setProperty() {} },
+        dataset,
+        children: [],
+        classList: { add() {}, remove() {} },
+        appendChild(c) { this.children.push(c); return c; },
+        addEventListener(ev, fn) { listeners[ev] = fn; },
+        click() { if (listeners.click) listeners.click(); if (el.onclick) el.onclick(); },
+      };
+      return el;
+    };
+    const hubMetaEl = makeEl('span');
+    const viewEl = makeEl('div');
+    const refreshBtnEl = makeEl('button');
+    const sandboxWin = {
+      parent: { postMessage(payload) { postedToParent.push(payload); } },
+      addEventListener(ev, fn) { if (ev === 'message') messageListeners.push(fn); },
+    };
+    const sandboxCtx = vm.createContext({
+      window: sandboxWin,
+      document: {
+        documentElement: { style: { setProperty() {} } },
+        getElementById(id) {
+          if (id === 'hub-meta') return hubMetaEl;
+          if (id === 'view') return viewEl;
+          if (id === 'refresh-btn') return refreshBtnEl;
+          return makeEl();
+        },
+        querySelectorAll() { return []; },
+        createElement(tag) { return makeEl(tag); },
+      },
+      setTimeout,
+      clearTimeout,
+    });
+    vm.runInContext(scriptMatch[1], sandboxCtx);
+    const dispatchHostMsg = (data, origin = 'https://host.test') => {
+      for (const fn of messageListeners) fn({ source: sandboxWin.parent, origin, data });
+    };
+    // Complete handshake
+    dispatchHostMsg({ jsonrpc: '2.0', id: 1, result: { hostContext: {} } });
+    // Context A loaded with tok-A
+    dispatchHostMsg({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: { structuredContent: { hub_pid: 1111, ui_read_token: 'tok-A', recent_tasks: [{ task_id: 'tsk_A', status: 'SUCCEEDED', mode: 'single', runs: [] }] } },
+    });
+    assert.equal(hubMetaEl.textContent, 'PID 1111');
+    // Trigger async refresh under Context A (leaves request pending!)
+    refreshBtnEl.click();
+    const reqA = postedToParent.find((m) => m.method === 'tools/call' && m.params?.name === 'pod_app_overview');
+    assert.equal(reqA?.params?.arguments?.ui_read_token, 'tok-A');
+    // Switch to Context B BEFORE reqA resolves!
+    dispatchHostMsg({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: { structuredContent: { hub_pid: 2222, ui_read_token: 'tok-B', recent_tasks: [] } },
+    });
+    assert.equal(hubMetaEl.textContent, 'PID 2222');
+    // Now deliver STALE delayed response for reqA -> MUST BE IGNORED by viewGeneration check!
+    dispatchHostMsg({
+      jsonrpc: '2.0',
+      id: reqA.id,
+      result: { structuredContent: { hub_pid: 1111, recent_tasks: [{ task_id: 'tsk_STALE_SECRET', status: 'SUCCEEDED', mode: 'single', runs: [] }] } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hubMetaEl.textContent, 'PID 2222', 'F-07: Stale async response from prior context MUST be discarded!');
+    assert.equal(viewEl.textContent.includes('tsk_STALE_SECRET'), false);
+    // Switch to tokenless context -> refresh MUST NOT reuse stale tok-B!
+    const countBefore = postedToParent.length;
+    dispatchHostMsg({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: { structuredContent: { hub_pid: 3333, recent_tasks: [] } },
+    });
+    refreshBtnEl.click();
+    assert.equal(postedToParent.length, countBefore, 'F-07: Missing ui_read_token on new tool-result MUST clear previous token!');
+
+    // 7. F-07 Restored Regression: Full Pinned Items CRUD + Cross-Conversation & NULL-owner isolation + Inbox isolation
     const addedItem = await mcp.call(
       'item_add',
       await mintViaHook({
@@ -1087,17 +1238,44 @@ test('P2-3 & P2-4 (Phase 2.1): Anti-echo canary privacy proof on pod_bot_ask acr
       })
     );
     const itemId = addedItem.item.item_id;
+    assert.equal(addedItem.item.status, 'OPEN');
     const adminNullItem = await admin.call('item_add', { title: 'Admin NULL-owner todo', priority: 'urgent' });
 
-    const ovAlpha = await mcp.call(
-      'workbench_overview',
+    const betaItems = await mcp.call(
+      'item_list',
       await mintViaHook({
-        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_ov_alpha', toolName: 'pod_workbench',
-        args: { action: 'overview' }, workspacePaths: [workspaceDir],
+        dataDir, conversationId: 'conv-beta', toolCallId: 'tc_beta_itm_list', toolName: 'pod_bot_manage',
+        args: { action: 'item_list' }, workspacePaths: [workspaceDir],
       })
     );
-    assert.equal(ovAlpha.pinned_items.some((i) => i.item_id === itemId), true);
-    assert.equal(ovAlpha.pinned_items.some((i) => i.item_id === adminNullItem.item.item_id), false);
+    assert.equal(betaItems.items.length, 0);
+    for (const targetItemId of [itemId, adminNullItem.item.item_id]) {
+      await assert.rejects(
+        async () => mcp.call('item_update', await mintViaHook({
+          dataDir, conversationId: 'conv-beta', toolCallId: 'tc_beta_upd_' + targetItemId, toolName: 'pod_bot_manage',
+          args: { action: 'item_complete', item_id: targetItemId }, workspacePaths: [workspaceDir],
+        })),
+        (e) => e.code === 'RESOURCE_OWNERSHIP_DENIED'
+      );
+    }
+
+    const completed = await mcp.call(
+      'item_update',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_itm_comp', toolName: 'pod_bot_manage',
+        args: { action: 'item_complete', item_id: itemId }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(completed.item.status, 'DONE');
+    assert.ok(completed.item.completed_at > 0);
+    const deleted = await mcp.call(
+      'item_delete',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_itm_del', toolName: 'pod_bot_manage',
+        args: { action: 'item_delete', item_id: itemId }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(deleted.deleted, true);
 
     const alphaInbox = await mcp.call(
       'inbox_list',

@@ -1,0 +1,16 @@
+Phase 2.1.1 Full Automated Test Suite Verification
+Command:
+  node --no-warnings --test tests/hub_lock_and_recovery.test.mjs tests/phase2_bots_memory_and_ask.test.mjs tests/hook_and_t03_host.test.mjs tests/codex_adapter_e2e.test.mjs
+
+Result (exit code 0, duration 51.97s):
+  PASS  T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Turn 1 AND Resume (51.88s)
+  PASS  T02 & T03 (Phase 1.2): Non-echo computed-math verification of plain send-message on IDLE, RUNNING, and ARCHIVED conversations (30.27s)
+  PASS  T09-1: 8 simultaneous OS cold-start Hub processes obey kernel fcntl lock + SIGKILL instant takeover (0.26s)
+  PASS  T09-2 & T04 (P0-01 & P1-01 Phase 1.2.1): Role separation, read+write hook tickets, trusted workspace root enforcement, cross-conversation & NULL-owner denial, and read-only ui_read_token (2.23s)
+  PASS  T09-3 & T11 (P1-02..P1-07 Phase 1.2.1): Idempotency, PARTIAL, early-finish session bind, 512 KiB & 8 MiB cumulative overflow, worker_gate abort barrier, unverified PGID fencing safety, forged SIGKILL recovery, and JSON-RPC wire cap (7.24s)
+  PASS  T12: Legacy v1->v7, v3->v7, v4->v7, v5->v7 (multi-member rename + slug reuse + fail-closed ambiguous session invalidation + second reopen), and bit-for-bit zero-write future schema_version=99 rejection (0.80s)
+  PASS  P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config generation coordination (F-02), durable FS crash rollback & roll-forward (F-03), alias duplicates, dangling symlink, and personal_global read/write isolation (4.61s)
+  PASS  P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMORY.md guards, fenced code block preservation in BOTH User Notes and Learned Facts (F-04), append conflict + forget + undo regressions (F-07), and trusted-source digest gate (1.95s)
+  PASS  P2-3 & P2-4 (Phase 2.1.1): Full-exit + failure-path canary proof (F-06), ancestor lineage + concurrent immediate RUNNING audit (F-07), persisted system_delivery, pinned items CRUD, and executable Workbench UI async switch test (F-07) (5.39s)
+
+Summary: tests 9 | pass 9 | fail 0 | skipped 0
