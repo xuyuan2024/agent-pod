@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -13,6 +13,12 @@ function getTableSql(db, tableName) {
   return row?.sql || '';
 }
 
+function hasTable(db, tableName) {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName)
+  );
+}
+
 export function openStateDb(dbPath) {
   const db = new DatabaseSync(dbPath);
   db.exec(`
@@ -20,13 +26,41 @@ export function openStateDb(dbPath) {
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+  `);
 
+  // P2-05: Fail-closed future schema version check BEFORE executing ANY DDL!
+  let prevVersion = 0;
+  if (hasTable(db, 'schema_meta')) {
+    const prevRow = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
+    if (prevRow) {
+      const parsed = Number(prevRow.value);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        db.close();
+        throw Object.assign(
+          new Error(`CORRUPT_SCHEMA_VERSION: invalid schema_version "${prevRow.value}"`),
+          { code: 'UNSUPPORTED_FUTURE_SCHEMA_VERSION' }
+        );
+      }
+      if (parsed > SCHEMA_VERSION) {
+        db.close();
+        throw Object.assign(
+          new Error(
+            `UNSUPPORTED_FUTURE_SCHEMA_VERSION: database schema_version=${parsed} is newer than supported SCHEMA_VERSION=${SCHEMA_VERSION}`
+          ),
+          { code: 'UNSUPPORTED_FUTURE_SCHEMA_VERSION' }
+        );
+      }
+      prevVersion = parsed;
+    }
+  }
+
+  db.exec(`
     CREATE TABLE IF NOT EXISTS schema_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
 
-    -- 0. Persistent Bots with immutable bot_id, mutable slug, and least-privilege USER.md section scope
+    -- 0. Persistent Bots with immutable bot_id, mutable slug, admin-only USER.md grant ceiling, and explicit public_summary
     CREATE TABLE IF NOT EXISTS bots (
       bot_id TEXT PRIMARY KEY,
       slug TEXT NOT NULL UNIQUE,
@@ -36,7 +70,9 @@ export function openStateDb(dbPath) {
       owner_conversation_id TEXT,
       visibility TEXT NOT NULL DEFAULT 'owner_only' CHECK (visibility IN ('owner_only', 'personal_global')),
       write_policy_max TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy_max IN ('readonly', 'scoped_write', 'workspace_write')),
+      granted_user_sections_json TEXT NOT NULL DEFAULT '[]',
       allowed_user_sections_json TEXT NOT NULL DEFAULT '[]',
+      public_summary_markdown TEXT NOT NULL DEFAULT '',
       allow_cross_bot_ask INTEGER NOT NULL DEFAULT 1,
       revision INTEGER NOT NULL DEFAULT 1,
       created_at INTEGER NOT NULL,
@@ -72,10 +108,12 @@ export function openStateDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_thread_messages_thread ON thread_messages(thread_id, created_at);
 
-    -- 2. Provider Session bindings: reverse uniqueness + at most 1 ACTIVE binding per (thread_id, bot_slug)
+    -- 2. Provider Session bindings keyed by immutable member_key (bot_id for persistent Bots, builtin slug for built-ins)
     CREATE TABLE IF NOT EXISTS provider_sessions (
       binding_id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+      bot_id TEXT,
+      member_key TEXT,
       bot_slug TEXT NOT NULL,
       provider TEXT NOT NULL,
       provider_session_id TEXT NOT NULL,
@@ -86,8 +124,6 @@ export function openStateDb(dbPath) {
       updated_at INTEGER NOT NULL,
       UNIQUE (provider, provider_session_id)
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_sessions_one_active
-      ON provider_sessions(thread_id, bot_slug) WHERE status = 'ACTIVE';
     CREATE INDEX IF NOT EXISTS idx_provider_sessions_lookup
       ON provider_sessions(thread_id, bot_slug, status, updated_at DESC);
 
@@ -259,16 +295,21 @@ export function openStateDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_bot_ask_audit_conv ON bot_ask_audit(caller_conversation_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_bot_ask_audit_root ON bot_ask_audit(root_task_id, created_at DESC);
+
+    -- 11. Persisted system_delivery re-entrancy windows (survives Hub restarts)
+    CREATE TABLE IF NOT EXISTS system_delivery_windows (
+      conversation_id TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_system_delivery_expires ON system_delivery_windows(expires_at);
   `);
 
-  runMigrations(db);
+  runMigrations(db, prevVersion);
   return db;
 }
 
-function runMigrations(db) {
-  const prevRow = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
-  const prevVersion = prevRow ? Number(prevRow.value) : 0;
-
+function runMigrations(db, prevVersion) {
   const tasksSql = getTableSql(db, 'tasks');
   const needsTasksTableRebuild = !tasksSql.includes("'local_admin'");
 
@@ -278,6 +319,14 @@ function runMigrations(db) {
 
   db.exec('BEGIN IMMEDIATE;');
   try {
+    const botCols = getColumnNames(db, 'bots');
+    if (!botCols.has('granted_user_sections_json')) {
+      db.exec("ALTER TABLE bots ADD COLUMN granted_user_sections_json TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!botCols.has('public_summary_markdown')) {
+      db.exec("ALTER TABLE bots ADD COLUMN public_summary_markdown TEXT NOT NULL DEFAULT '';");
+    }
+
     const threadCols = getColumnNames(db, 'threads');
     if (!threadCols.has('owner_conversation_id')) {
       db.exec('ALTER TABLE threads ADD COLUMN owner_conversation_id TEXT;');
@@ -292,6 +341,14 @@ function runMigrations(db) {
     const msgCols = getColumnNames(db, 'thread_messages');
     if (!msgCols.has('is_trusted_result')) {
       db.exec('ALTER TABLE thread_messages ADD COLUMN is_trusted_result INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    const sessionCols = getColumnNames(db, 'provider_sessions');
+    if (!sessionCols.has('bot_id')) {
+      db.exec('ALTER TABLE provider_sessions ADD COLUMN bot_id TEXT;');
+    }
+    if (!sessionCols.has('member_key')) {
+      db.exec('ALTER TABLE provider_sessions ADD COLUMN member_key TEXT;');
     }
 
     const runCols = getColumnNames(db, 'task_runs');
@@ -335,7 +392,7 @@ function runMigrations(db) {
 
     if (needsTasksTableRebuild) {
       db.exec(`
-        CREATE TABLE tasks_v5_new (
+        CREATE TABLE tasks_v6_new (
           task_id TEXT PRIMARY KEY,
           thread_id TEXT NOT NULL REFERENCES threads(thread_id),
           mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
@@ -358,7 +415,7 @@ function runMigrations(db) {
           finished_at INTEGER,
           UNIQUE (idempotency_scope, idempotency_key)
         );
-        INSERT INTO tasks_v5_new
+        INSERT INTO tasks_v6_new
           (task_id, thread_id, mode, origin, caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at)
         SELECT
           task_id, thread_id, mode,
@@ -369,7 +426,7 @@ function runMigrations(db) {
           caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at
         FROM tasks;
         DROP TABLE tasks;
-        ALTER TABLE tasks_v5_new RENAME TO tasks;
+        ALTER TABLE tasks_v6_new RENAME TO tasks;
         CREATE INDEX idx_tasks_thread ON tasks(thread_id, created_at DESC);
         CREATE INDEX idx_tasks_status ON tasks(status, updated_at DESC);
       `);
@@ -381,15 +438,33 @@ function runMigrations(db) {
       if (!taskCols.has('bot_id')) db.exec('ALTER TABLE tasks ADD COLUMN bot_id TEXT;');
     }
 
+    // P1-01: Backfill provider_sessions.bot_id and immutable member_key (bot_id for persistent Bots, canonical slug for built-ins)
     db.exec(`
+      UPDATE provider_sessions
+      SET bot_id = (
+        SELECT b.bot_id FROM bots b WHERE b.slug = provider_sessions.bot_slug
+      )
+      WHERE bot_id IS NULL;
+
+      UPDATE provider_sessions
+      SET member_key = COALESCE(bot_id, LOWER(bot_slug))
+      WHERE member_key IS NULL OR TRIM(member_key) = '';
+
+      DROP INDEX IF EXISTS idx_provider_sessions_one_active;
+
       UPDATE provider_sessions
       SET status = 'ROTATED'
       WHERE status = 'ACTIVE' AND rowid NOT IN (
-        SELECT MAX(rowid) FROM provider_sessions WHERE status = 'ACTIVE' GROUP BY thread_id, bot_slug
+        SELECT MAX(rowid) FROM provider_sessions WHERE status = 'ACTIVE' GROUP BY thread_id, member_key
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_sessions_one_active
-        ON provider_sessions(thread_id, bot_slug) WHERE status = 'ACTIVE';
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_sessions_one_active_member
+        ON provider_sessions(thread_id, member_key) WHERE status = 'ACTIVE';
+      CREATE INDEX IF NOT EXISTS idx_provider_sessions_member_lookup
+        ON provider_sessions(thread_id, member_key, status, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_bot_inbox_owner ON bot_inbox(owner_conversation_id, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_ask_audit_child_task
+        ON bot_ask_audit(child_task_id) WHERE child_task_id IS NOT NULL;
     `);
 
     if (prevVersion < 3) {

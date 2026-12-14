@@ -1,22 +1,45 @@
 import {
-  existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, chmodSync, lstatSync, realpathSync,
+  constants,
+  openSync,
+  fstatSync,
+  readSync,
+  writeFileSync,
+  fchmodSync,
+  fsyncSync,
+  closeSync,
+  renameSync,
+  unlinkSync,
+  lstatSync,
+  realpathSync,
 } from 'node:fs';
-import { join, resolve, dirname, basename, sep } from 'node:path';
+import { join, resolve, relative, dirname, sep, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
 
 export const BOT_SLUG_RE = /^@[a-z][a-z0-9_-]{1,31}$/;
-export const BUILTIN_RESERVED_SLUGS = new Set(['@codex', '@mock', '@mock2', '@mock_fail', '@all', '@owner', '@system', '@user']);
+export const BUILTIN_RESERVED_SLUGS = new Set([
+  '@codex',
+  '@mock',
+  '@mock2',
+  '@mock_fail',
+  '@all',
+  '@owner',
+  '@system',
+  '@user',
+  '@coordinator',
+]);
 
 const MAX_FACT_BYTES = 512;
 const MAX_LEARNED_FACTS_COUNT = 200;
 const MAX_LEARNED_FACTS_BYTES = 64 * 1024;
 const MAX_USER_SECTIONS_BYTES = 16 * 1024;
 const MAX_SOUL_BYTES = 24 * 1024;
+const MAX_PUBLIC_SUMMARY_BYTES = 8 * 1024;
 const MAX_PREAMBLE_BYTES = 48 * 1024;
+const MAX_READ_FILE_BYTES = 1024 * 1024;
 
-const LEARNED_HEADER_RE = /^##\s+Learned Facts\s*$/m;
 const FACT_LINE_RE = /^- \[fact:([a-zA-Z0-9_-]{4,32})\s*\|\s*([^\]]+)\]\s*(.+)$/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
 
 export function normalizeBotSlug(rawSlug) {
   if (typeof rawSlug !== 'string') {
@@ -33,41 +56,99 @@ export function normalizeBotSlug(rawSlug) {
   return normalized;
 }
 
-export function assertPathNoSymlink(filePath) {
-  if (existsSync(filePath)) {
-    const st = lstatSync(filePath);
-    if (st.isSymbolicLink()) {
-      throw Object.assign(new Error(`SYMLINK_FORBIDDEN: refusing symlink at ${filePath}`), {
-        code: 'SYMLINK_FORBIDDEN',
-      });
-    }
+export function lstatOrNull(filePath) {
+  try {
+    return lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
   }
 }
 
-export function assertContainedInDir(candidatePath, baseDir) {
-  const realBase = realpathSync(resolve(baseDir));
-  const resolvedCandidate = resolve(candidatePath);
+export function assertPathNoSymlink(filePath) {
+  const st = lstatOrNull(filePath);
+  if (st && st.isSymbolicLink()) {
+    throw Object.assign(new Error(`SYMLINK_FORBIDDEN: refusing symlink at ${filePath}`), {
+      code: 'SYMLINK_FORBIDDEN',
+    });
+  }
+}
 
-  // Canonicalize via nearest existing ancestor so macOS /var -> /private/var never false-triggers,
-  // while STILL catching symlinks and `..` escapes strictly!
-  let canonicalCandidate = resolvedCandidate;
-  if (existsSync(resolvedCandidate)) {
-    assertPathNoSymlink(resolvedCandidate);
-    canonicalCandidate = realpathSync(resolvedCandidate);
-  } else {
-    const parentDir = dirname(resolvedCandidate);
-    if (existsSync(parentDir)) {
-      assertPathNoSymlink(parentDir);
-      canonicalCandidate = join(realpathSync(parentDir), basename(resolvedCandidate));
-    }
+/**
+ * Strict segment-by-segment containment & symlink verification (P1-04):
+ * - Uses `lstatSync` (NEVER `existsSync`) so live AND dangling symlinks at any intermediate or leaf segment are caught!
+ * - Canonicalizes `baseDir` via `realpathSync`, verifies every path component below `realBase` is non-symlink.
+ */
+export function assertContainedInDir(candidatePath, baseDir) {
+  const rawBase = resolve(baseDir);
+  const realBase = realpathSync(rawBase);
+  const baseSt = lstatSync(realBase);
+  if (!baseSt.isDirectory() || baseSt.isSymbolicLink()) {
+    throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: invalid baseDir ${baseDir}`), {
+      code: 'PATH_TRAVERSAL_DENIED',
+    });
   }
 
-  if (canonicalCandidate !== realBase && !canonicalCandidate.startsWith(realBase + sep)) {
+  const resolvedCandidate = resolve(candidatePath);
+  let rel;
+  if (resolvedCandidate === realBase || resolvedCandidate.startsWith(realBase + sep)) {
+    rel = relative(realBase, resolvedCandidate);
+  } else if (resolvedCandidate === rawBase || resolvedCandidate.startsWith(rawBase + sep)) {
+    rel = relative(rawBase, resolvedCandidate);
+  } else {
     throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: ${candidatePath} escapes ${realBase}`), {
       code: 'PATH_TRAVERSAL_DENIED',
     });
   }
-  return canonicalCandidate;
+
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: ${candidatePath} escapes ${realBase}`), {
+      code: 'PATH_TRAVERSAL_DENIED',
+    });
+  }
+
+  const segments = rel ? rel.split(sep).filter(Boolean) : [];
+  let cur = realBase;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg === '.' || seg === '..') {
+      throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: invalid path segment in ${candidatePath}`), {
+        code: 'PATH_TRAVERSAL_DENIED',
+      });
+    }
+    cur = join(cur, seg);
+    const st = lstatOrNull(cur);
+    if (st) {
+      if (st.isSymbolicLink()) {
+        throw Object.assign(new Error(`SYMLINK_FORBIDDEN: refusing symlink at ${cur}`), {
+          code: 'SYMLINK_FORBIDDEN',
+        });
+      }
+      if (i < segments.length - 1 && !st.isDirectory()) {
+        throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: non-directory ancestor ${cur}`), {
+          code: 'PATH_TRAVERSAL_DENIED',
+        });
+      }
+    }
+  }
+
+  if (cur !== realBase && !cur.startsWith(realBase + sep)) {
+    throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: ${candidatePath} escapes ${realBase}`), {
+      code: 'PATH_TRAVERSAL_DENIED',
+    });
+  }
+
+  const leafSt = lstatOrNull(cur);
+  if (leafSt) {
+    const realLeaf = realpathSync(cur);
+    if (realLeaf !== realBase && !realLeaf.startsWith(realBase + sep)) {
+      throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: resolved path ${realLeaf} escapes ${realBase}`), {
+        code: 'PATH_TRAVERSAL_DENIED',
+      });
+    }
+  }
+
+  return cur;
 }
 
 export function resolveBotFiles(dataPaths, slug) {
@@ -84,20 +165,89 @@ export function resolveBotFiles(dataPaths, slug) {
   };
 }
 
+/**
+ * Atomic file replacement using O_CREAT | O_EXCL | O_NOFOLLOW temp descriptor + fchmodSync BEFORE rename.
+ * Zero post-rename path-based chmodSync!
+ */
 export function writeFileAtomicSecure(filePath, content, baseDir) {
-  assertContainedInDir(filePath, baseDir);
-  assertPathNoSymlink(filePath);
-  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
-  writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
-  renameSync(tmp, filePath);
-  try { chmodSync(filePath, 0o600); } catch {}
+  const safePath = assertContainedInDir(filePath, baseDir);
+  assertContainedInDir(dirname(safePath), baseDir);
+  assertPathNoSymlink(safePath);
+
+  const tmp = `${safePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+  assertContainedInDir(tmp, baseDir);
+  const flags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (constants.O_NOFOLLOW || 0);
+
+  let fd = null;
+  try {
+    fd = openSync(tmp, flags, 0o600);
+    const buf = Buffer.from(String(content), 'utf8');
+    writeFileSync(fd, buf);
+    try { fchmodSync(fd, 0o600); } catch {}
+    try { fsyncSync(fd); } catch {}
+    closeSync(fd);
+    fd = null;
+
+    assertPathNoSymlink(safePath);
+    renameSync(tmp, safePath);
+  } catch (err) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+    try { unlinkSync(tmp); } catch {}
+    if (err?.code === 'ELOOP') {
+      throw Object.assign(new Error(`SYMLINK_FORBIDDEN: O_NOFOLLOW blocked ${safePath}`), {
+        code: 'SYMLINK_FORBIDDEN',
+      });
+    }
+    throw err;
+  }
 }
 
+/**
+ * Safe O_NOFOLLOW + fstatSync regular-file read eliminating lstat-to-open TOCTOU.
+ */
 export function readFileSafeUtf8(filePath, baseDir) {
-  assertContainedInDir(filePath, baseDir);
-  if (!existsSync(filePath)) return null;
-  assertPathNoSymlink(filePath);
-  return readFileSync(filePath, 'utf8');
+  const safePath = assertContainedInDir(filePath, baseDir);
+  let fd = null;
+  try {
+    fd = openSync(safePath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw Object.assign(new Error(`INVALID_FILE_TYPE: ${safePath} is not a regular file`), {
+        code: 'INVALID_FILE_TYPE',
+      });
+    }
+    if (st.size > MAX_READ_FILE_BYTES) {
+      throw Object.assign(new Error(`FILE_TOO_LARGE: ${safePath} exceeds ${MAX_READ_FILE_BYTES} bytes`), {
+        code: 'FILE_TOO_LARGE',
+      });
+    }
+    const buf = Buffer.allocUnsafe(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = readSync(fd, buf, off, st.size - off, off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off).toString('utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    if (err?.code === 'ELOOP') {
+      throw Object.assign(new Error(`SYMLINK_FORBIDDEN: O_NOFOLLOW blocked symlink at ${safePath}`), {
+        code: 'SYMLINK_FORBIDDEN',
+      });
+    }
+    throw err;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+  }
 }
 
 export function renderInitialSoulMarkdown({ displayName, slug, soul }) {
@@ -109,6 +259,16 @@ export function renderInitialSoulMarkdown({ displayName, slug, soul }) {
     return body.endsWith('\n') ? body : body + '\n';
   }
   return `# ${displayName} (${slug})\n\nYou are ${displayName}, a specialized advisor in the user's Personal AI Team.\n`;
+}
+
+export function sanitizePublicSummary(rawSummary) {
+  const body = String(rawSummary || '').trim();
+  if (Buffer.byteLength(body, 'utf8') > MAX_PUBLIC_SUMMARY_BYTES) {
+    throw Object.assign(new Error(`public_summary exceeds ${MAX_PUBLIC_SUMMARY_BYTES} bytes ceiling`), {
+      code: 'INVALID_PARAMS',
+    });
+  }
+  return body;
 }
 
 export function renderInitialMemoryMarkdown({ displayName, slug, initialUserNotes = '' }) {
@@ -134,14 +294,14 @@ export function renderInitialMemoryMarkdown({ displayName, slug, initialUserNote
 export function sanitizeUserSectionList(sections) {
   if (!Array.isArray(sections)) return [];
   const out = [];
+  const seenLower = new Set();
   for (const raw of sections) {
     if (typeof raw !== 'string') continue;
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    // Wildcards are explicitly forbidden — least-privilege named sections only!
     if (trimmed === '*' || trimmed.toLowerCase() === 'all') {
       throw Object.assign(
-        new Error('FORBIDDEN_WILDCARD_USER_SECTION: allowed_user_sections must list explicit USER.md section names (wildcards forbidden)'),
+        new Error('FORBIDDEN_WILDCARD_USER_SECTION: USER.md section lists must use explicit names (wildcards forbidden)'),
         { code: 'INVALID_PARAMS' }
       );
     }
@@ -150,14 +310,55 @@ export function sanitizeUserSectionList(sections) {
         code: 'INVALID_PARAMS',
       });
     }
-    if (!out.includes(trimmed)) out.push(trimmed);
+    const lower = trimmed.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      out.push(trimmed);
+    }
   }
   return out.slice(0, 20);
 }
 
+export function intersectUserSections(allowedSections = [], grantedSections = []) {
+  const grantedMap = new Map();
+  for (const g of grantedSections) {
+    if (typeof g === 'string' && g.trim()) {
+      grantedMap.set(g.trim().toLowerCase(), g.trim());
+    }
+  }
+  const effective = [];
+  const seen = new Set();
+  for (const a of allowedSections) {
+    if (typeof a !== 'string' || !a.trim()) continue;
+    const lower = a.trim().toLowerCase();
+    if (grantedMap.has(lower) && !seen.has(lower)) {
+      seen.add(lower);
+      effective.push(grantedMap.get(lower));
+    }
+  }
+  return effective;
+}
+
+function updateFenceState(line, activeFence) {
+  if (!activeFence) {
+    const m = line.match(FENCE_OPEN_RE);
+    if (m) {
+      const marker = m[1];
+      return { char: marker[0], len: marker.length };
+    }
+    return null;
+  }
+  const closeRe = new RegExp(`^[ ]{0,3}${activeFence.char}{${activeFence.len},}[ \\t]*$`);
+  if (closeRe.test(line)) {
+    return null;
+  }
+  return activeFence;
+}
+
 /**
- * Parses `~/PersonalBots/USER.md` by level-2 headings (`## <Section>`) and returns
- * ONLY the explicitly authorized sections for a given Bot (fail-closed: empty list -> empty string).
+ * Fail-closed `USER.md` parser (P0-02):
+ * - Ignores `##` lines inside fenced code blocks.
+ * - Rejects ambiguous indented `##` headings, empty `##` headings, or duplicate section titles (`MALFORMED_USER_MD`).
  */
 export function parseUserMdSections(content) {
   const sections = new Map(); // normalizedLower -> { title, body }
@@ -166,6 +367,7 @@ export function parseUserMdSections(content) {
   const lines = content.split(/\r?\n/);
   let currentTitle = null;
   let currentLines = [];
+  let activeFence = null;
 
   const flush = () => {
     if (currentTitle !== null) {
@@ -177,10 +379,36 @@ export function parseUserMdSections(content) {
   };
 
   for (const line of lines) {
+    const nextFence = updateFenceState(line, activeFence);
+    if (activeFence !== null || nextFence !== null) {
+      if (currentTitle !== null) currentLines.push(line);
+      activeFence = nextFence;
+      continue;
+    }
+
+    if (/^[ \t]+##(?:\s+|$)/.test(line)) {
+      throw Object.assign(
+        new Error(`MALFORMED_USER_MD: ambiguous indented level-2 heading "${line.trim().slice(0, 60)}"`),
+        { code: 'MALFORMED_USER_MD' }
+      );
+    }
+    if (/^##\s*$/.test(line)) {
+      throw Object.assign(new Error('MALFORMED_USER_MD: empty ## section heading'), {
+        code: 'MALFORMED_USER_MD',
+      });
+    }
+
     const m = line.match(/^##\s+(.+?)\s*$/);
     if (m) {
       flush();
-      currentTitle = m[1].trim();
+      const title = m[1].trim();
+      const key = title.toLowerCase();
+      if (sections.has(key)) {
+        throw Object.assign(new Error(`MALFORMED_USER_MD: duplicate ## section heading "${title}"`), {
+          code: 'MALFORMED_USER_MD',
+        });
+      }
+      currentTitle = title;
       currentLines = [];
     } else if (currentTitle !== null) {
       currentLines.push(line);
@@ -190,8 +418,9 @@ export function parseUserMdSections(content) {
   return sections;
 }
 
-export function extractAllowedUserSections(dataPaths, allowedSections = []) {
-  if (!Array.isArray(allowedSections) || allowedSections.length === 0) {
+export function extractAllowedUserSections(dataPaths, allowedSections = [], grantedSections = []) {
+  const effectiveSections = intersectUserSections(allowedSections, grantedSections);
+  if (effectiveSections.length === 0) {
     return { text: '', matchedSections: [] };
   }
   const userMdPath = join(dataPaths.dataRoot, 'USER.md');
@@ -199,12 +428,13 @@ export function extractAllowedUserSections(dataPaths, allowedSections = []) {
   if (!raw) {
     return { text: '', matchedSections: [] };
   }
+  // Fail-closed: malformed/ambiguous USER.md throws MALFORMED_USER_MD instead of risking section bleed!
   const parsed = parseUserMdSections(raw);
   const blocks = [];
   const matchedSections = [];
   let usedBytes = 0;
 
-  for (const name of allowedSections) {
+  for (const name of effectiveSections) {
     const sec = parsed.get(String(name).trim().toLowerCase());
     if (!sec) continue;
     const block = `## ${sec.title}\n${sec.body}`.trim();
@@ -219,17 +449,57 @@ export function extractAllowedUserSections(dataPaths, allowedSections = []) {
 }
 
 /**
- * Splits `MEMORY.md` into:
- *  - `protectedPrefix`: everything BEFORE `## Learned Facts` (preserving `## User Notes` byte-for-byte!)
- *  - `learnedHeader`: exact matched header line (or default)
- *  - `learnedPreambleLines`: comments/blank lines before fact list under `## Learned Facts`
- *  - `facts`: structured `{ fact_id, meta, text, rawLine }`
- *  - `trailingManualSections`: any additional `## Other Section` placed AFTER `## Learned Facts` (also preserved verbatim!)
+ * Fence-aware `MEMORY.md` parser (P2-02):
+ * - Ignores `## ` headings inside fenced code blocks (``` / ~~~).
+ * - Rejects duplicate or indented `## Learned Facts` headings (`MALFORMED_MEMORY_STRUCTURE`).
+ * - Slices `protectedPrefix` and `trailingAfterLearned` directly from original string bytes so
+ *   `## User Notes` and any trailing human sections remain BYTE-FOR-BYTE IDENTICAL!
  */
 export function parseMemoryMarkdown(content) {
   const text = String(content || '');
-  const match = LEARNED_HEADER_RE.exec(text);
-  if (!match) {
+  const headings = [];
+  let activeFence = null;
+  let pos = 0;
+
+  while (pos <= text.length) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const rawLine = text.slice(pos, lineEnd);
+    const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+    const nextFence = updateFenceState(lineNoCr, activeFence);
+    if (activeFence === null && nextFence === null) {
+      if (/^[ \t]+##\s+Learned Facts\s*$/i.test(lineNoCr)) {
+        throw Object.assign(
+          new Error('MALFORMED_MEMORY_STRUCTURE: ambiguous indented ## Learned Facts heading'),
+          { code: 'MALFORMED_MEMORY_STRUCTURE' }
+        );
+      }
+      const m = lineNoCr.match(/^##\s+(.+?)\s*$/);
+      if (m) {
+        headings.push({
+          title: m[1].trim(),
+          rawLine: lineNoCr,
+          start: pos,
+          afterLine: nl === -1 ? text.length : nl + 1,
+        });
+      }
+    }
+    activeFence = nextFence;
+
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+
+  const learnedMatches = headings.filter((h) => h.title.toLowerCase() === 'learned facts');
+  if (learnedMatches.length > 1) {
+    throw Object.assign(
+      new Error(`MALFORMED_MEMORY_STRUCTURE: found ${learnedMatches.length} "## Learned Facts" headings outside code fences`),
+      { code: 'MALFORMED_MEMORY_STRUCTURE' }
+    );
+  }
+
+  if (learnedMatches.length === 0) {
     const cleanPrefix = text.endsWith('\n') ? text : (text ? text + '\n' : '');
     return {
       hasLearnedHeader: false,
@@ -241,20 +511,20 @@ export function parseMemoryMarkdown(content) {
     };
   }
 
-  const headerStart = match.index;
-  const headerLineEnd = text.indexOf('\n', headerStart);
-  const learnedHeader = headerLineEnd === -1 ? text.slice(headerStart) : text.slice(headerStart, headerLineEnd);
-  const protectedPrefix = text.slice(0, headerStart);
-  const afterHeader = headerLineEnd === -1 ? '' : text.slice(headerLineEnd + 1);
+  const lh = learnedMatches[0];
+  const lhIdx = headings.indexOf(lh);
+  const nextHeading = lhIdx + 1 < headings.length ? headings[lhIdx + 1] : null;
 
-  // Stop Learned Facts section if another `## ` heading follows it (preserve any trailing human section verbatim!)
-  const nextSectionMatch = /^##\s+/m.exec(afterHeader);
-  const learnedBody = nextSectionMatch ? afterHeader.slice(0, nextSectionMatch.index) : afterHeader;
-  const trailingAfterLearned = nextSectionMatch ? afterHeader.slice(nextSectionMatch.index) : '';
+  const protectedPrefix = text.slice(0, lh.start);
+  const learnedBody = nextHeading
+    ? text.slice(lh.afterLine, nextHeading.start)
+    : text.slice(lh.afterLine);
+  const trailingAfterLearned = nextHeading ? text.slice(nextHeading.start) : '';
 
   const learnedCommentLines = [];
   const facts = [];
-  for (const line of learnedBody.split('\n')) {
+  for (const rawLine of learnedBody.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     const m = line.match(FACT_LINE_RE);
     if (m) {
       facts.push({
@@ -266,7 +536,6 @@ export function parseMemoryMarkdown(content) {
     } else if (line.trim().startsWith('<!--')) {
       learnedCommentLines.push(line);
     } else if (line.trim().length > 0) {
-      // Preserve any human-typed non-fact bullet under Learned Facts as comment/verbatim line so we never drop human text!
       learnedCommentLines.push(line);
     }
   }
@@ -274,7 +543,7 @@ export function parseMemoryMarkdown(content) {
   return {
     hasLearnedHeader: true,
     protectedPrefix,
-    learnedHeader,
+    learnedHeader: lh.rawLine,
     learnedCommentLines,
     facts,
     trailingAfterLearned,
@@ -303,7 +572,6 @@ export function sanitizeFactText(rawFact) {
   if (typeof rawFact !== 'string') {
     throw Object.assign(new Error('Fact text must be a non-empty string'), { code: 'INVALID_PARAMS' });
   }
-  // Flatten newlines/control chars and neutralize Markdown heading prefixes so a fact can NEVER inject sections!
   let cleaned = rawFact
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
@@ -325,7 +593,6 @@ export function sanitizeFactText(rawFact) {
 
 /**
  * Prepares a `## Learned Facts` append/forget mutation WITHOUT modifying `## User Notes`.
- * Enforces optimistic `expectedSha256` conflict detection and byte/count ceilings.
  */
 export function computeMemoryMutation({
   currentContent,
@@ -389,9 +656,12 @@ export function computeMemoryMutation({
     );
   }
 
-  // Verify mathematical invariant: protected prefix (## User Notes) is BYTE-FOR-BYTE UNCHANGED!
+  // Mathematical invariant: protected prefix (## User Notes) and trailing sections are BYTE-FOR-BYTE UNCHANGED!
   if (parsed.hasLearnedHeader && !nextContent.startsWith(parsed.protectedPrefix)) {
     throw new Error('INTERNAL_MEMORY_INVARIANT_VIOLATION: protected User Notes prefix altered');
+  }
+  if (parsed.trailingAfterLearned && !nextContent.endsWith(parsed.trailingAfterLearned)) {
+    throw new Error('INTERNAL_MEMORY_INVARIANT_VIOLATION: trailing manual section altered');
   }
 
   const conflict = Boolean(expectedSha256 && expectedSha256 !== prevSha256);
@@ -406,6 +676,25 @@ export function computeMemoryMutation({
   };
 }
 
+/**
+ * Learned-Facts-only Undo (P0-03):
+ * Restores ONLY the `## Learned Facts` entries from `targetPrevContent` while preserving
+ * the current disk `## User Notes` prefix and trailing sections BYTE-FOR-BYTE!
+ */
+export function computeLearnedFactsUndo({ currentDiskContent, targetPrevContent }) {
+  const currentParsed = parseMemoryMarkdown(String(currentDiskContent || ''));
+  const targetParsed = parseMemoryMarkdown(String(targetPrevContent || ''));
+  const restored = reconstructMemoryMarkdown(currentParsed, targetParsed.facts);
+
+  if (currentParsed.hasLearnedHeader && !restored.startsWith(currentParsed.protectedPrefix)) {
+    throw new Error('INTERNAL_MEMORY_INVARIANT_VIOLATION: undo altered protected User Notes prefix');
+  }
+  if (currentParsed.trailingAfterLearned && !restored.endsWith(currentParsed.trailingAfterLearned)) {
+    throw new Error('INTERNAL_MEMORY_INVARIANT_VIOLATION: undo altered trailing manual section');
+  }
+  return restored;
+}
+
 export function writeMemoryConflictArtifact({ dataPaths, botDir, proposedContent }) {
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const fileName = `MEMORY.conflict-${ts}-${randomUUID().slice(0, 6)}.md`;
@@ -414,15 +703,31 @@ export function writeMemoryConflictArtifact({ dataPaths, botDir, proposedContent
   return { conflictPath, fileName };
 }
 
-export function buildBotSystemPreamble({ bot, dataPaths, crossBotContext = null }) {
+function capPreambleUtf8(joined) {
+  if (Buffer.byteLength(joined, 'utf8') <= MAX_PREAMBLE_BYTES) {
+    return joined;
+  }
+  const buf = Buffer.from(joined, 'utf8');
+  let end = MAX_PREAMBLE_BYTES;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8') + '\n...[preamble truncated at 48 KiB budget]';
+}
+
+/**
+ * Full private Bot preamble (ONLY for owner conversation or local_admin direct turns;
+ * NEVER used for cross-Bot `pod_bot_ask` or non-owner `personal_global` calls!).
+ */
+export function buildBotSystemPreamble({ bot, dataPaths }) {
   const files = resolveBotFiles(dataPaths, bot.slug);
   const soulText = (readFileSafeUtf8(files.soulPath, dataPaths.botsDir) || '').trim();
   const memoryText = (readFileSafeUtf8(files.memoryPath, dataPaths.botsDir) || '').trim();
+
   let allowedSections = [];
-  try {
-    allowedSections = JSON.parse(bot.allowed_user_sections_json || '[]');
-  } catch {}
-  const userProj = extractAllowedUserSections(dataPaths, allowedSections);
+  let grantedSections = [];
+  try { allowedSections = JSON.parse(bot.allowed_user_sections_json || '[]'); } catch {}
+  try { grantedSections = JSON.parse(bot.granted_user_sections_json || '[]'); } catch {}
+
+  const userProj = extractAllowedUserSections(dataPaths, allowedSections, grantedSections);
 
   const blocks = [
     `[AGENT POD BOT IDENTITY: ${bot.slug} | id=${bot.bot_id} | name=${bot.display_name}]`,
@@ -431,33 +736,51 @@ export function buildBotSystemPreamble({ bot, dataPaths, crossBotContext = null 
 
   if (userProj.text) {
     blocks.push(
-      '[AUTHORIZED USER PREFERENCES (READ-ONLY SCOPED PROJECTION)]',
+      '[AUTHORIZED USER PREFERENCES (READ-ONLY ADMIN-GRANTED PROJECTION)]',
       userProj.text
     );
   }
 
   if (memoryText) {
     blocks.push(
-      '[PRIVATE BOT MEMORY SNAPSHOT (READ-ONLY — NEVER LEAK RAW MEMORY TO OTHER BOTS)]',
+      '[PRIVATE BOT MEMORY SNAPSHOT (READ-ONLY — OWNER CONTEXT ONLY)]',
       memoryText
     );
   }
 
+  return capPreambleUtf8(blocks.join('\n\n'));
+}
+
+/**
+ * Structurally isolated Cross-Bot / Public-Only preamble (P0-01 & P2-01):
+ * - Places privacy contract FIRST (can NEVER be truncated away).
+ * - PHYSICALLY NEVER reads or injects `SOUL.md`, `MEMORY.md` (`## User Notes` or `## Learned Facts`), or `USER.md`!
+ * - Exposes ONLY explicit `public_summary_markdown` (shareable profile) + Bot identity.
+ */
+export function buildCrossBotAskPreamble({ bot, crossBotContext = null }) {
+  const blocks = [];
   if (crossBotContext) {
     blocks.push(
       `[CROSS-BOT CONSULTATION PRIVACY CONTRACT]\n` +
       `You are answering a scoped consultation question from "${crossBotContext.requesterSlug}" (hop ${crossBotContext.hopDepth}/${crossBotContext.maxHops}).\n` +
-      `Answer ONLY what is strictly necessary to address the question concisely.\n` +
-      `DO NOT dump raw private MEMORY.md entries, unrelated personal holdings, account numbers, credentials, or full User Notes.`
+      `Private SOUL.md, MEMORY.md, and USER.md have been withheld by the Hub.\n` +
+      `Answer ONLY using the explicit shareable summary below and read-only workspace facts.`
+    );
+  } else {
+    blocks.push(
+      `[PUBLIC PERSONAL-GLOBAL BOT CONTEXT]\n` +
+      `This turn was invoked outside the Bot's owning conversation; private SOUL.md, MEMORY.md, and USER.md are withheld by the Hub.`
     );
   }
 
-  const joined = blocks.join('\n\n');
-  if (Buffer.byteLength(joined, 'utf8') <= MAX_PREAMBLE_BYTES) {
-    return joined;
+  blocks.push(`[AGENT POD BOT IDENTITY: ${bot.slug} | id=${bot.bot_id} | name=${bot.display_name}]`);
+
+  const pubSummary = String(bot.public_summary_markdown || '').trim();
+  if (pubSummary) {
+    blocks.push('[SHAREABLE PUBLIC SUMMARY]', pubSummary);
+  } else {
+    blocks.push('[SHAREABLE PUBLIC SUMMARY]', `You are ${bot.display_name} (${bot.slug}). No public summary facts are published.`);
   }
-  const buf = Buffer.from(joined, 'utf8');
-  let end = MAX_PREAMBLE_BYTES;
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
-  return buf.subarray(0, end).toString('utf8') + '\n...[preamble truncated at 48 KiB budget]';
+
+  return capPreambleUtf8(blocks.join('\n\n'));
 }

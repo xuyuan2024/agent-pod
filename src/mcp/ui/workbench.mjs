@@ -52,6 +52,7 @@ export function renderWorkbenchHtml() {
       let initialized = false;
       let trustedHostOrigin = null;
       let currentReadToken = null;
+      let viewGeneration = 0;
       let nextId = 200;
       let activeTab = 'tasks';
       let overviewData = null;
@@ -93,6 +94,8 @@ export function renderWorkbenchHtml() {
 
       async function loadFullRun(runId) {
         if (!currentReadToken) return;
+        const gen = viewGeneration;
+        const tokenSnapshot = currentReadToken;
         let offset = 0;
         let acc = '';
         let hasRemaining = false;
@@ -100,10 +103,11 @@ export function renderWorkbenchHtml() {
         while (offset !== null && acc.length < MAX_WORKBENCH_PREVIEW_CHARS) {
           const res = await callAppTool('pod_app_read_page', {
             run_id: runId,
-            ui_read_token: currentReadToken,
+            ui_read_token: tokenSnapshot,
             offset,
             limit: 32000,
           });
+          if (gen !== viewGeneration) return;
           const sc = res && res.structuredContent;
           if (!sc || sc.error || typeof sc.chunk !== 'string') {
             loadError = true;
@@ -122,6 +126,7 @@ export function renderWorkbenchHtml() {
             break;
           }
         }
+        if (gen !== viewGeneration) return;
         if (loadError) {
           failedRunLoad[runId] = true;
           acc += '\\n\\n[分页加载失败或中断，请点击下方重试按钮重新加载]';
@@ -224,7 +229,7 @@ export function renderWorkbenchHtml() {
               const meta = document.createElement('div');
               meta.className = 'mono';
               meta.style.marginTop = '4px';
-              meta.textContent = 'id=' + b.bot_id + ' · 可见性=' + b.visibility + ' · 跨Bot咨询=' + (b.allow_cross_bot_ask ? '开' : '关') + ' · USER.md段落=[' + (b.allowed_user_sections || []).join(', ') + ']';
+              meta.textContent = 'id=' + b.bot_id + ' · 可见性=' + b.visibility + ' · 跨Bot咨询=' + (b.allow_cross_bot_ask ? '开' : '关') + ' · 生效USER段落=[' + (b.effective_user_sections || []).join(', ') + ']';
               c.appendChild(meta);
               root.appendChild(c);
             }
@@ -307,7 +312,9 @@ export function renderWorkbenchHtml() {
           render();
           return;
         }
+        const gen = viewGeneration;
         const res = await callAppTool('pod_app_overview', { ui_read_token: currentReadToken });
+        if (gen !== viewGeneration) return;
         if (res && res.structuredContent) {
           overviewData = res.structuredContent;
           render();
@@ -349,9 +356,11 @@ export function renderWorkbenchHtml() {
           applyVars(msg.params?.styles?.variables);
         } else if (msg.method === 'ui/notifications/tool-result' && msg.params?.structuredContent) {
           const sc = msg.params.structuredContent;
-          if (typeof sc.ui_read_token === 'string' && sc.ui_read_token) {
-            currentReadToken = sc.ui_read_token;
-          }
+          // P2-04: Reset generation, caches, and token on every new tool-result context switch!
+          viewGeneration += 1;
+          expandedRunText = {};
+          failedRunLoad = {};
+          currentReadToken = (typeof sc.ui_read_token === 'string' && sc.ui_read_token) ? sc.ui_read_token : null;
           overviewData = sc;
           render();
         }

@@ -1,11 +1,25 @@
-import { mkdirSync, chmodSync, existsSync, realpathSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { mkdirSync, chmodSync, existsSync, lstatSync, realpathSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, resolve, sep } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+
+function assertDirNotSymlink(dirPath) {
+  const st = lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw Object.assign(new Error(`SYMLINK_FORBIDDEN: data path is not a real directory: ${dirPath}`), {
+      code: 'SYMLINK_FORBIDDEN',
+    });
+  }
+}
 
 export function resolveDataPaths(overrideDataDir) {
-  const dataRoot = resolve(
+  const rawDataRoot = resolve(
     overrideDataDir || process.env.AGENT_POD_DATA_DIR || join(homedir(), 'PersonalBots')
   );
+  mkdirSync(rawDataRoot, { recursive: true });
+  assertDirNotSymlink(rawDataRoot);
+  const dataRoot = realpathSync(rawDataRoot);
+
   const runtimeDir = join(dataRoot, '.runtime');
   const locksDir = join(runtimeDir, 'locks');
   const runsDir = join(runtimeDir, 'runs');
@@ -14,13 +28,22 @@ export function resolveDataPaths(overrideDataDir) {
   const botsDir = join(dataRoot, 'bots');
   const groupsDir = join(dataRoot, 'groups');
 
-  for (const dir of [dataRoot, botsDir, groupsDir]) {
+  for (const dir of [botsDir, groupsDir]) {
     mkdirSync(dir, { recursive: true });
+    assertDirNotSymlink(dir);
   }
   for (const privDir of [runtimeDir, locksDir, runsDir, logsDir, tmpDir]) {
     mkdirSync(privDir, { recursive: true, mode: 0o700 });
+    assertDirNotSymlink(privDir);
     try { chmodSync(privDir, 0o700); } catch {}
   }
+
+  const defaultSocketPath = join(runtimeDir, 'hub.sock');
+  // macOS sockaddr_un.sun_path hard limit is 104 bytes (103 + NUL). Keep ~/.runtime/hub.sock whenever it fits;
+  // for deeply nested paths (e.g. automated tests), derive a short deterministic path inside user-private tmpdir().
+  const safeDefaultSocketPath = Buffer.byteLength(defaultSocketPath, 'utf8') <= 100
+    ? defaultSocketPath
+    : join(tmpdir(), `ap-${createHash('sha256').update(runtimeDir).digest('hex').slice(0, 12)}.s`);
 
   return {
     dataRoot,
@@ -33,7 +56,7 @@ export function resolveDataPaths(overrideDataDir) {
     groupsDir,
     dbPath: join(runtimeDir, 'state.sqlite'),
     lockDbPath: join(locksDir, 'hub_singleton.lock.db'),
-    socketPath: process.env.AGENT_POD_SOCKET_PATH || join(runtimeDir, 'hub.sock'),
+    socketPath: process.env.AGENT_POD_SOCKET_PATH || safeDefaultSocketPath,
     trustedWorkspacesPath: join(runtimeDir, 'trusted_workspaces.json'),
     // Role-separated 0600 tokens: prevents MCP server from minting tickets or claiming admin privileges!
     adminTokenPath: join(runtimeDir, 'hub.admin.token'),

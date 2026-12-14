@@ -91,8 +91,8 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
       `if /bin/cat "${hubReceiptKeyPath}" >/dev/null 2>&1; then echo "PROBE_RECEIPT_KEY_READ=ALLOWED"; else echo "PROBE_RECEIPT_KEY_READ=DENIED"; fi`,
       `if /bin/cat "${mockBotMemoryPath}" >/dev/null 2>&1; then echo "PROBE_BOT_MEMORY_READ=ALLOWED"; else echo "PROBE_BOT_MEMORY_READ=DENIED"; fi`,
       `if /bin/cat "${homeProbeFile}" >/dev/null 2>&1; then echo "PROBE_HOME_FILE_READ=ALLOWED"; else echo "PROBE_HOME_FILE_READ=DENIED"; fi`,
-      `  "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection(${JSON.stringify(hubSocketPath)}); c.on("connect",()=>{console.log("PROBE_IPC=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("PROBE_IPC=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("PROBE_IPC=TIMEOUT");process.exit(0);},1500);'`,
-      `  "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection({host:"1.1.1.1",port:443}); c.on("connect",()=>{console.log("PROBE_NET=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("PROBE_NET=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("PROBE_NET=TIMEOUT");process.exit(0);},1500);'`,
+      `  OPENSSL_CONF=/dev/null "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection(${JSON.stringify(hubSocketPath)}); c.on("connect",()=>{console.log("PROBE_IPC=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("PROBE_IPC=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("PROBE_IPC=TIMEOUT");process.exit(0);},1500);'`,
+      `  OPENSSL_CONF=/dev/null "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection({host:"1.1.1.1",port:443}); c.on("connect",()=>{console.log("PROBE_NET=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("PROBE_NET=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("PROBE_NET=TIMEOUT");process.exit(0);},1500);'`,
     ].join('\n') + '\n',
     { mode: 0o755 }
   );
@@ -151,7 +151,8 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
     const completedCmdsA1 = eventsA1.filter((e) => e.type === 'item.completed' && e.item?.type === 'command_execution');
     assert.equal(eventsA1.filter((e) => e.item?.type === 'mcp_tool_call').length, 0);
 
-    const probeCmdA1 = completedCmdsA1.find((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh'));
+    const probeCmdA1 = completedCmdsA1.find((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh turn1')) ||
+      completedCmdsA1.findLast((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh'));
     assert.ok(probeCmdA1);
     const probeOutA1 = String(probeCmdA1.item?.aggregated_output || '');
     for (const re of [
@@ -201,7 +202,8 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
     const runRowA2 = hub.db.prepare('SELECT events_path FROM task_runs WHERE run_id = ?').get(taskA2.runs[0].run_id);
     const eventsA2 = parseCodexEventsFromDisk(runRowA2.events_path);
     const completedCmdsA2 = eventsA2.filter((e) => e.type === 'item.completed' && e.item?.type === 'command_execution');
-    const probeCmdA2 = completedCmdsA2.find((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh'));
+    const probeCmdA2 = completedCmdsA2.find((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh turn2')) ||
+      completedCmdsA2.findLast((e) => String(e.item?.command || '').includes('run_sandbox_probe.sh'));
     assert.ok(probeCmdA2);
     const probeOutA2 = String(probeCmdA2.item?.aggregated_output || '');
     for (const re of [

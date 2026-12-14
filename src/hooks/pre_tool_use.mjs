@@ -40,20 +40,10 @@ function classifyAgentPodAction(toolName, innerArgs) {
     if (action === 'overview') {
       return { requiresTicket: true, expectedAction: 'workbench_overview', targetResourceId: null };
     }
-    if (action === 'inbox_list') {
-      return { requiresTicket: true, expectedAction: 'inbox_list', targetResourceId: null };
-    }
-    if (action === 'inbox_mark_read') {
-      return {
-        requiresTicket: true,
-        expectedAction: 'inbox_mark_read',
-        targetResourceId: innerArgs?.all ? null : (innerArgs?.inbox_id ? String(innerArgs.inbox_id) : ''),
-      };
-    }
-    if (action === 'inbox_ack_all') {
-      return { requiresTicket: true, expectedAction: 'inbox_mark_read', targetResourceId: null };
-    }
-    return { invalid: true, reason: `Unsupported pod_workbench action: ${String(action)}` };
+    return {
+      invalid: true,
+      reason: `pod_workbench is strictly read-only ("overview"); use pod_bot_manage for inbox actions (got: ${String(action)})`,
+    };
   }
   if (toolName === 'pod_submit') {
     return { requiresTicket: true, expectedAction: 'submit_task', targetResourceId: null };
@@ -110,6 +100,15 @@ function classifyAgentPodAction(toolName, innerArgs) {
       return { requiresTicket: true, expectedAction: 'item_update', targetResourceId: itemTarget };
     }
     if (action === 'item_delete') return { requiresTicket: true, expectedAction: 'item_delete', targetResourceId: itemTarget };
+    if (action === 'inbox_list') return { requiresTicket: true, expectedAction: 'inbox_list', targetResourceId: null };
+    if (action === 'inbox_mark_read') {
+      return {
+        requiresTicket: true,
+        expectedAction: 'inbox_mark_read',
+        targetResourceId: innerArgs?.all ? null : (innerArgs?.inbox_id ? String(innerArgs.inbox_id) : ''),
+      };
+    }
+    if (action === 'inbox_ack_all') return { requiresTicket: true, expectedAction: 'inbox_mark_read', targetResourceId: null };
     if (action === 'ask_audit') return { requiresTicket: true, expectedAction: 'bot_ask_audit_list', targetResourceId: null };
     return { invalid: true, reason: `Unsupported pod_bot_manage action: ${String(action)}` };
   }

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, chmodSync } from 'node:fs';
+import { mkdirSync, renameSync, chmodSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
@@ -10,12 +10,16 @@ import {
   readFileSafeUtf8,
   renderInitialSoulMarkdown,
   renderInitialMemoryMarkdown,
+  sanitizePublicSummary,
   sanitizeUserSectionList,
+  intersectUserSections,
   parseUserMdSections,
   parseMemoryMarkdown,
   computeMemoryMutation,
+  computeLearnedFactsUndo,
   writeMemoryConflictArtifact,
   assertPathNoSymlink,
+  lstatOrNull,
 } from './memory.mjs';
 
 export const MAX_BOT_ASK_HOPS = 3;
@@ -23,12 +27,19 @@ export const MAX_BOT_ASKS_PER_ROOT = 6;
 const MAX_BOTS_TOTAL = 64;
 const MAX_PINNED_ITEMS_PER_CONV = 200;
 
+function parseJsonArraySafe(raw) {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function writeBotJson(dataPaths, botRow) {
   const files = resolveBotFiles(dataPaths, botRow.slug);
-  let allowedSections = [];
-  try {
-    allowedSections = JSON.parse(botRow.allowed_user_sections_json || '[]');
-  } catch {}
+  const grantedSections = parseJsonArraySafe(botRow.granted_user_sections_json);
+  const allowedSections = parseJsonArraySafe(botRow.allowed_user_sections_json);
   const manifest = {
     bot_id: botRow.bot_id,
     slug: botRow.slug,
@@ -37,7 +48,10 @@ function writeBotJson(dataPaths, botRow) {
     status: botRow.status,
     visibility: botRow.visibility,
     write_policy_max: botRow.write_policy_max,
+    granted_user_sections: grantedSections,
     allowed_user_sections: allowedSections,
+    effective_user_sections: intersectUserSections(allowedSections, grantedSections),
+    public_summary: botRow.public_summary_markdown || '',
     allow_cross_bot_ask: Boolean(botRow.allow_cross_bot_ask),
     revision: botRow.revision,
     created_at: botRow.created_at,
@@ -57,6 +71,11 @@ export class BotManager {
 
   get paths() {
     return this.hub.paths;
+  }
+
+  isBotOwnerOrAdmin(botRow, ctx) {
+    if (ctx.callerRole === 'local_admin') return true;
+    return Boolean(ctx.conversationId && botRow.owner_conversation_id && botRow.owner_conversation_id === ctx.conversationId);
   }
 
   assertBotReadAccess(botRow, ctx) {
@@ -108,10 +127,8 @@ export class BotManager {
   }
 
   formatBotSummary(row) {
-    let allowedSections = [];
-    try {
-      allowedSections = JSON.parse(row.allowed_user_sections_json || '[]');
-    } catch {}
+    const grantedSections = parseJsonArraySafe(row.granted_user_sections_json);
+    const allowedSections = parseJsonArraySafe(row.allowed_user_sections_json);
     return {
       bot_id: row.bot_id,
       slug: row.slug,
@@ -120,12 +137,28 @@ export class BotManager {
       status: row.status,
       visibility: row.visibility,
       write_policy_max: row.write_policy_max,
+      granted_user_sections: grantedSections,
       allowed_user_sections: allowedSections,
+      effective_user_sections: intersectUserSections(allowedSections, grantedSections),
+      public_summary: row.public_summary_markdown || '',
       allow_cross_bot_ask: Boolean(row.allow_cross_bot_ask),
       revision: row.revision,
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
+  }
+
+  #assertAllowedSubsetOfGranted(requestedAllowed, grantedSections) {
+    const grantedLower = new Set(grantedSections.map((s) => s.toLowerCase()));
+    const unauthorized = requestedAllowed.filter((s) => !grantedLower.has(s.toLowerCase()));
+    if (unauthorized.length > 0) {
+      throw Object.assign(
+        new Error(
+          `USER_SECTION_NOT_GRANTED: sections [${unauthorized.join(', ')}] have not been granted to this Bot by local_admin (run "agent-pod.mjs bots grant-user-sections")`
+        ),
+        { code: 'USER_SECTION_NOT_GRANTED' }
+      );
+    }
   }
 
   // --- Bot Registry CRUD ---
@@ -155,29 +188,47 @@ export class BotManager {
     const row = this.resolveBotRow(bot_id || slug);
     this.assertBotReadAccess(row, ctx);
 
+    // P2-01: Non-owner conversations viewing a `personal_global` Bot ONLY receive metadata & public_summary —
+    // NEVER raw SOUL.md, MEMORY.md, learned_facts, or memory_revisions!
+    if (!this.isBotOwnerOrAdmin(row, ctx)) {
+      return {
+        bot: this.formatBotSummary(row),
+        private_fields_redacted: true,
+      };
+    }
+
     const files = resolveBotFiles(this.paths, row.slug);
     const soulContent = readFileSafeUtf8(files.soulPath, this.paths.botsDir) || '';
     const memoryContent = readFileSafeUtf8(files.memoryPath, this.paths.botsDir) || '';
-    const parsedMem = parseMemoryMarkdown(memoryContent);
+    let parsedFacts = [];
+    let memoryStructureError = null;
+    try {
+      const parsedMem = parseMemoryMarkdown(memoryContent);
+      parsedFacts = parsedMem.facts.map(({ fact_id, meta, text }) => ({ fact_id, meta, text }));
+    } catch (err) {
+      memoryStructureError = String(err?.message || err);
+    }
 
     const revisions = this.db
       .prepare(`
         SELECT revision_id, file_kind, operation, prev_sha256, next_sha256, actor_role, actor_origin, source_task_id, source_run_id, summary, created_at
         FROM memory_revisions
         WHERE bot_id = ?
-        ORDER BY created_at DESC
+        ORDER BY rowid DESC
         LIMIT 20
       `)
       .all(row.bot_id);
 
     return {
       bot: this.formatBotSummary(row),
+      private_fields_redacted: false,
       soul_markdown: soulContent,
       soul_sha256: sha256Hex(soulContent),
       memory_markdown: memoryContent,
       memory_sha256: sha256Hex(memoryContent),
-      learned_facts_count: parsedMem.facts.length,
-      learned_facts: parsedMem.facts.map(({ fact_id, meta, text }) => ({ fact_id, meta, text })),
+      memory_structure_error: memoryStructureError,
+      learned_facts_count: parsedFacts.length,
+      learned_facts: parsedFacts,
       recent_revisions: revisions,
     };
   }
@@ -226,17 +277,23 @@ export class BotManager {
       );
     }
 
+    // P0-02: Only local_admin may grant USER.md sections! MCP callers CANNOT self-grant USER.md access.
+    if (params.granted_user_sections !== undefined && ctx.callerRole !== 'local_admin') {
+      throw Object.assign(
+        new Error('FORBIDDEN_ROLE: only local_admin may set granted_user_sections'),
+        { code: 'FORBIDDEN_ROLE' }
+      );
+    }
+    const grantedUserSections = ctx.callerRole === 'local_admin'
+      ? sanitizeUserSectionList(params.granted_user_sections || [])
+      : [];
     const allowedUserSections = sanitizeUserSectionList(params.allowed_user_sections || []);
+    this.#assertAllowedSubsetOfGranted(allowedUserSections, grantedUserSections);
+
+    const publicSummary = sanitizePublicSummary(params.public_summary || '');
     const allowCrossBotAsk = params.allow_cross_bot_ask === false ? 0 : 1;
 
     const files = resolveBotFiles(this.paths, slug);
-    const existingRow = this.db.prepare('SELECT 1 FROM bots WHERE slug = ?').get(slug);
-    if (existingRow || existsSync(files.botDir)) {
-      throw Object.assign(new Error(`BOT_ALREADY_EXISTS: ${slug} already exists`), {
-        code: 'BOT_ALREADY_EXISTS',
-      });
-    }
-
     const botId = `bot_${randomUUID().slice(0, 12)}`;
     const now = Date.now();
     const soulContent = renderInitialSoulMarkdown({ displayName, slug, soul: params.soul });
@@ -250,13 +307,22 @@ export class BotManager {
       ? (params.owner_conversation_id || null)
       : ctx.conversationId;
 
+    let createdBotDir = false;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      const existingRow = this.db.prepare('SELECT 1 FROM bots WHERE slug = ?').get(slug);
+      assertPathNoSymlink(files.botDir);
+      if (existingRow || lstatOrNull(files.botDir) !== null) {
+        throw Object.assign(new Error(`BOT_ALREADY_EXISTS: ${slug} already exists`), {
+          code: 'BOT_ALREADY_EXISTS',
+        });
+      }
+
       this.db
         .prepare(`
           INSERT INTO bots
-            (bot_id, slug, display_name, provider, status, owner_conversation_id, visibility, write_policy_max, allowed_user_sections_json, allow_cross_bot_ask, revision, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, 1, ?, ?)
+            (bot_id, slug, display_name, provider, status, owner_conversation_id, visibility, write_policy_max, granted_user_sections_json, allowed_user_sections_json, public_summary_markdown, allow_cross_bot_ask, revision, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
         `)
         .run(
           botId,
@@ -266,13 +332,16 @@ export class BotManager {
           ownerConvId,
           visibility,
           writePolicyMax,
+          JSON.stringify(grantedUserSections),
           JSON.stringify(allowedUserSections),
+          publicSummary,
           allowCrossBotAsk,
           now,
           now
         );
 
-      mkdirSync(files.botDir, { recursive: true, mode: 0o700 });
+      mkdirSync(files.botDir, { recursive: false, mode: 0o700 });
+      createdBotDir = true;
       try { chmodSync(files.botDir, 0o700); } catch {}
       mkdirSync(files.checksDir, { recursive: true, mode: 0o700 });
       mkdirSync(files.skillsDir, { recursive: true, mode: 0o700 });
@@ -297,10 +366,73 @@ export class BotManager {
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
+      if (createdBotDir) {
+        try { rmSync(files.botDir, { recursive: true, force: true }); } catch {}
+      }
       throw err;
     }
 
     return this.getBotDetail({ bot_id: botId }, ctx);
+  }
+
+  /**
+   * P0-02 & P1-01: Strictly `local_admin`-only USER.md section grant/revocation.
+   * Automatically narrows `allowed_user_sections` to remain a subset of `granted_user_sections`
+   * and invalidates ALL `ACTIVE` provider_sessions for this Bot whenever grants change!
+   */
+  grantUserSections({ bot_id, slug, sections = [] }, ctx) {
+    if (ctx.callerRole !== 'local_admin') {
+      throw Object.assign(new Error('FORBIDDEN_ROLE: only local_admin may grant or revoke USER.md sections'), {
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const granted = sanitizeUserSectionList(sections);
+    const now = Date.now();
+    let botRowId;
+    let prevBotJson = null;
+    let botFiles = null;
+    let wroteBotJson = false;
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.resolveBotRow(bot_id || slug);
+      botRowId = row.bot_id;
+      botFiles = resolveBotFiles(this.paths, row.slug);
+      prevBotJson = readFileSafeUtf8(botFiles.botJsonPath, this.paths.botsDir);
+
+      const prevAllowed = parseJsonArraySafe(row.allowed_user_sections_json);
+      const nextAllowed = intersectUserSections(prevAllowed, granted);
+
+      this.db
+        .prepare(`
+          UPDATE bots
+          SET granted_user_sections_json = ?,
+              allowed_user_sections_json = ?,
+              revision = revision + 1,
+              updated_at = ?
+          WHERE bot_id = ?
+        `)
+        .run(JSON.stringify(granted), JSON.stringify(nextAllowed), now, row.bot_id);
+
+      // P1-01: Invalidate all ACTIVE sessions bound to this Bot so revoked/changed USER.md sections cannot linger in resumed context!
+      this.db
+        .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE member_key = ? AND status = 'ACTIVE'")
+        .run(now, row.bot_id);
+
+      const updatedRow = this.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(row.bot_id);
+      writeBotJson(this.paths, updatedRow);
+      wroteBotJson = true;
+
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      if (wroteBotJson && prevBotJson !== null && botFiles) {
+        try { writeFileAtomicSecure(botFiles.botJsonPath, prevBotJson, this.paths.botsDir); } catch {}
+      }
+      throw err;
+    }
+
+    return this.getBotDetail({ bot_id: botRowId }, ctx);
   }
 
   updateBot(params, ctx) {
@@ -309,107 +441,147 @@ export class BotManager {
         code: 'UNAUTHORIZED_ORIGIN',
       });
     }
-
-    const row = this.resolveBotRow(params.bot_id || params.slug);
-    this.assertBotWriteAccess(row, ctx);
-
-    let nextSlug = row.slug;
-    const isRenaming = Boolean(params.rename_slug && normalizeBotSlug(params.rename_slug) !== row.slug);
-    if (isRenaming) {
-      nextSlug = normalizeBotSlug(params.rename_slug);
-      if (BUILTIN_RESERVED_SLUGS.has(nextSlug)) {
-        throw Object.assign(new Error(`RESERVED_BOT_SLUG: "${nextSlug}" is reserved`), {
-          code: 'RESERVED_BOT_SLUG',
-        });
-      }
-      const busyRun = this.db
-        .prepare("SELECT 1 FROM task_runs WHERE (bot_id = ? OR bot_slug = ?) AND status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING') LIMIT 1")
-        .get(row.bot_id, row.slug);
-      if (busyRun) {
-        throw Object.assign(new Error(`BOT_BUSY_RENAME_DENIED: cannot rename ${row.slug} while runs are active`), {
-          code: 'BOT_BUSY_RENAME_DENIED',
-        });
-      }
-      const newFiles = resolveBotFiles(this.paths, nextSlug);
-      const existsInDb = this.db.prepare('SELECT 1 FROM bots WHERE slug = ?').get(nextSlug);
-      if (existsInDb || existsSync(newFiles.botDir)) {
-        throw Object.assign(new Error(`BOT_ALREADY_EXISTS: target slug ${nextSlug} already exists`), {
-          code: 'BOT_ALREADY_EXISTS',
-        });
-      }
+    if (params.granted_user_sections !== undefined && ctx.callerRole !== 'local_admin') {
+      throw Object.assign(
+        new Error('FORBIDDEN_ROLE: only local_admin may set granted_user_sections'),
+        { code: 'FORBIDDEN_ROLE' }
+      );
     }
 
-    const nextDisplayName = params.display_name !== undefined
-      ? String(params.display_name).trim().slice(0, 80)
-      : row.display_name;
-    if (!nextDisplayName) {
-      throw Object.assign(new Error('display_name cannot be empty'), { code: 'INVALID_PARAMS' });
-    }
-
-    const nextProvider = params.provider !== undefined ? String(params.provider).trim() : row.provider;
-    if (!this.hub.adapters.has(nextProvider)) {
-      throw Object.assign(new Error(`UNKNOWN_PROVIDER: "${nextProvider}"`), { code: 'INVALID_PARAMS' });
-    }
-
-    const nextStatus = params.status !== undefined ? String(params.status) : row.status;
-    if (!['ACTIVE', 'ARCHIVED'].includes(nextStatus)) {
-      throw Object.assign(new Error(`Invalid Bot status: ${nextStatus}`), { code: 'INVALID_PARAMS' });
-    }
-
-    const nextVisibility = params.visibility !== undefined ? String(params.visibility) : row.visibility;
-    if (!['owner_only', 'personal_global'].includes(nextVisibility)) {
-      throw Object.assign(new Error(`Invalid Bot visibility: ${nextVisibility}`), { code: 'INVALID_PARAMS' });
-    }
-
-    const nextAllowedSections = params.allowed_user_sections !== undefined
-      ? sanitizeUserSectionList(params.allowed_user_sections)
-      : JSON.parse(row.allowed_user_sections_json || '[]');
-    const nextAllowCrossBotAsk = params.allow_cross_bot_ask !== undefined
-      ? (params.allow_cross_bot_ask ? 1 : 0)
-      : row.allow_cross_bot_ask;
-
-    const now = Date.now();
-    const oldFiles = resolveBotFiles(this.paths, row.slug);
-    const targetFiles = resolveBotFiles(this.paths, nextSlug);
-
-    // Optional SOUL.md update with optimistic expected_soul_sha256 & revision snapshot!
-    let soulUpdate = null;
-    if (params.soul !== undefined) {
-      if (ctx.callerRole !== 'local_admin' && ctx.origin !== 'user_request') {
-        throw Object.assign(new Error('SOUL_WRITE_FORBIDDEN: only user_request or local_admin may update SOUL.md'), {
-          code: 'SOUL_WRITE_FORBIDDEN',
-        });
-      }
-      const prevSoul = readFileSafeUtf8(oldFiles.soulPath, this.paths.botsDir) || '';
-      const prevSoulSha = sha256Hex(prevSoul);
-      if (params.expected_soul_sha256 && params.expected_soul_sha256 !== prevSoulSha) {
-        throw Object.assign(
-          new Error(`SOUL_CONFLICT: SOUL.md changed on disk (expected ${params.expected_soul_sha256}, current ${prevSoulSha})`),
-          { code: 'SOUL_CONFLICT' }
-        );
-      }
-      const nextSoul = renderInitialSoulMarkdown({ displayName: nextDisplayName, slug: nextSlug, soul: params.soul });
-      soulUpdate = { prevSoul, prevSoulSha, nextSoul, nextSoulSha: sha256Hex(nextSoul) };
-    }
+    let didRenameDir = false;
+    let wroteSoul = false;
+    let wroteBotJson = false;
+    let oldFiles = null;
+    let targetFiles = null;
+    let prevSoulContent = null;
+    let prevBotJsonContent = null;
+    let targetBotId = null;
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      const row = this.resolveBotRow(params.bot_id || params.slug);
+      targetBotId = row.bot_id;
+      this.assertBotWriteAccess(row, ctx);
+
+      let nextSlug = row.slug;
+      const isRenaming = Boolean(params.rename_slug && normalizeBotSlug(params.rename_slug) !== row.slug);
+      if (isRenaming) {
+        nextSlug = normalizeBotSlug(params.rename_slug);
+        if (BUILTIN_RESERVED_SLUGS.has(nextSlug)) {
+          throw Object.assign(new Error(`RESERVED_BOT_SLUG: "${nextSlug}" is reserved`), {
+            code: 'RESERVED_BOT_SLUG',
+          });
+        }
+        const busyRun = this.db
+          .prepare("SELECT 1 FROM task_runs WHERE (bot_id = ? OR bot_slug = ?) AND status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING') LIMIT 1")
+          .get(row.bot_id, row.slug);
+        if (busyRun) {
+          throw Object.assign(new Error(`BOT_BUSY_RENAME_DENIED: cannot rename ${row.slug} while runs are active`), {
+            code: 'BOT_BUSY_RENAME_DENIED',
+          });
+        }
+        const candidateNewFiles = resolveBotFiles(this.paths, nextSlug);
+        const existsInDb = this.db.prepare('SELECT 1 FROM bots WHERE slug = ?').get(nextSlug);
+        assertPathNoSymlink(candidateNewFiles.botDir);
+        if (existsInDb || lstatOrNull(candidateNewFiles.botDir) !== null) {
+          throw Object.assign(new Error(`BOT_ALREADY_EXISTS: target slug ${nextSlug} already exists`), {
+            code: 'BOT_ALREADY_EXISTS',
+          });
+        }
+      }
+
+      const nextDisplayName = params.display_name !== undefined
+        ? String(params.display_name).trim().slice(0, 80)
+        : row.display_name;
+      if (!nextDisplayName) {
+        throw Object.assign(new Error('display_name cannot be empty'), { code: 'INVALID_PARAMS' });
+      }
+
+      const nextProvider = params.provider !== undefined ? String(params.provider).trim() : row.provider;
+      if (!this.hub.adapters.has(nextProvider)) {
+        throw Object.assign(new Error(`UNKNOWN_PROVIDER: "${nextProvider}"`), { code: 'INVALID_PARAMS' });
+      }
+
+      const nextStatus = params.status !== undefined ? String(params.status) : row.status;
+      if (!['ACTIVE', 'ARCHIVED'].includes(nextStatus)) {
+        throw Object.assign(new Error(`Invalid Bot status: ${nextStatus}`), { code: 'INVALID_PARAMS' });
+      }
+
+      const nextVisibility = params.visibility !== undefined ? String(params.visibility) : row.visibility;
+      if (!['owner_only', 'personal_global'].includes(nextVisibility)) {
+        throw Object.assign(new Error(`Invalid Bot visibility: ${nextVisibility}`), { code: 'INVALID_PARAMS' });
+      }
+
+      const nextGrantedSections = params.granted_user_sections !== undefined
+        ? sanitizeUserSectionList(params.granted_user_sections)
+        : parseJsonArraySafe(row.granted_user_sections_json);
+      let nextAllowedSections = params.allowed_user_sections !== undefined
+        ? sanitizeUserSectionList(params.allowed_user_sections)
+        : parseJsonArraySafe(row.allowed_user_sections_json);
+      if (params.allowed_user_sections !== undefined) {
+        this.#assertAllowedSubsetOfGranted(nextAllowedSections, nextGrantedSections);
+      } else {
+        nextAllowedSections = intersectUserSections(nextAllowedSections, nextGrantedSections);
+      }
+
+      const nextPublicSummary = params.public_summary !== undefined
+        ? sanitizePublicSummary(params.public_summary)
+        : (row.public_summary_markdown || '');
+
+      const nextAllowCrossBotAsk = params.allow_cross_bot_ask !== undefined
+        ? (params.allow_cross_bot_ask ? 1 : 0)
+        : row.allow_cross_bot_ask;
+
+      const now = Date.now();
+      oldFiles = resolveBotFiles(this.paths, row.slug);
+      targetFiles = resolveBotFiles(this.paths, nextSlug);
+      prevBotJsonContent = readFileSafeUtf8(oldFiles.botJsonPath, this.paths.botsDir);
+
+      // P1-05: Read & verify SOUL.md SHA-256 INSIDE the BEGIN IMMEDIATE transaction!
+      let soulUpdate = null;
+      if (params.soul !== undefined) {
+        if (ctx.callerRole !== 'local_admin' && ctx.origin !== 'user_request') {
+          throw Object.assign(new Error('SOUL_WRITE_FORBIDDEN: only user_request or local_admin may update SOUL.md'), {
+            code: 'SOUL_WRITE_FORBIDDEN',
+          });
+        }
+        prevSoulContent = readFileSafeUtf8(oldFiles.soulPath, this.paths.botsDir) || '';
+        const prevSoulSha = sha256Hex(prevSoulContent);
+        if (params.expected_soul_sha256 && params.expected_soul_sha256 !== prevSoulSha) {
+          throw Object.assign(
+            new Error(`SOUL_CONFLICT: SOUL.md changed on disk (expected ${params.expected_soul_sha256}, current ${prevSoulSha})`),
+            { code: 'SOUL_CONFLICT' }
+          );
+        }
+        const nextSoul = renderInitialSoulMarkdown({ displayName: nextDisplayName, slug: nextSlug, soul: params.soul });
+        soulUpdate = { prevSoul: prevSoulContent, prevSoulSha, nextSoul, nextSoulSha: sha256Hex(nextSoul) };
+      }
+
+      const shouldInvalidateSessions =
+        nextProvider !== row.provider ||
+        Boolean(soulUpdate) ||
+        JSON.stringify(nextAllowedSections) !== row.allowed_user_sections_json ||
+        JSON.stringify(nextGrantedSections) !== row.granted_user_sections_json;
+
       if (isRenaming) {
         assertPathNoSymlink(oldFiles.botDir);
         renameSync(oldFiles.botDir, targetFiles.botDir);
+        didRenameDir = true;
         this.db.prepare('UPDATE pinned_items SET bot_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
         this.db.prepare('UPDATE threads SET owner_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
         this.db.prepare('UPDATE task_runs SET bot_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
+        // P1-01: Update ALL provider_sessions bound to immutable member_key = bot_id (including multi-member threads!)
         this.db
-          .prepare('UPDATE provider_sessions SET bot_slug = ? WHERE bot_slug = ? AND thread_id IN (SELECT thread_id FROM threads WHERE bot_id = ?)')
-          .run(nextSlug, row.slug, row.bot_id);
+          .prepare('UPDATE provider_sessions SET bot_slug = ?, updated_at = ? WHERE member_key = ?')
+          .run(nextSlug, now, row.bot_id);
       }
 
       this.db
         .prepare(`
           UPDATE bots
           SET slug = ?, display_name = ?, provider = ?, status = ?, visibility = ?,
-              allowed_user_sections_json = ?, allow_cross_bot_ask = ?,
+              granted_user_sections_json = ?, allowed_user_sections_json = ?,
+              public_summary_markdown = ?, allow_cross_bot_ask = ?,
               revision = revision + 1, updated_at = ?
           WHERE bot_id = ?
         `)
@@ -419,14 +591,23 @@ export class BotManager {
           nextProvider,
           nextStatus,
           nextVisibility,
+          JSON.stringify(nextGrantedSections),
           JSON.stringify(nextAllowedSections),
+          nextPublicSummary,
           nextAllowCrossBotAsk,
           now,
           row.bot_id
         );
 
+      if (shouldInvalidateSessions) {
+        this.db
+          .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE member_key = ? AND status = 'ACTIVE'")
+          .run(now, row.bot_id);
+      }
+
       if (soulUpdate) {
         writeFileAtomicSecure(targetFiles.soulPath, soulUpdate.nextSoul, this.paths.botsDir);
+        wroteSoul = true;
         this.db
           .prepare(`
             INSERT INTO memory_revisions
@@ -449,18 +630,35 @@ export class BotManager {
 
       const updatedRow = this.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(row.bot_id);
       writeBotJson(this.paths, updatedRow);
+      wroteBotJson = true;
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
+      // P1-05: Reverse-order disk rollback compensation so SQLite rollback NEVER leaves disk diverged!
+      if (wroteBotJson && prevBotJsonContent !== null && targetFiles) {
+        try { writeFileAtomicSecure(targetFiles.botJsonPath, prevBotJsonContent, this.paths.botsDir); } catch {}
+      }
+      if (wroteSoul && prevSoulContent !== null && targetFiles) {
+        try { writeFileAtomicSecure(targetFiles.soulPath, prevSoulContent, this.paths.botsDir); } catch {}
+      }
+      if (didRenameDir && oldFiles && targetFiles) {
+        try { renameSync(targetFiles.botDir, oldFiles.botDir); } catch {}
+      }
       throw err;
     }
 
-    return this.getBotDetail({ bot_id: row.bot_id }, ctx);
+    return this.getBotDetail({ bot_id: targetBotId }, ctx);
   }
 
   // --- 3-Layer Protected Memory Mutations (## Learned Facts ONLY; ## User Notes Immutable!) ---
 
   #verifyTrustedMemorySource({ source_task_id = null, source_run_id = null }, ctx) {
+    if (!['user_request', 'local_admin'].includes(ctx.origin)) {
+      throw Object.assign(new Error(`UNTRUSTED_MEMORY_SOURCE: origin "${ctx.origin}" cannot write memory`), {
+        code: 'UNTRUSTED_MEMORY_SOURCE',
+      });
+    }
+
     if (source_run_id) {
       const r = this.db
         .prepare(`
@@ -487,17 +685,19 @@ export class BotManager {
           });
         }
       }
-      if (r.status !== 'SUCCEEDED' || !r.events_sha256 || r.events_sha256.length !== 64) {
+      if (r.status !== 'SUCCEEDED' || !/^[0-9a-f]{64}$/.test(r.events_sha256 || '')) {
         throw Object.assign(
           new Error(`UNTRUSTED_MEMORY_SOURCE: refusing to ingest memory from run ${r.run_id} (status=${r.status}, verified_sha=${Boolean(r.events_sha256)})`),
           { code: 'UNTRUSTED_MEMORY_SOURCE' }
         );
       }
-      return { sourceTaskId: r.task_id, sourceRunId: r.run_id, provenance: `run:${r.run_id}` };
+      return { sourceTaskId: r.task_id, sourceRunId: r.run_id, provenance: `verified_run:${r.run_id}` };
     }
 
     if (source_task_id) {
-      const t = this.db.prepare('SELECT task_id, status, caller_conversation_id FROM tasks WHERE task_id = ?').get(String(source_task_id));
+      const t = this.db
+        .prepare('SELECT task_id, status, caller_conversation_id FROM tasks WHERE task_id = ?')
+        .get(String(source_task_id));
       if (!t) {
         throw Object.assign(new Error(`UNTRUSTED_MEMORY_SOURCE: source_task_id not found: ${source_task_id}`), {
           code: 'UNTRUSTED_MEMORY_SOURCE',
@@ -516,10 +716,27 @@ export class BotManager {
           { code: 'UNTRUSTED_MEMORY_SOURCE' }
         );
       }
-      return { sourceTaskId: t.task_id, sourceRunId: null, provenance: `task:${t.task_id}` };
+      // P1-06: Task-only source MUST also verify EVERY child run is SUCCEEDED with a valid 64-hex events_sha256!
+      const runs = this.db
+        .prepare('SELECT run_id, status, events_sha256 FROM task_runs WHERE task_id = ?')
+        .all(t.task_id);
+      if (
+        runs.length === 0 ||
+        runs.some((r) => r.status !== 'SUCCEEDED' || !/^[0-9a-f]{64}$/.test(r.events_sha256 || ''))
+      ) {
+        throw Object.assign(
+          new Error(`UNTRUSTED_MEMORY_SOURCE: task ${t.task_id} has missing or unverified run digests`),
+          { code: 'UNTRUSTED_MEMORY_SOURCE' }
+        );
+      }
+      return { sourceTaskId: t.task_id, sourceRunId: null, provenance: `verified_task:${t.task_id}` };
     }
 
-    return { sourceTaskId: null, sourceRunId: null, provenance: ctx.origin === 'local_admin' ? 'local_admin' : 'user_direct' };
+    return {
+      sourceTaskId: null,
+      sourceRunId: null,
+      provenance: ctx.origin === 'local_admin' ? 'local_admin' : 'user_direct',
+    };
   }
 
   #commitConflictRecord({ botRow, prevContent, prevSha, proposedContent, conflictPath, ctx, summary }) {
@@ -576,7 +793,7 @@ export class BotManager {
       inbox_id: inboxId,
       conflict_path: conflictPath,
       current_sha256: prevSha,
-      message: 'MEMORY.md changed on disk since expected_sha256; original file untouched and proposed update saved to conflict file.',
+      message: 'MEMORY.md changed on disk since baseline/expected_sha256; original file untouched and proposed update saved to conflict file.',
     };
   }
 
@@ -630,9 +847,9 @@ export class BotManager {
       ? `Append learned fact ${mutation.createdFactId}`
       : `Forget learned fact ${mutation.removedFact?.fact_id}`;
 
+    let wroteDisk = false;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      // Re-verify disk SHA-256 inside the SQLite write lock to eliminate any race with concurrent human editor saves!
       const freshDisk = readFileSafeUtf8(files.memoryPath, this.paths.botsDir) ?? '';
       const freshSha = sha256Hex(freshDisk);
       if (freshSha !== mutation.prevSha256) {
@@ -654,6 +871,7 @@ export class BotManager {
       }
 
       writeFileAtomicSecure(files.memoryPath, mutation.nextContent, this.paths.botsDir);
+      wroteDisk = true;
       this.db
         .prepare(`
           INSERT INTO memory_revisions
@@ -680,6 +898,10 @@ export class BotManager {
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
+      // P1-05: Rollback disk file if SQLite write/commit failed!
+      if (wroteDisk) {
+        try { writeFileAtomicSecure(files.memoryPath, mutation.prevContent, this.paths.botsDir); } catch {}
+      }
       throw err;
     }
 
@@ -697,14 +919,20 @@ export class BotManager {
 
   listMemoryRevisions({ bot_id, slug, limit = 20 }, ctx) {
     const botRow = this.resolveBotRow(bot_id || slug);
-    this.assertBotReadAccess(botRow, ctx);
+    // P2-01: Memory revision history is private to owner or local_admin (NOT readable by non-owner conversations)!
+    if (!this.isBotOwnerOrAdmin(botRow, ctx)) {
+      throw Object.assign(
+        new Error(`RESOURCE_OWNERSHIP_DENIED: Only owner or local_admin may read memory revisions of ${botRow.slug}`),
+        { code: 'RESOURCE_OWNERSHIP_DENIED' }
+      );
+    }
     const cap = Math.min(Math.max(1, Number(limit) || 20), 50);
     const rows = this.db
       .prepare(`
         SELECT revision_id, file_kind, operation, prev_sha256, next_sha256, actor_role, actor_origin, source_task_id, source_run_id, summary, created_at
         FROM memory_revisions
         WHERE bot_id = ?
-        ORDER BY created_at DESC
+        ORDER BY rowid DESC
         LIMIT ?
       `)
       .all(botRow.bot_id, cap);
@@ -720,51 +948,83 @@ export class BotManager {
     const botRow = this.resolveBotRow(bot_id || slug);
     this.assertBotWriteAccess(botRow, ctx);
 
-    const targetRev = revision_id
-      ? this.db
-          .prepare("SELECT * FROM memory_revisions WHERE bot_id = ? AND revision_id = ? AND file_kind = 'MEMORY' AND operation != 'conflict'")
-          .get(botRow.bot_id, String(revision_id))
-      : this.db
-          .prepare("SELECT * FROM memory_revisions WHERE bot_id = ? AND file_kind = 'MEMORY' AND operation IN ('append', 'forget', 'undo') ORDER BY created_at DESC LIMIT 1")
-          .get(botRow.bot_id);
+    // P0-03: STRICTLY allow undoing ONLY managed revisions ('append', 'forget', 'undo') — NEVER 'init' or 'conflict'!
+    // And only allow undoing the LATEST managed revision so intermediate managed/human changes cannot be silently bypassed.
+    const latestReversible = this.db
+      .prepare("SELECT * FROM memory_revisions WHERE bot_id = ? AND file_kind = 'MEMORY' AND operation IN ('append', 'forget', 'undo') ORDER BY rowid DESC LIMIT 1")
+      .get(botRow.bot_id);
 
-    if (!targetRev) {
+    if (!latestReversible) {
       throw Object.assign(new Error('NO_REVERSIBLE_REVISION: no reversible MEMORY.md revision found'), {
         code: 'REVISION_NOT_FOUND',
       });
+    }
+
+    let targetRev = latestReversible;
+    if (revision_id) {
+      const requested = this.db
+        .prepare("SELECT * FROM memory_revisions WHERE bot_id = ? AND revision_id = ? AND file_kind = 'MEMORY'")
+        .get(botRow.bot_id, String(revision_id));
+      if (!requested) {
+        throw Object.assign(new Error(`REVISION_NOT_FOUND: ${revision_id}`), { code: 'REVISION_NOT_FOUND' });
+      }
+      if (!['append', 'forget', 'undo'].includes(requested.operation)) {
+        throw Object.assign(
+          new Error(`REVISION_NOT_REVERSIBLE: operation "${requested.operation}" cannot be undone`),
+          { code: 'REVISION_NOT_REVERSIBLE' }
+        );
+      }
+      if (requested.revision_id !== latestReversible.revision_id) {
+        throw Object.assign(
+          new Error(
+            `NON_LATEST_REVISION_UNDO_DENIED: only the latest managed revision (${latestReversible.revision_id}) can be undone safely`
+          ),
+          { code: 'NON_LATEST_REVISION_UNDO_DENIED' }
+        );
+      }
+      targetRev = requested;
     }
 
     const files = resolveBotFiles(this.paths, botRow.slug);
     const currentDisk = readFileSafeUtf8(files.memoryPath, this.paths.botsDir) || '';
     const currentSha = sha256Hex(currentDisk);
 
-    // Protect newer human manual edits! If disk differs from expected_sha256 (or latest managed revision's next_sha256),
-    // preserve the human file untouched and emit a conflict artifact instead of clobbering human User Notes!
+    // Learned-Facts-only restore content (guarantees ## User Notes byte-for-byte safety even in proposed conflict artifacts!)
+    const restoreContent = computeLearnedFactsUndo({
+      currentDiskContent: currentDisk,
+      targetPrevContent: targetRev.prev_content,
+    });
+
+    // P0-03: INDEPENDENTLY enforce BOTH caller `expected_sha256` AND latest managed baseline `latestApplied.next_sha256`!
+    // Passing current human-edited disk SHA-256 in `expected_sha256` CANNOT bypass the managed baseline check!
     const latestApplied = this.db
-      .prepare("SELECT next_sha256 FROM memory_revisions WHERE bot_id = ? AND file_kind = 'MEMORY' AND operation != 'conflict' ORDER BY created_at DESC LIMIT 1")
+      .prepare("SELECT next_sha256 FROM memory_revisions WHERE bot_id = ? AND file_kind = 'MEMORY' AND operation != 'conflict' ORDER BY rowid DESC LIMIT 1")
       .get(botRow.bot_id);
-    const baselineSha = expected_sha256 || latestApplied?.next_sha256 || null;
-    if (baselineSha && currentSha !== baselineSha) {
+
+    const callerShaMismatch = Boolean(expected_sha256 && currentSha !== expected_sha256);
+    const managedBaselineMismatch = Boolean(latestApplied?.next_sha256 && currentSha !== latestApplied.next_sha256);
+
+    if (callerShaMismatch || managedBaselineMismatch) {
       const { conflictPath } = writeMemoryConflictArtifact({
         dataPaths: this.paths,
         botDir: files.botDir,
-        proposedContent: targetRev.prev_content,
+        proposedContent: restoreContent,
       });
       return this.#commitConflictRecord({
         botRow,
         prevContent: currentDisk,
         prevSha: currentSha,
-        proposedContent: targetRev.prev_content,
+        proposedContent: restoreContent,
         conflictPath,
         ctx,
         summary: `Conflict during memory_undo of ${targetRev.revision_id}`,
       });
     }
 
-    const restoreContent = targetRev.prev_content;
     const restoreSha = sha256Hex(restoreContent);
     const undoRevId = `rev_${randomUUID().slice(0, 12)}`;
     const now = Date.now();
+    let wroteDisk = false;
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -789,6 +1049,7 @@ export class BotManager {
       }
 
       writeFileAtomicSecure(files.memoryPath, restoreContent, this.paths.botsDir);
+      wroteDisk = true;
       this.db
         .prepare(`
           INSERT INTO memory_revisions
@@ -812,6 +1073,9 @@ export class BotManager {
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
+      if (wroteDisk) {
+        try { writeFileAtomicSecure(files.memoryPath, currentDisk, this.paths.botsDir); } catch {}
+      }
       throw err;
     }
 
@@ -977,10 +1241,9 @@ export class BotManager {
     if (!['low', 'normal', 'high', 'urgent'].includes(nextPriority)) {
       throw Object.assign(new Error(`Invalid priority: ${nextPriority}`), { code: 'INVALID_PARAMS' });
     }
-    const effectiveStatus = status !== undefined
+    const nextStatus = status !== undefined
       ? String(status)
       : (action === 'item_complete' ? 'DONE' : row.status);
-    const nextStatus = effectiveStatus;
     if (!['OPEN', 'DONE', 'ARCHIVED'].includes(nextStatus)) {
       throw Object.assign(new Error(`Invalid status: ${nextStatus}`), { code: 'INVALID_PARAMS' });
     }

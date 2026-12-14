@@ -1072,7 +1072,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   await hubV1.start();
 
   try {
-    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '5');
+    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '6');
     assert.equal(hubV1.db.prepare("SELECT origin FROM tasks WHERE task_id = 'tsk_pure_a'").get().origin, 'local_admin');
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM task_runs WHERE task_id = 'tsk_pure_a'").get().c, 2);
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM delivery_outbox WHERE task_id = 'tsk_pure_a'").get().c, 1);
@@ -1213,19 +1213,155 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4Check = new AgentPodHub({ dataDir: dataDirV3, enableTestMock: true });
   await hubV4Check.start();
   try {
-    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '5');
+    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '6');
     const phase2Tables = new Set(
       hubV4Check.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
     );
-    for (const tbl of ['bots', 'memory_revisions', 'pinned_items', 'bot_ask_audit']) {
-      assert.equal(phase2Tables.has(tbl), true, `Migration to v5 must create table ${tbl}`);
+    for (const tbl of ['bots', 'memory_revisions', 'pinned_items', 'bot_ask_audit', 'system_delivery_windows']) {
+      assert.equal(phase2Tables.has(tbl), true, `Migration to v6 must create table ${tbl}`);
     }
     const ticketCols = new Set(hubV4Check.db.prepare("PRAGMA table_info('hook_tickets')").all().map((c) => c.name));
-    assert.equal(ticketCols.has('trusted_workspace_roots_json'), true, 'Physical v3->v4 migration must add trusted_workspace_roots_json column');
+    assert.equal(ticketCols.has('trusted_workspace_roots_json'), true, 'Physical v3->v6 migration must add trusted_workspace_roots_json column');
     const pollutedRow = hubV4Check.db.prepare("SELECT owner_conversation_id FROM threads WHERE thread_id = 'thr_v3_polluted'").get();
-    assert.equal(pollutedRow.owner_conversation_id, null, 'Corrective v3->v4 migration MUST revoke polluted owner_conversation_id back to NULL!');
+    assert.equal(pollutedRow.owner_conversation_id, null, 'Corrective v3->v6 migration MUST revoke polluted owner_conversation_id back to NULL!');
   } finally {
     await hubV4Check.stop();
+  }
+
+  // --- Part C (P2-05): Authentic physical v4 DB -> v6 migration, member_key backfill, AND clean second reopen ---
+  const dataDirV4 = join(baseDir, 'data_v4');
+  mkdirSync(join(dataDirV4, '.runtime'), { recursive: true });
+  const dbPathV4 = join(dataDirV4, '.runtime', 'state.sqlite');
+  const v4Db = new DatabaseSync(dbPathV4);
+  v4Db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE threads (
+      thread_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+      owner_type TEXT NOT NULL CHECK (owner_type IN ('adhoc', 'bot', 'group')),
+      owner_slug TEXT NOT NULL, owner_conversation_id TEXT, default_cwd TEXT,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+      summary_markdown TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE thread_messages (
+      message_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+      task_id TEXT, run_id TEXT,
+      role TEXT NOT NULL CHECK (role IN ('user', 'bot', 'system')),
+      author_slug TEXT NOT NULL, content TEXT NOT NULL,
+      is_trusted_result INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE provider_sessions (
+      binding_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+      bot_slug TEXT NOT NULL, provider TEXT NOT NULL, provider_session_id TEXT NOT NULL,
+      storage_mode TEXT NOT NULL DEFAULT 'native',
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ROTATED', 'INVALIDATED')),
+      turn_count INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      UNIQUE (provider, provider_session_id)
+    );
+    CREATE UNIQUE INDEX idx_provider_sessions_one_active ON provider_sessions(thread_id, bot_slug) WHERE status = 'ACTIVE';
+    CREATE TABLE tasks (
+      task_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+      mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
+      origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
+      caller_conversation_id TEXT, idempotency_scope TEXT, idempotency_key TEXT,
+      request_hash TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
+      write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+      status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
+      error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+      UNIQUE (idempotency_scope, idempotency_key)
+    );
+    CREATE TABLE task_runs (
+      run_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+      round_num INTEGER NOT NULL DEFAULT 1, bot_slug TEXT NOT NULL, provider TEXT NOT NULL,
+      attempt_id TEXT NOT NULL, is_ephemeral INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK (status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
+      stage TEXT NOT NULL DEFAULT 'queued',
+      provider_session_id TEXT, resumed_from_session_id TEXT,
+      supervisor_pid INTEGER, worker_pgid INTEGER, events_path TEXT, meta_path TEXT, receipt_path TEXT,
+      events_sha256 TEXT, result_text TEXT, error_message TEXT, tool_call_count INTEGER NOT NULL DEFAULT 0,
+      started_at INTEGER, updated_at INTEGER NOT NULL, finished_at INTEGER
+    );
+    CREATE TABLE delivery_outbox (
+      delivery_id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(task_id) ON DELETE CASCADE,
+      target_conversation_id TEXT,
+      channel TEXT NOT NULL CHECK (channel IN ('inbox_only', 'conversation_notify')),
+      origin TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('PENDING', 'DEFERRED', 'SENT', 'ACKNOWLEDGED', 'FAILED')),
+      payload_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER, last_error TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, acknowledged_at INTEGER
+    );
+    CREATE TABLE bot_inbox (
+      inbox_id TEXT PRIMARY KEY, bot_slug TEXT NOT NULL, owner_conversation_id TEXT,
+      task_id TEXT, thread_id TEXT,
+      severity TEXT NOT NULL CHECK (severity IN ('info', 'action_required', 'urgent')),
+      unread INTEGER NOT NULL DEFAULT 1, title TEXT NOT NULL, summary TEXT NOT NULL,
+      detail_markdown TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+    );
+    CREATE TABLE hook_tickets (
+      ticket_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, tool_call_id TEXT NOT NULL UNIQUE,
+      expected_action TEXT NOT NULL, target_resource_id TEXT, args_sha256 TEXT NOT NULL,
+      trusted_workspace_roots_json TEXT NOT NULL DEFAULT '[]',
+      origin TEXT NOT NULL DEFAULT 'user_request', expires_at INTEGER NOT NULL,
+      consumed_at INTEGER, created_at INTEGER NOT NULL
+    );
+  `);
+  v4Db.prepare("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')").run();
+  v4Db.prepare("INSERT INTO threads (thread_id, title, owner_type, owner_slug, owner_conversation_id, status, created_at, updated_at) VALUES ('thr_v4', 'V4 Thread', 'adhoc', '@mock', 'conv-v4', 'ACTIVE', ?, ?)").run(now, now);
+  v4Db.prepare("INSERT INTO provider_sessions (binding_id, thread_id, bot_slug, provider, provider_session_id, status, turn_count, created_at, updated_at) VALUES ('ps_v4', 'thr_v4', '@mock', 'mock', '11111111-2222-4333-8444-555555555555', 'ACTIVE', 2, ?, ?)").run(now, now);
+  v4Db.close();
+
+  const hubV4First = new AgentPodHub({ dataDir: dataDirV4, enableTestMock: true });
+  await hubV4First.start();
+  try {
+    assert.equal(hubV4First.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '6');
+    const migratedPs = hubV4First.db.prepare("SELECT member_key, bot_slug FROM provider_sessions WHERE binding_id = 'ps_v4'").get();
+    assert.equal(migratedPs.member_key, '@mock', 'v4->v6 migration must backfill provider_sessions.member_key');
+    const botCols = new Set(hubV4First.db.prepare("PRAGMA table_info('bots')").all().map((c) => c.name));
+    assert.equal(botCols.has('granted_user_sections_json'), true);
+    assert.equal(botCols.has('public_summary_markdown'), true);
+  } finally {
+    await hubV4First.stop();
+  }
+
+  // Reopen migrated v6 database a second time cleanly!
+  const hubV4Reopen = new AgentPodHub({ dataDir: dataDirV4, enableTestMock: true });
+  await hubV4Reopen.start();
+  try {
+    assert.equal(hubV4Reopen.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '6');
+  } finally {
+    await hubV4Reopen.stop();
+  }
+
+  // --- Part D (P2-05): Fail-closed rejection of future schema version (> SCHEMA_VERSION) BEFORE any DDL! ---
+  const dataDirFuture = join(baseDir, 'data_future');
+  mkdirSync(join(dataDirFuture, '.runtime'), { recursive: true });
+  const dbPathFuture = join(dataDirFuture, '.runtime', 'state.sqlite');
+  const futDb = new DatabaseSync(dbPathFuture);
+  futDb.exec("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO schema_meta VALUES ('schema_version', '99');");
+  futDb.close();
+
+  const hubFuture = new AgentPodHub({ dataDir: dataDirFuture, enableTestMock: true });
+  try {
+    await assert.rejects(
+      () => hubFuture.start(),
+      (err) => err.code === 'UNSUPPORTED_FUTURE_SCHEMA_VERSION',
+      'Future schema_version=99 MUST fail closed before modifying schema!'
+    );
+    // Verify future DB was NOT altered (still only schema_meta with version 99)
+    const verifyFut = new DatabaseSync(dbPathFuture);
+    const tbls = verifyFut.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
+    assert.deepEqual(tbls, ['schema_meta'], 'Future schema DB MUST NOT be mutated by older binary');
+    assert.equal(verifyFut.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '99');
+    verifyFut.close();
+  } finally {
+    await hubFuture.stop().catch(() => {});
     rmSync(baseDir, { recursive: true, force: true });
   }
 });

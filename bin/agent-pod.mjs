@@ -37,8 +37,16 @@ if (subcmd === 'hub') {
   if (action === 'list') {
     const res = await client.call('bot_list', { include_archived: true });
     console.log(JSON.stringify(res, null, 2));
+  } else if (action === 'grant-user-sections' && rest[1]) {
+    const target = rest[1];
+    const sections = rest.slice(2);
+    const payload = target.startsWith('bot_')
+      ? { bot_id: target, sections }
+      : { slug: target, sections };
+    const res = await client.call('bot_grant_user_sections', payload);
+    console.log(JSON.stringify(res, null, 2));
   } else {
-    console.error('Usage: agent-pod.mjs bots list');
+    console.error('Usage: agent-pod.mjs bots <list|grant-user-sections <bot_id|slug> [sections...]>');
     process.exit(2);
   }
 } else if (subcmd === 'user-md') {
