@@ -36,7 +36,8 @@ export function renderWorkbenchHtml() {
     <div style="display:flex;gap:6px;align-items:center;">
       <div class="tabs">
         <button class="tab active" data-tab="tasks">任务进度</button>
-        <button class="tab" data-tab="threads">对话线程 (Threads)</button>
+        <button class="tab" data-tab="threads">对话线程</button>
+        <button class="tab" data-tab="bots">Bots 与清单</button>
         <button class="tab" data-tab="agents">引擎与收件箱</button>
       </div>
       <button id="refresh-btn" class="sm">刷新</button>
@@ -199,6 +200,64 @@ export function renderWorkbenchHtml() {
             c.className = 'card';
             c.textContent = th.title + ' (' + th.thread_id + ' · ' + th.owner_slug + ')';
             root.appendChild(c);
+          }
+        } else if (activeTab === 'bots') {
+          const botsTitle = document.createElement('div');
+          botsTitle.className = 'sec-hdr';
+          botsTitle.textContent = '持久化 Bots（只读概览）';
+          root.appendChild(botsTitle);
+
+          const bots = overviewData.bots || [];
+          if (bots.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'card';
+            empty.textContent = '暂无已创建的持久化 Bot（可通过 pod_bot_manage 创建）。';
+            root.appendChild(empty);
+          } else {
+            for (const b of bots) {
+              const c = document.createElement('div');
+              c.className = 'card';
+              const top = document.createElement('div');
+              top.style.fontWeight = '600';
+              top.textContent = b.slug + ' · ' + b.display_name + ' (' + b.provider + ')';
+              c.appendChild(top);
+              const meta = document.createElement('div');
+              meta.className = 'mono';
+              meta.style.marginTop = '4px';
+              meta.textContent = 'id=' + b.bot_id + ' · 可见性=' + b.visibility + ' · 跨Bot咨询=' + (b.allow_cross_bot_ask ? '开' : '关') + ' · USER.md段落=[' + (b.allowed_user_sections || []).join(', ') + ']';
+              c.appendChild(meta);
+              root.appendChild(c);
+            }
+          }
+
+          const itemsTitle = document.createElement('div');
+          itemsTitle.className = 'sec-hdr';
+          itemsTitle.textContent = '置顶清单 (Pinned Items)';
+          root.appendChild(itemsTitle);
+
+          const items = overviewData.pinned_items || [];
+          if (items.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'card';
+            empty.textContent = '当前会话暂无待办置顶清单。';
+            root.appendChild(empty);
+          } else {
+            for (const it of items) {
+              const c = document.createElement('div');
+              c.className = 'card';
+              const top = document.createElement('div');
+              top.style.fontWeight = '600';
+              top.textContent = '[' + String(it.priority || 'normal').toUpperCase() + '] ' + it.title + ' · ' + it.bot_slug;
+              c.appendChild(top);
+              if (it.detail_markdown) {
+                const det = document.createElement('div');
+                det.style.marginTop = '4px';
+                det.style.opacity = '0.85';
+                det.textContent = it.detail_markdown;
+                c.appendChild(det);
+              }
+              root.appendChild(c);
+            }
           }
         } else {
           const agTitle = document.createElement('div');

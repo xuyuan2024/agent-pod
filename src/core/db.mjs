@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -26,12 +26,31 @@ export function openStateDb(dbPath) {
       value TEXT NOT NULL
     );
 
+    -- 0. Persistent Bots with immutable bot_id, mutable slug, and least-privilege USER.md section scope
+    CREATE TABLE IF NOT EXISTS bots (
+      bot_id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'codex',
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+      owner_conversation_id TEXT,
+      visibility TEXT NOT NULL DEFAULT 'owner_only' CHECK (visibility IN ('owner_only', 'personal_global')),
+      write_policy_max TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy_max IN ('readonly', 'scoped_write', 'workspace_write')),
+      allowed_user_sections_json TEXT NOT NULL DEFAULT '[]',
+      allow_cross_bot_ask INTEGER NOT NULL DEFAULT 1,
+      revision INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bots_owner ON bots(owner_conversation_id, status);
+
     -- 1. Logical conversation threads (decoupled 1:N from physical Provider Sessions)
     CREATE TABLE IF NOT EXISTS threads (
       thread_id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
       owner_type TEXT NOT NULL CHECK (owner_type IN ('adhoc', 'bot', 'group')),
       owner_slug TEXT NOT NULL,
+      bot_id TEXT,
       owner_conversation_id TEXT,
       default_cwd TEXT,
       status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
@@ -72,13 +91,17 @@ export function openStateDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_provider_sessions_lookup
       ON provider_sessions(thread_id, bot_slug, status, updated_at DESC);
 
-    -- 3. Parent async tasks with payload-bound idempotency keys
+    -- 3. Parent async tasks with payload-bound idempotency keys & lineage tracking
     CREATE TABLE IF NOT EXISTS tasks (
       task_id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL REFERENCES threads(thread_id),
       mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
       origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
       caller_conversation_id TEXT,
+      parent_task_id TEXT,
+      root_task_id TEXT,
+      hop_depth INTEGER NOT NULL DEFAULT 0,
+      bot_id TEXT,
       idempotency_scope TEXT,
       idempotency_key TEXT,
       request_hash TEXT NOT NULL,
@@ -100,6 +123,7 @@ export function openStateDb(dbPath) {
       run_id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
       round_num INTEGER NOT NULL DEFAULT 1,
+      bot_id TEXT,
       bot_slug TEXT NOT NULL,
       provider TEXT NOT NULL,
       attempt_id TEXT NOT NULL,
@@ -124,7 +148,7 @@ export function openStateDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, round_num);
     CREATE INDEX IF NOT EXISTS idx_task_runs_active_session ON task_runs(provider, provider_session_id, status);
 
-    -- 5. Transactional notification outbox (auto-wakeup OFF by default in Phase 1)
+    -- 5. Transactional notification outbox (auto-wakeup OFF by default)
     CREATE TABLE IF NOT EXISTS delivery_outbox (
       delivery_id TEXT PRIMARY KEY,
       task_id TEXT REFERENCES tasks(task_id) ON DELETE CASCADE,
@@ -172,6 +196,69 @@ export function openStateDb(dbPath) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_hook_tickets_expires ON hook_tickets(expires_at);
+
+    -- 8. Memory revision snapshots (pre-write backup, conflict audit, and undo)
+    CREATE TABLE IF NOT EXISTS memory_revisions (
+      revision_id TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+      file_kind TEXT NOT NULL CHECK (file_kind IN ('MEMORY', 'SOUL')),
+      operation TEXT NOT NULL CHECK (operation IN ('init', 'append', 'forget', 'undo', 'update', 'conflict')),
+      prev_sha256 TEXT,
+      next_sha256 TEXT NOT NULL,
+      prev_content TEXT NOT NULL,
+      next_content TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      actor_origin TEXT NOT NULL,
+      actor_conversation_id TEXT,
+      source_task_id TEXT,
+      source_run_id TEXT,
+      summary TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_revisions_bot ON memory_revisions(bot_id, created_at DESC);
+
+    -- 9. Conversation-scoped Pinned Items (personal TODOs, watchlists, action items)
+    CREATE TABLE IF NOT EXISTS pinned_items (
+      item_id TEXT PRIMARY KEY,
+      bot_id TEXT REFERENCES bots(bot_id) ON DELETE CASCADE,
+      bot_slug TEXT NOT NULL,
+      owner_conversation_id TEXT,
+      title TEXT NOT NULL,
+      detail_markdown TEXT NOT NULL DEFAULT '',
+      priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
+      status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'DONE', 'ARCHIVED')),
+      due_at INTEGER,
+      source_task_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      completed_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_pinned_items_owner ON pinned_items(owner_conversation_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_pinned_items_bot ON pinned_items(bot_id, status, updated_at DESC);
+
+    -- 10. Privacy-preserving Cross-Bot Q&A audit & loop/hop tracker
+    CREATE TABLE IF NOT EXISTS bot_ask_audit (
+      ask_id TEXT PRIMARY KEY,
+      requester_bot_id TEXT,
+      requester_slug TEXT NOT NULL,
+      target_bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+      target_slug TEXT NOT NULL,
+      caller_conversation_id TEXT,
+      origin TEXT NOT NULL,
+      root_task_id TEXT,
+      parent_task_id TEXT,
+      child_task_id TEXT REFERENCES tasks(task_id) ON DELETE SET NULL,
+      hop_depth INTEGER NOT NULL DEFAULT 1,
+      max_hops INTEGER NOT NULL DEFAULT 3,
+      call_chain_json TEXT NOT NULL DEFAULT '[]',
+      question_summary TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('RUNNING', 'SUCCEEDED', 'FAILED', 'DENIED', 'CANCELLED', 'INTERRUPTED')),
+      denial_reason TEXT,
+      created_at INTEGER NOT NULL,
+      finished_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_ask_audit_conv ON bot_ask_audit(caller_conversation_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_bot_ask_audit_root ON bot_ask_audit(root_task_id, created_at DESC);
   `);
 
   runMigrations(db);
@@ -198,6 +285,9 @@ function runMigrations(db) {
     if (!threadCols.has('default_cwd')) {
       db.exec('ALTER TABLE threads ADD COLUMN default_cwd TEXT;');
     }
+    if (!threadCols.has('bot_id')) {
+      db.exec('ALTER TABLE threads ADD COLUMN bot_id TEXT;');
+    }
 
     const msgCols = getColumnNames(db, 'thread_messages');
     if (!msgCols.has('is_trusted_result')) {
@@ -210,6 +300,9 @@ function runMigrations(db) {
     }
     if (!runCols.has('is_ephemeral')) {
       db.exec('ALTER TABLE task_runs ADD COLUMN is_ephemeral INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!runCols.has('bot_id')) {
+      db.exec('ALTER TABLE task_runs ADD COLUMN bot_id TEXT;');
     }
 
     const inboxCols = getColumnNames(db, 'bot_inbox');
@@ -242,12 +335,16 @@ function runMigrations(db) {
 
     if (needsTasksTableRebuild) {
       db.exec(`
-        CREATE TABLE tasks_v4_new (
+        CREATE TABLE tasks_v5_new (
           task_id TEXT PRIMARY KEY,
           thread_id TEXT NOT NULL REFERENCES threads(thread_id),
           mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
           origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
           caller_conversation_id TEXT,
+          parent_task_id TEXT,
+          root_task_id TEXT,
+          hop_depth INTEGER NOT NULL DEFAULT 0,
+          bot_id TEXT,
           idempotency_scope TEXT,
           idempotency_key TEXT,
           request_hash TEXT NOT NULL,
@@ -261,7 +358,7 @@ function runMigrations(db) {
           finished_at INTEGER,
           UNIQUE (idempotency_scope, idempotency_key)
         );
-        INSERT INTO tasks_v4_new
+        INSERT INTO tasks_v5_new
           (task_id, thread_id, mode, origin, caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at)
         SELECT
           task_id, thread_id, mode,
@@ -272,10 +369,16 @@ function runMigrations(db) {
           caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at
         FROM tasks;
         DROP TABLE tasks;
-        ALTER TABLE tasks_v4_new RENAME TO tasks;
+        ALTER TABLE tasks_v5_new RENAME TO tasks;
         CREATE INDEX idx_tasks_thread ON tasks(thread_id, created_at DESC);
         CREATE INDEX idx_tasks_status ON tasks(status, updated_at DESC);
       `);
+    } else {
+      const taskCols = getColumnNames(db, 'tasks');
+      if (!taskCols.has('parent_task_id')) db.exec('ALTER TABLE tasks ADD COLUMN parent_task_id TEXT;');
+      if (!taskCols.has('root_task_id')) db.exec('ALTER TABLE tasks ADD COLUMN root_task_id TEXT;');
+      if (!taskCols.has('hop_depth')) db.exec('ALTER TABLE tasks ADD COLUMN hop_depth INTEGER NOT NULL DEFAULT 0;');
+      if (!taskCols.has('bot_id')) db.exec('ALTER TABLE tasks ADD COLUMN bot_id TEXT;');
     }
 
     db.exec(`
@@ -311,8 +414,6 @@ function runMigrations(db) {
     }
 
     if (prevVersion < 4) {
-      // Phase 1.2.1 P0-01 / P1-08 corrective migration (covers BOTH v1->v4 AND already-upgraded v3->v4 DBs!):
-      // 1) Revoke owner_conversation_id on ANY thread containing ANY NULL/blank or foreign-owner task!
       db.exec(`
         UPDATE threads
         SET owner_conversation_id = NULL
@@ -326,7 +427,6 @@ function runMigrations(db) {
         );
       `);
 
-      // 2) Backfill owner_conversation_id ONLY when ALL tasks on the thread have a non-empty, identical owner!
       db.exec(`
         UPDATE threads
         SET owner_conversation_id = (

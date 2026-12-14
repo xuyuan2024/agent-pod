@@ -1072,7 +1072,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   await hubV1.start();
 
   try {
-    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '4');
+    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '5');
     assert.equal(hubV1.db.prepare("SELECT origin FROM tasks WHERE task_id = 'tsk_pure_a'").get().origin, 'local_admin');
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM task_runs WHERE task_id = 'tsk_pure_a'").get().c, 2);
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM delivery_outbox WHERE task_id = 'tsk_pure_a'").get().c, 1);
@@ -1213,7 +1213,13 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4Check = new AgentPodHub({ dataDir: dataDirV3, enableTestMock: true });
   await hubV4Check.start();
   try {
-    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '4');
+    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '5');
+    const phase2Tables = new Set(
+      hubV4Check.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
+    );
+    for (const tbl of ['bots', 'memory_revisions', 'pinned_items', 'bot_ask_audit']) {
+      assert.equal(phase2Tables.has(tbl), true, `Migration to v5 must create table ${tbl}`);
+    }
     const ticketCols = new Set(hubV4Check.db.prepare("PRAGMA table_info('hook_tickets')").all().map((c) => c.name));
     assert.equal(ticketCols.has('trusted_workspace_roots_json'), true, 'Physical v3->v4 migration must add trusted_workspace_roots_json column');
     const pollutedRow = hubV4Check.db.prepare("SELECT owner_conversation_id FROM threads WHERE thread_id = 'thr_v3_polluted'").get();

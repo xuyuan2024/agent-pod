@@ -31,6 +31,31 @@ if (subcmd === 'hub') {
     console.error('Usage: agent-pod.mjs workspaces <list|add <dir>|remove <dir>>');
     process.exit(2);
   }
+} else if (subcmd === 'bots') {
+  const action = rest[0] || 'list';
+  const client = new HubRpcClient({ role: 'admin' });
+  if (action === 'list') {
+    const res = await client.call('bot_list', { include_archived: true });
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.error('Usage: agent-pod.mjs bots list');
+    process.exit(2);
+  }
+} else if (subcmd === 'user-md') {
+  const action = rest[0] || 'show';
+  const client = new HubRpcClient({ role: 'admin' });
+  if (action === 'show') {
+    const res = await client.call('user_md_get', {});
+    console.log(JSON.stringify(res, null, 2));
+  } else if (action === 'set-section' && rest[1]) {
+    const section = rest[1];
+    const content = rest.slice(2).join(' ');
+    const res = await client.call('user_md_set_section', { section, content });
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.error('Usage: agent-pod.mjs user-md <show|set-section <section> <content...>>');
+    process.exit(2);
+  }
 } else if (subcmd === 'cancel') {
   const taskId = rest[0];
   if (!taskId) {
@@ -55,6 +80,6 @@ if (subcmd === 'hub') {
     }
   }
 } else {
-  console.error('Usage: agent-pod.mjs <hub|status|workspaces <list|add|remove>|cancel <task_id>|wait <task_id>>');
+  console.error('Usage: agent-pod.mjs <hub|status|workspaces|bots|user-md|cancel <task_id>|wait <task_id>>');
   process.exit(2);
 }

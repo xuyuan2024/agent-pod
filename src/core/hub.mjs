@@ -30,6 +30,8 @@ import {
 } from './crypto.mjs';
 import { CodexAdapter } from './adapters/codex.mjs';
 import { MockAdapter } from './adapters/mock.mjs';
+import { BotManager, MAX_BOT_ASK_HOPS, MAX_BOT_ASKS_PER_ROOT } from './bots.mjs';
+import { normalizeBotSlug, buildBotSystemPreamble } from './memory.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR_SCRIPT = join(__dirname, 'supervisor.mjs');
@@ -55,6 +57,40 @@ const VALID_TICKET_ACTIONS = new Set([
   'list_threads',
   'read_thread',
   'workbench_overview',
+  // Phase 2 Bot, Memory, Pinned Items, Inbox, and Cross-Bot Q&A
+  'bot_list',
+  'bot_get',
+  'bot_create',
+  'bot_update',
+  'bot_memory_append',
+  'bot_memory_forget',
+  'bot_memory_revisions',
+  'bot_memory_undo',
+  'item_list',
+  'item_add',
+  'item_update',
+  'item_delete',
+  'inbox_list',
+  'inbox_mark_read',
+  'bot_ask',
+  'bot_ask_audit_list',
+]);
+
+const MUTATING_TICKET_ACTIONS = new Set([
+  'submit_task',
+  'followup_task',
+  'cancel_task',
+  'create_thread',
+  'bot_create',
+  'bot_update',
+  'bot_memory_append',
+  'bot_memory_forget',
+  'bot_memory_undo',
+  'item_add',
+  'item_update',
+  'item_delete',
+  'inbox_mark_read',
+  'bot_ask',
 ]);
 
 function isPidAlive(pid) {
@@ -281,6 +317,7 @@ export class AgentPodHub {
     this.pendingFailedRuns = new Map(); // run_id -> retryable failure spec if DB encountered transient error
     this.systemDeliveryConversations = new Map(); // convId -> expiresAtMs
     this.progressPoller = null;
+    this.botManager = new BotManager(this);
   }
 
   async start() {
@@ -926,6 +963,18 @@ export class AgentPodHub {
           firstPreview,
           now
         );
+
+      // Sync any cross-bot Q&A audit row bound to this child task atomically in the same transaction!
+      const auditFinal = nextStatus === 'SUCCEEDED'
+        ? 'SUCCEEDED'
+        : nextStatus === 'CANCELLED'
+          ? 'CANCELLED'
+          : nextStatus === 'INTERRUPTED'
+            ? 'INTERRUPTED'
+            : 'FAILED';
+      this.db
+        .prepare("UPDATE bot_ask_audit SET status = ?, finished_at = ? WHERE child_task_id = ? AND status = 'RUNNING'")
+        .run(auditFinal, now, task.task_id);
     }
 
     return nextStatus;
@@ -1003,7 +1052,7 @@ export class AgentPodHub {
     const now = Date.now();
     this.db.prepare('DELETE FROM hook_tickets WHERE expires_at < ?').run(now - 3600_000);
 
-    const isMutatingAction = ['submit_task', 'followup_task', 'cancel_task', 'create_thread'].includes(expected_action);
+    const isMutatingAction = MUTATING_TICKET_ACTIONS.has(expected_action);
     const deliveryExpiry = this.systemDeliveryConversations.get(conversation_id);
     if (isMutatingAction && deliveryExpiry && deliveryExpiry > now) {
       return {
@@ -1087,7 +1136,7 @@ export class AgentPodHub {
       );
     }
 
-    const isMutatingAction = ['submit_task', 'followup_task', 'cancel_task', 'create_thread'].includes(expectedAction);
+    const isMutatingAction = MUTATING_TICKET_ACTIONS.has(expectedAction);
     const deliveryExpiry = this.systemDeliveryConversations.get(row.conversation_id);
     if (isMutatingAction && deliveryExpiry && deliveryExpiry > now) {
       throw Object.assign(new Error('FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY'), {
@@ -1118,7 +1167,7 @@ export class AgentPodHub {
   }
 
   #buildAuthorizedContext(callerRole, expectedAction, targetResourceId, params) {
-    const isMutating = ['submit_task', 'followup_task', 'cancel_task', 'create_thread'].includes(expectedAction);
+    const isMutating = MUTATING_TICKET_ACTIONS.has(expectedAction);
 
     if (callerRole === 'local_admin') {
       if (isMutating && params.origin === 'system_delivery') {
@@ -1276,7 +1325,7 @@ export class AgentPodHub {
   }
 
   createOrGetThread(
-    { thread_id, title, owner_type = 'adhoc', owner_slug = '@codex', default_cwd = null },
+    { thread_id, title, owner_type = 'adhoc', owner_slug = '@codex', bot_id = null, default_cwd = null },
     ctx = { callerRole: 'local_admin', conversationId: null }
   ) {
     const now = Date.now();
@@ -1305,14 +1354,15 @@ export class AgentPodHub {
     this.db
       .prepare(`
         INSERT INTO threads
-          (thread_id, title, owner_type, owner_slug, owner_conversation_id, default_cwd, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+          (thread_id, title, owner_type, owner_slug, bot_id, owner_conversation_id, default_cwd, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
       `)
       .run(
         newId,
         String(title || 'Consultation Thread').slice(0, 160),
         owner_type,
         owner_slug,
+        bot_id || null,
         ctx.conversationId || null,
         safeDefaultCwd,
         now,
@@ -1460,11 +1510,270 @@ export class AgentPodHub {
     );
   }
 
+  #resolveMemberBotForExecution(rawSlug, ctx, crossBotContext = null) {
+    const slug = String(rawSlug || '').trim();
+    const builtin = this.builtinBots.get(slug);
+    if (builtin) {
+      return {
+        bot_id: null,
+        slug: builtin.slug,
+        name: builtin.name,
+        provider: builtin.provider,
+        write_policy_max: 'readonly',
+        soul: builtin.soul,
+      };
+    }
+
+    let normalized;
+    try {
+      normalized = normalizeBotSlug(slug);
+    } catch {
+      throw Object.assign(new Error(`Unknown bot/advisor "${slug}"`), { code: 'UNKNOWN_BOT' });
+    }
+    const row = this.db.prepare('SELECT * FROM bots WHERE slug = ?').get(normalized);
+    if (!row) {
+      throw Object.assign(new Error(`Unknown bot/advisor "${slug}"`), { code: 'UNKNOWN_BOT' });
+    }
+    if (row.status !== 'ACTIVE') {
+      throw Object.assign(new Error(`BOT_ARCHIVED: Bot "${row.slug}" is archived and cannot execute tasks`), {
+        code: 'BOT_ARCHIVED',
+      });
+    }
+    this.botManager.assertBotReadAccess(row, ctx);
+
+    const preamble = buildBotSystemPreamble({
+      bot: row,
+      dataPaths: this.paths,
+      crossBotContext,
+    });
+    return {
+      bot_id: row.bot_id,
+      slug: row.slug,
+      name: row.display_name,
+      provider: row.provider,
+      write_policy_max: row.write_policy_max,
+      soul: preamble,
+    };
+  }
+
+  async botAsk(params, ctx) {
+    if (ctx.origin === 'system_delivery') {
+      throw Object.assign(new Error('FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY'), {
+        code: 'FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY',
+      });
+    }
+    const question = String(params.question || '').trim();
+    if (!question) {
+      throw Object.assign(new Error('botAsk requires non-empty question'), { code: 'INVALID_PARAMS' });
+    }
+
+    const targetBot = this.botManager.resolveBotRow(params.target_bot_id || params.target_slug);
+    if (targetBot.status !== 'ACTIVE') {
+      throw Object.assign(new Error(`BOT_ARCHIVED: target Bot ${targetBot.slug} is archived`), {
+        code: 'BOT_ARCHIVED',
+      });
+    }
+    this.botManager.assertBotReadAccess(targetBot, ctx);
+
+    let requesterSlug = '@coordinator';
+    let requesterBotId = null;
+    if (params.requester_slug && String(params.requester_slug).trim() !== '@coordinator') {
+      const reqNorm = normalizeBotSlug(String(params.requester_slug));
+      requesterSlug = reqNorm;
+      const reqRow = this.db.prepare('SELECT * FROM bots WHERE slug = ?').get(reqNorm);
+      if (reqRow) {
+        this.botManager.assertBotReadAccess(reqRow, ctx);
+        requesterBotId = reqRow.bot_id;
+      } else if (!this.builtinBots.has(reqNorm)) {
+        throw Object.assign(new Error(`Unknown requester bot: ${reqNorm}`), { code: 'UNKNOWN_BOT' });
+      }
+    }
+
+    // Authoritative lineage from SQLite (NEVER trust caller-supplied hop_depth or call_chain!)
+    let parentTaskId = null;
+    let rootTaskId = null;
+    let hopDepth = 1;
+    const visitedSlugs = new Set([requesterSlug]);
+
+    if (params.parent_task_id) {
+      const parentTask = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(String(params.parent_task_id));
+      if (!parentTask) {
+        throw Object.assign(new Error(`Parent task not found: ${params.parent_task_id}`), { code: 'TASK_NOT_FOUND' });
+      }
+      this.#assertConversationOwnership(parentTask.caller_conversation_id, ctx, `Parent Task ${parentTask.task_id}`);
+      parentTaskId = parentTask.task_id;
+      rootTaskId = parentTask.root_task_id || parentTask.task_id;
+      hopDepth = Number(parentTask.hop_depth || 0) + 1;
+
+      const parentRuns = this.db.prepare('SELECT bot_slug FROM task_runs WHERE task_id = ?').all(parentTask.task_id);
+      for (const r of parentRuns) visitedSlugs.add(r.bot_slug);
+
+      const priorAsks = this.db
+        .prepare("SELECT requester_slug, target_slug FROM bot_ask_audit WHERE root_task_id = ? AND status != 'DENIED'")
+        .all(rootTaskId);
+      for (const a of priorAsks) {
+        visitedSlugs.add(a.requester_slug);
+        visitedSlugs.add(a.target_slug);
+      }
+    }
+
+    const askId = `ask_${randomUUID().slice(0, 12)}`;
+    const now = Date.now();
+    const recordDenial = (code, reason) => {
+      this.db
+        .prepare(`
+          INSERT INTO bot_ask_audit
+            (ask_id, requester_bot_id, requester_slug, target_bot_id, target_slug, caller_conversation_id, origin, root_task_id, parent_task_id, hop_depth, max_hops, call_chain_json, question_summary, status, denial_reason, created_at, finished_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DENIED', ?, ?, ?)
+        `)
+        .run(
+          askId,
+          requesterBotId,
+          requesterSlug,
+          targetBot.bot_id,
+          targetBot.slug,
+          ctx.conversationId,
+          ctx.origin,
+          rootTaskId,
+          parentTaskId,
+          hopDepth,
+          MAX_BOT_ASK_HOPS,
+          JSON.stringify([...visitedSlugs, targetBot.slug]),
+          question.slice(0, 200),
+          `${code}: ${reason}`,
+          now,
+          now
+        );
+      throw Object.assign(new Error(`${code}: ${reason}`), { code });
+    };
+
+    if (!targetBot.allow_cross_bot_ask) {
+      recordDenial('BOT_ASK_FORBIDDEN', `Target Bot ${targetBot.slug} has allow_cross_bot_ask disabled`);
+    }
+    if (requesterSlug === targetBot.slug || visitedSlugs.has(targetBot.slug)) {
+      recordDenial('BOT_ASK_CYCLE_DETECTED', `Cycle detected invoking ${targetBot.slug} from chain [${[...visitedSlugs].join(' -> ')}]`);
+    }
+    if (hopDepth > MAX_BOT_ASK_HOPS) {
+      recordDenial('BOT_ASK_HOP_LIMIT_EXCEEDED', `Cross-bot ask hop depth ${hopDepth} exceeds max ${MAX_BOT_ASK_HOPS}`);
+    }
+    if (rootTaskId) {
+      const priorCountRow = this.db
+        .prepare("SELECT COUNT(*) as c FROM bot_ask_audit WHERE root_task_id = ? AND status != 'DENIED'")
+        .get(rootTaskId);
+      if ((priorCountRow?.c || 0) >= MAX_BOT_ASKS_PER_ROOT) {
+        recordDenial('BOT_ASK_BUDGET_EXCEEDED', `Root task ${rootTaskId} reached max ${MAX_BOT_ASKS_PER_ROOT} cross-bot asks`);
+      }
+    }
+
+    const boundedTimeout = Math.min(Math.max(5000, Number(params.timeout_ms) || 60000), 120000);
+    const boundedWait = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
+    const callChain = [...visitedSlugs, targetBot.slug];
+
+    // Insert RUNNING audit entry BEFORE spawning child task, then link child_task_id cleanly!
+    const snap = await this.#executeTaskSubmission(
+      {
+        prompt: question,
+        members: [targetBot.slug],
+        mode: 'independent',
+        ephemeral: true,
+        write_policy: 'readonly',
+        cwd: params.cwd,
+        timeout_ms: boundedTimeout,
+        wait_seconds: boundedWait,
+        idempotency_key: params.idempotency_key ? `botask:${params.idempotency_key}` : undefined,
+        title: `[Cross-Bot Ask] ${requesterSlug} -> ${targetBot.slug}`,
+      },
+      ctx,
+      {
+        taskOriginOverride: 'bot_internal',
+        parentTaskId,
+        rootTaskId,
+        hopDepth,
+        crossBotContext: {
+          requesterSlug,
+          hopDepth,
+          maxHops: MAX_BOT_ASK_HOPS,
+        },
+      }
+    );
+
+    const effectiveRoot = rootTaskId || snap.task_id;
+    let effectiveAskId = askId;
+    if (snap.deduplicated) {
+      const existingAudit = this.db.prepare('SELECT ask_id FROM bot_ask_audit WHERE child_task_id = ?').get(snap.task_id);
+      if (existingAudit) effectiveAskId = existingAudit.ask_id;
+    } else {
+      const auditStatus = snap.status === 'SUCCEEDED'
+        ? 'SUCCEEDED'
+        : snap.status === 'RUNNING' || snap.status === 'QUEUED'
+          ? 'RUNNING'
+          : snap.status === 'CANCELLED'
+            ? 'CANCELLED'
+            : snap.status === 'INTERRUPTED'
+              ? 'INTERRUPTED'
+              : 'FAILED';
+
+      this.db
+        .prepare(`
+          INSERT INTO bot_ask_audit
+            (ask_id, requester_bot_id, requester_slug, target_bot_id, target_slug, caller_conversation_id, origin, root_task_id, parent_task_id, child_task_id, hop_depth, max_hops, call_chain_json, question_summary, status, created_at, finished_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          askId,
+          requesterBotId,
+          requesterSlug,
+          targetBot.bot_id,
+          targetBot.slug,
+          ctx.conversationId,
+          ctx.origin,
+          effectiveRoot,
+          parentTaskId,
+          snap.task_id,
+          hopDepth,
+          MAX_BOT_ASK_HOPS,
+          JSON.stringify(callChain),
+          question.slice(0, 200),
+          auditStatus,
+          now,
+          auditStatus === 'RUNNING' ? null : Date.now()
+        );
+    }
+
+    // Privacy-minimized payload: NEVER return target Bot's MEMORY.md, SOUL.md, or USER.md!
+    const run = snap.runs?.[0] || {};
+    return {
+      ask_id: effectiveAskId,
+      deduplicated: Boolean(snap.deduplicated),
+      task_id: snap.task_id,
+      root_task_id: effectiveRoot,
+      requester_slug: requesterSlug,
+      target_slug: targetBot.slug,
+      hop_depth: hopDepth,
+      max_hops: MAX_BOT_ASK_HOPS,
+      status: snap.status,
+      answer: snap.status === 'SUCCEEDED' ? (run.result_preview || '') : null,
+      has_more: Boolean(run.has_more),
+      run_id: run.run_id || null,
+      error_message: run.error_message || null,
+    };
+  }
+
+  listBotAskAudit({ limit = 20 } = {}, ctx) {
+    const cap = Math.min(Math.max(1, Number(limit) || 20), 50);
+    const rows = ctx.callerRole === 'local_admin'
+      ? this.db.prepare('SELECT * FROM bot_ask_audit ORDER BY created_at DESC LIMIT ?').all(cap)
+      : this.db
+          .prepare('SELECT * FROM bot_ask_audit WHERE caller_conversation_id = ? ORDER BY created_at DESC LIMIT ?')
+          .all(ctx.conversationId, cap);
+    return { audits: rows };
+  }
+
   async submitTask(params, ctx) {
     return await this.#executeTaskSubmission(params, ctx);
   }
 
-  async #executeTaskSubmission(params, ctx) {
+  async #executeTaskSubmission(params, ctx, internalMeta = {}) {
     if (!['user_request', 'scheduled_job', 'bot_internal', 'group_turn', 'local_admin'].includes(ctx.origin)) {
       throw Object.assign(new Error(`Origin "${ctx.origin}" is not authorized to dispatch agent tasks`), {
         code: 'UNAUTHORIZED_ORIGIN',
@@ -1548,10 +1857,7 @@ export class AgentPodHub {
 
     const memberBots = [];
     for (const slug of members) {
-      const bot = this.builtinBots.get(slug);
-      if (!bot) {
-        throw Object.assign(new Error(`Unknown bot/advisor "${slug}"`), { code: 'UNKNOWN_BOT' });
-      }
+      const bot = this.#resolveMemberBotForExecution(slug, ctx, internalMeta.crossBotContext || null);
       const adapter = this.adapters.get(bot.provider);
       const caps = adapter?.getCapabilities();
       if (!adapter || !caps?.available) {
@@ -1565,6 +1871,11 @@ export class AgentPodHub {
 
     const now = Date.now();
     const taskId = `tsk_${randomUUID().slice(0, 12)}`;
+    const primaryBotId = memberBots.length === 1 ? (memberBots[0].bot.bot_id || null) : null;
+    const effectiveTaskOrigin = internalMeta.taskOriginOverride || ctx.origin;
+    const parentTaskId = internalMeta.parentTaskId || null;
+    const rootTaskId = internalMeta.rootTaskId || taskId;
+    const hopDepth = Number(internalMeta.hopDepth || 0);
     const runRecords = [];
     const newlyReservedTurnKeys = [];
     const newlyReservedLockKeys = [];
@@ -1586,8 +1897,9 @@ export class AgentPodHub {
         {
           thread_id: params.thread_id,
           title: params.title || prompt.slice(0, 80),
-          owner_type: members.length > 1 ? 'group' : 'adhoc',
+          owner_type: members.length > 1 ? 'group' : (primaryBotId ? 'bot' : 'adhoc'),
           owner_slug: members.join(','),
+          bot_id: primaryBotId,
           default_cwd: cwd,
         },
         ctx
@@ -1640,15 +1952,19 @@ export class AgentPodHub {
       this.db
         .prepare(`
           INSERT INTO tasks
-            (task_id, thread_id, mode, origin, caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)
+            (task_id, thread_id, mode, origin, caller_conversation_id, parent_task_id, root_task_id, hop_depth, bot_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)
         `)
         .run(
           taskId,
           thread.thread_id,
           mode,
-          ctx.origin,
+          effectiveTaskOrigin,
           ctx.conversationId,
+          parentTaskId,
+          rootTaskId,
+          hopDepth,
+          primaryBotId,
           idemScope,
           idemKey,
           requestHash,
@@ -1683,12 +1999,13 @@ export class AgentPodHub {
         this.db
           .prepare(`
             INSERT INTO task_runs
-              (run_id, task_id, round_num, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
-            VALUES (?, ?, 1, ?, ?, ?, ?, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
+              (run_id, task_id, round_num, bot_id, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
           `)
           .run(
             runId,
             taskId,
+            item.bot.bot_id || null,
             item.bot.slug,
             item.bot.provider,
             attemptId,
@@ -2350,10 +2667,15 @@ export class AgentPodHub {
         .all();
     }
 
+    const { bots } = this.botManager.listBots({ include_archived: false }, ctx);
+    const { items: pinnedItems } = this.botManager.listPinnedItems({ status: 'OPEN', limit: 30 }, ctx);
+
     const out = {
       hub_pid: process.pid,
       boot_id: this.lock.bootId,
       agents,
+      bots,
+      pinned_items: pinnedItems,
       recent_tasks: tasks,
       recent_threads: threads,
       inbox,
@@ -2504,6 +2826,43 @@ export class AgentPodHub {
           return this.addTrustedWorkspace(params);
         case 'remove_trusted_workspace':
           return this.removeTrustedWorkspace(params);
+        // Phase 2 Admin RPCs (includes USER.md write access)
+        case 'bot_list':
+          return this.botManager.listBots(params, adminCtx);
+        case 'bot_get':
+          return this.botManager.getBotDetail(params, adminCtx);
+        case 'bot_create':
+          return this.botManager.createBot(params, adminCtx);
+        case 'bot_update':
+          return this.botManager.updateBot(params, adminCtx);
+        case 'bot_memory_append':
+          return this.botManager.mutateBotMemory({ ...params, operation: 'append' }, adminCtx);
+        case 'bot_memory_forget':
+          return this.botManager.mutateBotMemory({ ...params, operation: 'forget' }, adminCtx);
+        case 'bot_memory_revisions':
+          return this.botManager.listMemoryRevisions(params, adminCtx);
+        case 'bot_memory_undo':
+          return this.botManager.undoBotMemory(params, adminCtx);
+        case 'user_md_get':
+          return this.botManager.getUserMdAdmin();
+        case 'user_md_set_section':
+          return this.botManager.setUserMdSectionAdmin(params);
+        case 'item_list':
+          return this.botManager.listPinnedItems(params, adminCtx);
+        case 'item_add':
+          return this.botManager.addPinnedItem(params, adminCtx);
+        case 'item_update':
+          return this.botManager.updatePinnedItem(params, adminCtx);
+        case 'item_delete':
+          return this.botManager.deletePinnedItem(params, adminCtx);
+        case 'inbox_list':
+          return this.botManager.listInbox(params, adminCtx);
+        case 'inbox_mark_read':
+          return this.botManager.markInboxRead(params, adminCtx);
+        case 'bot_ask':
+          return await this.botAsk(params, adminCtx);
+        case 'bot_ask_audit_list':
+          return this.listBotAskAudit(params, adminCtx);
       }
     }
 
@@ -2564,6 +2923,72 @@ export class AgentPodHub {
         case 'workbench_overview': {
           const ctx = this.#buildAuthorizedContext('mcp_server', 'workbench_overview', null, params);
           return this.getWorkbenchOverview(ctx, { includeUiReadToken: true });
+        }
+        // Phase 2 Hook-Ticket-Bound LLM Operations (USER.md writes remain STRICTLY admin-only!)
+        case 'bot_list': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_list', null, params);
+          return this.botManager.listBots(params, ctx);
+        }
+        case 'bot_get': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_get', params.bot_id || params.slug, params);
+          return this.botManager.getBotDetail(params, ctx);
+        }
+        case 'bot_create': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_create', null, params);
+          return this.botManager.createBot(params, ctx);
+        }
+        case 'bot_update': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_update', params.bot_id || params.slug, params);
+          return this.botManager.updateBot(params, ctx);
+        }
+        case 'bot_memory_append': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_memory_append', params.bot_id || params.slug, params);
+          return this.botManager.mutateBotMemory({ ...params, operation: 'append' }, ctx);
+        }
+        case 'bot_memory_forget': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_memory_forget', params.bot_id || params.slug, params);
+          return this.botManager.mutateBotMemory({ ...params, operation: 'forget' }, ctx);
+        }
+        case 'bot_memory_revisions': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_memory_revisions', params.bot_id || params.slug, params);
+          return this.botManager.listMemoryRevisions(params, ctx);
+        }
+        case 'bot_memory_undo': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_memory_undo', params.bot_id || params.slug, params);
+          return this.botManager.undoBotMemory(params, ctx);
+        }
+        case 'item_list': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'item_list', null, params);
+          return this.botManager.listPinnedItems(params, ctx);
+        }
+        case 'item_add': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'item_add', null, params);
+          return this.botManager.addPinnedItem(params, ctx);
+        }
+        case 'item_update': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'item_update', params.item_id, params);
+          return this.botManager.updatePinnedItem(params, ctx);
+        }
+        case 'item_delete': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'item_delete', params.item_id, params);
+          return this.botManager.deletePinnedItem(params, ctx);
+        }
+        case 'inbox_list': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'inbox_list', null, params);
+          return this.botManager.listInbox(params, ctx);
+        }
+        case 'inbox_mark_read': {
+          const targetId = params.all || params.action === 'inbox_ack_all' ? null : params.inbox_id;
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'inbox_mark_read', targetId, params);
+          return this.botManager.markInboxRead(params, ctx);
+        }
+        case 'bot_ask': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_ask', params.target_bot_id || params.target_slug, params);
+          return await this.botAsk(params, ctx);
+        }
+        case 'bot_ask_audit_list': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_ask_audit_list', null, params);
+          return this.listBotAskAudit(params, ctx);
         }
         default:
           throw Object.assign(

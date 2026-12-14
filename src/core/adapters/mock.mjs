@@ -31,7 +31,7 @@ export class MockAdapter {
     };
   }
 
-  buildInvocation({ prompt, cwd, resumeSessionId = null }) {
+  buildInvocation({ prompt, cwd, resumeSessionId = null, systemPreamble = '' }) {
     if (prompt.includes('__THROW_BUILD_INVOCATION__')) {
       throw new Error('Simulated synchronous buildInvocation failure');
     }
@@ -99,7 +99,9 @@ export class MockAdapter {
         }
         if (!input.includes('__FORGE_SUCCESS__')) {
           const envKeys = Object.keys(process.env).filter(k => k.startsWith('ANTIGRAVITY_') || k.startsWith('AGENT_POD_'));
-          const text = 'MOCK_OK tid=' + tid + ' leakedEnv=' + envKeys.length + ' echo=' + input.slice(0, 80).replace(/\\n/g, ' ');
+          const text = input.includes('__ECHO_PREAMBLE__')
+            ? 'MOCK_PREAMBLE_OK tid=' + tid + '\\n' + input
+            : 'MOCK_OK tid=' + tid + ' leakedEnv=' + envKeys.length + ' echo=' + input.slice(0, 80).replace(/\\n/g, ' ');
           console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text } }));
         }
         if (!input.includes('__OMIT_TURN_COMPLETED__')) {
@@ -107,11 +109,14 @@ export class MockAdapter {
         }
       });
     `;
+    const fullStdin = systemPreamble
+      ? `${systemPreamble.trim()}\n\n---\n\n${prompt}`
+      : prompt;
     return {
       cmd: process.execPath,
       args: ['-e', script],
       cwd,
-      stdinPrompt: prompt,
+      stdinPrompt: fullStdin,
       extraEnv: {},
     };
   }

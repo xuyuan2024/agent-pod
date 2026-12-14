@@ -36,7 +36,24 @@ function classifyAgentPodAction(toolName, innerArgs) {
     return { requiresTicket: false };
   }
   if (toolName === 'pod_workbench') {
-    return { requiresTicket: true, expectedAction: 'workbench_overview', targetResourceId: null };
+    const action = innerArgs?.action || 'overview';
+    if (action === 'overview') {
+      return { requiresTicket: true, expectedAction: 'workbench_overview', targetResourceId: null };
+    }
+    if (action === 'inbox_list') {
+      return { requiresTicket: true, expectedAction: 'inbox_list', targetResourceId: null };
+    }
+    if (action === 'inbox_mark_read') {
+      return {
+        requiresTicket: true,
+        expectedAction: 'inbox_mark_read',
+        targetResourceId: innerArgs?.all ? null : (innerArgs?.inbox_id ? String(innerArgs.inbox_id) : ''),
+      };
+    }
+    if (action === 'inbox_ack_all') {
+      return { requiresTicket: true, expectedAction: 'inbox_mark_read', targetResourceId: null };
+    }
+    return { invalid: true, reason: `Unsupported pod_workbench action: ${String(action)}` };
   }
   if (toolName === 'pod_submit') {
     return { requiresTicket: true, expectedAction: 'submit_task', targetResourceId: null };
@@ -71,6 +88,36 @@ function classifyAgentPodAction(toolName, innerArgs) {
       return { requiresTicket: true, expectedAction: 'create_thread', targetResourceId: null };
     }
     return { invalid: true, reason: `Unsupported pod_thread action: ${String(action)}` };
+  }
+  if (toolName === 'pod_bot_manage') {
+    const action = innerArgs?.action;
+    const botTarget = innerArgs?.bot_id
+      ? String(innerArgs.bot_id)
+      : (innerArgs?.slug ? String(innerArgs.slug) : '');
+    const itemTarget = innerArgs?.item_id ? String(innerArgs.item_id) : '';
+
+    if (action === 'list') return { requiresTicket: true, expectedAction: 'bot_list', targetResourceId: null };
+    if (action === 'get') return { requiresTicket: true, expectedAction: 'bot_get', targetResourceId: botTarget };
+    if (action === 'create') return { requiresTicket: true, expectedAction: 'bot_create', targetResourceId: null };
+    if (action === 'update') return { requiresTicket: true, expectedAction: 'bot_update', targetResourceId: botTarget };
+    if (action === 'memory_append') return { requiresTicket: true, expectedAction: 'bot_memory_append', targetResourceId: botTarget };
+    if (action === 'memory_forget') return { requiresTicket: true, expectedAction: 'bot_memory_forget', targetResourceId: botTarget };
+    if (action === 'memory_revisions') return { requiresTicket: true, expectedAction: 'bot_memory_revisions', targetResourceId: botTarget };
+    if (action === 'memory_undo') return { requiresTicket: true, expectedAction: 'bot_memory_undo', targetResourceId: botTarget };
+    if (action === 'item_list') return { requiresTicket: true, expectedAction: 'item_list', targetResourceId: null };
+    if (action === 'item_add') return { requiresTicket: true, expectedAction: 'item_add', targetResourceId: null };
+    if (action === 'item_update' || action === 'item_complete') {
+      return { requiresTicket: true, expectedAction: 'item_update', targetResourceId: itemTarget };
+    }
+    if (action === 'item_delete') return { requiresTicket: true, expectedAction: 'item_delete', targetResourceId: itemTarget };
+    if (action === 'ask_audit') return { requiresTicket: true, expectedAction: 'bot_ask_audit_list', targetResourceId: null };
+    return { invalid: true, reason: `Unsupported pod_bot_manage action: ${String(action)}` };
+  }
+  if (toolName === 'pod_bot_ask') {
+    const targetId = innerArgs?.target_bot_id
+      ? String(innerArgs.target_bot_id)
+      : (innerArgs?.target_slug ? String(innerArgs.target_slug) : '');
+    return { requiresTicket: true, expectedAction: 'bot_ask', targetResourceId: targetId };
   }
   return { invalid: true, reason: `Tool "${toolName}" is not permitted for direct LLM invocation` };
 }

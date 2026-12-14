@@ -91,12 +91,97 @@ const TOOLS = [
     },
   },
   {
-    name: 'pod_workbench',
-    title: 'Agent Pod Workbench',
-    description: 'Opens the Agent Pod Workbench in the right-hand Aux Pane or Global view and returns conversation-scoped Hub, task, inbox, and thread summary.',
+    name: 'pod_bot_manage',
+    title: 'Manage Persistent Bots, Protected Memory, and Pinned Items',
+    description: 'Creates, lists, inspects, and updates persistent Bots (immutable bot_id, SOUL.md, scoped USER.md access), manages 3-layer write-protected MEMORY.md (append/forget/revisions/undo with human-edit conflict preservation), and manages conversation-scoped pinned_items (TODOs/watchlists).',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'list',
+            'get',
+            'create',
+            'update',
+            'memory_append',
+            'memory_forget',
+            'memory_revisions',
+            'memory_undo',
+            'item_list',
+            'item_add',
+            'item_update',
+            'item_complete',
+            'item_delete',
+            'ask_audit',
+          ],
+        },
+        bot_id: { type: 'string' },
+        slug: { type: 'string', description: 'Bot slug such as @investor or @researcher.' },
+        rename_slug: { type: 'string' },
+        display_name: { type: 'string' },
+        provider: { type: 'string', description: 'Underlying engine (default "codex").' },
+        soul: { type: 'string', description: 'SOUL.md persona & instructions.' },
+        expected_soul_sha256: { type: 'string' },
+        visibility: { type: 'string', enum: ['owner_only', 'personal_global'] },
+        allowed_user_sections: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Explicit USER.md ## section names visible to this Bot (wildcards forbidden).',
+        },
+        allow_cross_bot_ask: { type: 'boolean' },
+        status: { type: 'string' },
+        include_archived: { type: 'boolean' },
+        fact: { type: 'string', description: 'Learned fact text for memory_append (never modifies ## User Notes).' },
+        fact_id: { type: 'string', description: 'Fact ID for memory_forget.' },
+        expected_sha256: { type: 'string', description: 'Optimistic MEMORY.md SHA-256 for conflict detection.' },
+        source_task_id: { type: 'string', description: 'Optional SUCCEEDED source task ID for provenance verification.' },
+        source_run_id: { type: 'string', description: 'Optional SUCCEEDED + verified events_sha256 source run ID.' },
+        revision_id: { type: 'string', description: 'Optional specific revision ID for memory_undo.' },
+        item_id: { type: 'string' },
+        bot_slug: { type: 'string' },
+        title: { type: 'string' },
+        detail_markdown: { type: 'string' },
+        priority: { type: 'string', enum: ['low', 'normal', 'high', 'urgent'] },
+        due_at: { type: 'number' },
+        limit: { type: 'number' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'pod_bot_ask',
+    title: 'Privacy-Preserving Cross-Bot Consultation',
+    description: 'Consults a target persistent Bot via an isolated ephemeral read-only turn without exposing its raw MEMORY.md or SOUL.md. Enforces SQLite lineage cycle detection, MAX_HOPS=3, budget limits, and bot_ask_audit logging.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        requester_slug: { type: 'string', description: 'Requesting Bot slug or "@coordinator" (default "@coordinator").' },
+        target_slug: { type: 'string', description: 'Target persistent Bot slug (e.g. "@investor").' },
+        target_bot_id: { type: 'string' },
+        question: { type: 'string', description: 'Specific scoped question to ask the target Bot.' },
+        parent_task_id: { type: 'string', description: 'Optional parent Task ID for authoritative hop/cycle lineage tracking.' },
+        cwd: { type: 'string', description: 'Authorized workspace directory.' },
+        idempotency_key: { type: 'string' },
+        wait_seconds: { type: 'number' },
+        timeout_ms: { type: 'number' },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'pod_workbench',
+    title: 'Agent Pod Workbench & Inbox',
+    description: 'Opens the Agent Pod Workbench in the right-hand Aux Pane or Global view (action="overview", default), or lists/acknowledges conversation-scoped Bot Inbox notifications ("inbox_list", "inbox_mark_read", "inbox_ack_all").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['overview', 'inbox_list', 'inbox_mark_read', 'inbox_ack_all'] },
+        inbox_id: { type: 'string' },
+        unread_only: { type: 'boolean' },
+        all: { type: 'boolean' },
+        limit: { type: 'number' },
+      },
     },
     _meta: {
       ui: { resourceUri: WORKBENCH_URI, visibility: ['model', 'app'] },
@@ -302,8 +387,42 @@ async function handleToolCall(name, args) {
       return await hubClient.call('list_threads', args);
     }
 
-    case 'pod_workbench':
+    case 'pod_bot_manage': {
+      const actionMap = {
+        list: 'bot_list',
+        get: 'bot_get',
+        create: 'bot_create',
+        update: 'bot_update',
+        memory_append: 'bot_memory_append',
+        memory_forget: 'bot_memory_forget',
+        memory_revisions: 'bot_memory_revisions',
+        memory_undo: 'bot_memory_undo',
+        item_list: 'item_list',
+        item_add: 'item_add',
+        item_update: 'item_update',
+        item_complete: 'item_update',
+        item_delete: 'item_delete',
+        ask_audit: 'bot_ask_audit_list',
+      };
+      const rpcMethod = actionMap[args.action];
+      if (!rpcMethod) throw new Error(`Unsupported pod_bot_manage action: ${args.action}`);
+      // Pass untouched args so Hub verifies exact Hook args_sha256!
+      return await hubClient.call(rpcMethod, args);
+    }
+
+    case 'pod_bot_ask':
+      return await hubClient.call('bot_ask', args);
+
+    case 'pod_workbench': {
+      const action = args.action || 'overview';
+      if (action === 'inbox_list') {
+        return await hubClient.call('inbox_list', args);
+      }
+      if (action === 'inbox_mark_read' || action === 'inbox_ack_all') {
+        return await hubClient.call('inbox_mark_read', args);
+      }
       return await hubClient.call('workbench_overview', args);
+    }
 
     case 'pod_app_poll_task':
       return await hubClient.call('get_task_ui', {
