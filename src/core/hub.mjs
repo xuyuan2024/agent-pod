@@ -53,6 +53,10 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR_SCRIPT = join(__dirname, 'supervisor.mjs');
 
+const DEFAULT_GIT_BIN = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+  ? '/Library/Developer/CommandLineTools/usr/bin/git'
+  : '/usr/bin/git';
+
 const MAX_SOCKET_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_EVENTS_READ_BYTES = 9 * 1024 * 1024; // Hard 9 MiB read ceiling (above supervisor 8 MiB cap)
 const MAX_CURSOR_REMAINDER_BYTES = 512 * 1024;
@@ -327,11 +331,11 @@ async function computeAsyncFileSignature(fullPath) {
   try {
     const st = await lstatAsync(fullPath, { bigint: true });
     if (st.isSymbolicLink()) {
-      const target = await readlinkAsync(fullPath).catch(() => '');
-      return `symlink:${target}`;
+      const target = await readlinkAsync(fullPath);
+      return { sig: `symlink:${target}`, unreadable: false, sampled: false };
     }
     if (!st.isFile()) {
-      return st.isDirectory() ? 'dir' : 'other';
+      return { sig: st.isDirectory() ? 'dir' : 'other', unreadable: false, sampled: false };
     }
     const sizeNum = Number(st.size);
     const fh = await openAsync(fullPath, 'r');
@@ -346,7 +350,7 @@ async function computeAsyncFileSignature(fullPath) {
           offset += bytesRead;
         }
         hasher.update(buf.subarray(0, offset));
-        return `file:${sizeNum}:${hasher.digest('hex')}`;
+        return { sig: `file:${sizeNum}:${hasher.digest('hex')}`, unreadable: false, sampled: false };
       }
       const head = Buffer.allocUnsafe(4096);
       const tail = Buffer.allocUnsafe(4096);
@@ -354,33 +358,43 @@ async function computeAsyncFileSignature(fullPath) {
       const r2 = await fh.read(tail, 0, 4096, Math.max(0, sizeNum - 4096));
       hasher.update(head.subarray(0, r1.bytesRead));
       hasher.update(tail.subarray(0, r2.bytesRead));
-      return `large:${sizeNum}:${st.mtimeNs}:${hasher.digest('hex')}`;
+      return { sig: `large:${sizeNum}:${st.mtimeNs}:${hasher.digest('hex')}`, unreadable: false, sampled: true };
     } finally {
       await fh.close().catch(() => {});
     }
-  } catch {
-    return 'missing';
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { sig: 'missing', unreadable: false, sampled: false };
+    }
+    return { sig: `unreadable:${err?.code || 'ERR'}`, unreadable: true, sampled: false };
   }
 }
 
-async function buildAsyncPorcelainEntries(parsedList, cwd, maxEntries = 500) {
+async function buildAsyncPorcelainEntries(parsedList, repoRoot, maxEntries = 500) {
   const total = parsedList.length;
   const truncated = total > maxEntries;
   const slice = truncated ? parsedList.slice(0, maxEntries) : parsedList;
   const entries = {};
+  let unreadableCount = 0;
+  let sampledCount = 0;
   const batchSize = 16;
   for (let i = 0; i < slice.length; i += batchSize) {
     const batch = slice.slice(i, i + batchSize);
-    const sigs = await Promise.all(batch.map((item) => computeAsyncFileSignature(join(cwd, item.path))));
+    const sigObjs = await Promise.all(batch.map((item) => computeAsyncFileSignature(join(repoRoot, item.path))));
     for (let j = 0; j < batch.length; j += 1) {
+      const s = sigObjs[j];
+      if (s.unreadable) unreadableCount += 1;
+      if (s.sampled) sampledCount += 1;
       entries[batch[j].path] = {
         code: batch[j].code,
         origPath: batch[j].origPath,
-        sig: sigs[j],
+        sig: s.sig,
+        unreadable: s.unreadable,
+        sampled: s.sampled,
       };
     }
   }
-  return { entries, total, truncated };
+  return { entries, total, truncated, unreadableCount, sampledCount };
 }
 
 export class AgentPodHub {
@@ -461,7 +475,8 @@ export class AgentPodHub {
     this.activeThreadBotTurns = new Map(); // `${threadId}::${memberKey}` -> runId (ownership-tagged!)
     this.activeWorkspaceWriteLocks = new Map(); // realCwd -> runId (ownership-tagged, prevents overlapping workspace_write!)
     this.quarantinedRunTmpDirs = new Set(); // canonical runTmpDir paths pinned by active workspace quarantines
-    this.runFinalizerChains = new Map(); // run_id -> Promise serialization chain preventing cancel vs close races (P1-R01)
+    this.pendingRunReservations = new Map(); // run_id -> { attemptId, lockKey, turnKey, workspaceWriteLockKey } before spawn
+    this.runFinalizerChains = new Map(); // run_id -> Promise serialization chain preventing launch/cancel/close races (P1-R01)
     this.gitCaptureOptions = gitCaptureOptions || {};
     const realHomeForTmp = realpathSync(homedir());
     const osTmpCandidate = realpathSync(tmpdir());
@@ -802,19 +817,13 @@ export class AgentPodHub {
       const supLstart = meta?.supervisor_lstart || null;
       const pgid = run.worker_pgid || meta?.worker_pgid || null;
       const workerLstart = meta?.worker_lstart || null;
-      const runTmpDir = meta?.run_tmp_dir || null;
-
-      const verifiedSupAlive = isVerifiedSupervisorProcess(supPid, run.attempt_id, supLstart);
-      const pgBefore = verifyWorkerPgidIdentity(pgid, run.attempt_id, workerLstart);
-      const wasStillRunningAtBoot = verifiedSupAlive || pgBefore.state !== 'DEAD';
-
-      const fenceRes = await fenceWorkerProcesses({
-        supervisorPid: supPid,
-        supervisorLstart: supLstart,
-        workerPgid: pgid,
-        workerLstart,
-        attemptId: run.attempt_id,
-      });
+      let runTmpDir = meta?.run_tmp_dir || null;
+      if (!runTmpDir && existsSync(this.rwTmpRoot)) {
+        try {
+          const matchEntry = readdirSync(this.rwTmpRoot).find((e) => e.startsWith(`${run.run_id}_`));
+          if (matchEntry) runTmpDir = realpathSync(join(this.rwTmpRoot, matchEntry));
+        } catch {}
+      }
 
       const parentTaskRow = this.db
         .prepare('SELECT thread_id, write_policy, cwd, workspace_baseline_json FROM tasks WHERE task_id = ?')
@@ -823,6 +832,46 @@ export class AgentPodHub {
       if (parentTaskRow?.workspace_baseline_json) {
         try { parsedBaseline = JSON.parse(parentTaskRow.workspace_baseline_json); } catch {}
       }
+
+      const verified = this.#verifyAndParseRunArtifacts({
+        providerId: run.provider,
+        receiptPath: run.receipt_path,
+        eventsPath: run.events_path,
+        taskId: run.task_id,
+        runId: run.run_id,
+        attemptId: run.attempt_id,
+      });
+
+      const verifiedSupAlive = isVerifiedSupervisorProcess(supPid, run.attempt_id, supLstart);
+      const pgBefore = verifyWorkerPgidIdentity(pgid, run.attempt_id, workerLstart);
+      const wasStillRunningAtBoot = verifiedSupAlive || pgBefore.state !== 'DEAD';
+
+      // Phase 3.2.3 (P0-R01): Unify UNKNOWN != DEAD across BOTH persisted quarantines AND first-time residual RW run recovery!
+      // A residual workspace_write run that lacks both supervisor_pid and worker_pgid AND has no verified clean receipt
+      // cannot be proven never-started or dead (except pure QUEUED with no temp dir/meta) -> fail closed into ACTIVE quarantine!
+      const hasProcessIdentity = Boolean((supPid && supPid > 1) || (pgid && pgid > 1));
+      const cleanSignedExit = Boolean(verified.validReceipt && verified.integrityOk);
+      const residualRwUnknownIdentity = Boolean(
+        parentTaskRow?.write_policy === 'workspace_write' &&
+        !hasProcessIdentity &&
+        !cleanSignedExit &&
+        (run.status !== 'QUEUED' || Boolean(meta) || Boolean(runTmpDir))
+      );
+
+      const fenceRes = residualRwUnknownIdentity
+        ? {
+            fenced: false,
+            unverifiedAlive: true,
+            reason: 'Residual workspace_write run lacks persisted supervisor_pid/worker_pgid and signed receipt; process state is UNKNOWN',
+          }
+        : await fenceWorkerProcesses({
+            supervisorPid: supPid,
+            supervisorLstart: supLstart,
+            workerPgid: pgid,
+            workerLstart,
+            attemptId: run.attempt_id,
+          });
+
       if (fenceRes.unverifiedAlive) {
         quarantinedRunIds.add(run.run_id);
         if (parentTaskRow) {
@@ -854,15 +903,6 @@ export class AgentPodHub {
           }
         }
       }
-
-      const verified = this.#verifyAndParseRunArtifacts({
-        providerId: run.provider,
-        receiptPath: run.receipt_path,
-        eventsPath: run.events_path,
-        taskId: run.task_id,
-        runId: run.run_id,
-        attemptId: run.attempt_id,
-      });
 
       const recoveredWorkspaceChanges = (
         !fenceRes.unverifiedAlive &&
@@ -1110,9 +1150,7 @@ export class AgentPodHub {
    */
   async #captureGitWorkspaceChangesAsync(cwd, baseline = null, { baselineOnly = false } = {}) {
     const opts = this.gitCaptureOptions || {};
-    const gitBin = opts.gitBin || (existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
-      ? '/Library/Developer/CommandLineTools/usr/bin/git'
-      : '/usr/bin/git');
+    const gitBin = opts.gitBin || DEFAULT_GIT_BIN;
     const totalBudgetMs = Math.max(50, Number(opts.totalBudgetMs) || 3000);
     const statusMaxBuffer = Math.max(256, Number(opts.statusMaxBuffer) || 256 * 1024);
     const diffMaxBuffer = Math.max(256, Number(opts.diffMaxBuffer) || 256 * 1024);
@@ -1136,6 +1174,8 @@ export class AgentPodHub {
     const baselineAvailable = Boolean(baseline && baseline.capture_status === 'ok' && baseline.entries && typeof baseline.entries === 'object');
     const baselineTruncated = Boolean(baseline?.entries_truncated);
     const baselineTotalEntries = typeof baseline?.total_entries === 'number' ? baseline.total_entries : null;
+    const baselineUnreadable = Number(baseline?.unreadable_entries_count || 0);
+    const baselineSampled = Number(baseline?.sampled_large_entries_count || 0);
 
     const makeResult = (overrides) => ({
       capture_status: 'error',
@@ -1148,6 +1188,8 @@ export class AgentPodHub {
       baseline_total_entries: baselineTotalEntries,
       current_entries_truncated: false,
       current_total_entries: 0,
+      unreadable_entries_count: 0,
+      sampled_large_entries_count: 0,
       status_short: '',
       status_short_truncated: false,
       diff_stat: '',
@@ -1192,8 +1234,10 @@ export class AgentPodHub {
     };
 
     try {
-      const insideRes = await runGit(['rev-parse', '--is-inside-work-tree'], 16 * 1024);
-      if (insideRes.stdout.trim() !== 'true') {
+      // Phase 3.2.3 (P1-R02): Resolve repository toplevel root so subdirectory workspaces resolve porcelain paths accurately!
+      const topRes = await runGit(['rev-parse', '--show-toplevel'], 16 * 1024);
+      const repoRoot = topRes.stdout.trim();
+      if (!repoRoot) {
         return baselineOnly
           ? {
               capture_status: 'not_git',
@@ -1202,6 +1246,8 @@ export class AgentPodHub {
               entries: {},
               total_entries: 0,
               entries_truncated: false,
+              unreadable_entries_count: 0,
+              sampled_large_entries_count: 0,
               captured_at: Date.now(),
             }
           : makeResult({ capture_status: 'not_git', is_git_repo: false });
@@ -1209,11 +1255,13 @@ export class AgentPodHub {
 
       const statusRes = await runGit(['status', '--porcelain=v1', '-z', '-uall'], statusMaxBuffer);
       const parsedStatus = parsePorcelainZStatus(statusRes.stdout);
-      const { entries, total: currentTotal, truncated: currentTruncated } = await buildAsyncPorcelainEntries(
-        parsedStatus,
-        cwd,
-        maxTrackedEntries
-      );
+      const {
+        entries,
+        total: currentTotal,
+        truncated: currentTruncated,
+        unreadableCount: currentUnreadable,
+        sampledCount: currentSampled,
+      } = await buildAsyncPorcelainEntries(parsedStatus, repoRoot, maxTrackedEntries);
 
       if (baselineOnly) {
         return {
@@ -1223,6 +1271,8 @@ export class AgentPodHub {
           entries,
           total_entries: currentTotal,
           entries_truncated: currentTruncated,
+          unreadable_entries_count: currentUnreadable,
+          sampled_large_entries_count: currentSampled,
           captured_at: Date.now(),
         };
       }
@@ -1243,15 +1293,30 @@ export class AgentPodHub {
         for (const p of [...allKeys].sort()) {
           const prev = baseline.entries[p];
           const curr = entries[p];
-          if (!prev || !curr || prev.code !== curr.code || prev.sig !== curr.sig || (prev.origPath || null) !== (curr.origPath || null)) {
+          if (
+            !prev ||
+            !curr ||
+            prev.unreadable ||
+            curr.unreadable ||
+            prev.code !== curr.code ||
+            prev.sig !== curr.sig ||
+            (prev.origPath || null) !== (curr.origPath || null)
+          ) {
             changedPaths.push(p);
           }
         }
       }
       const changedTotal = changedPaths.length;
       const changedTruncated = changedTotal > maxChangedPaths;
+      const totalUnreadable = baselineUnreadable + currentUnreadable;
+      const totalSampled = baselineSampled + currentSampled;
       const attributionComplete = Boolean(
-        baselineAvailable && !baselineTruncated && !currentTruncated && !changedTruncated
+        baselineAvailable &&
+        !baselineTruncated &&
+        !currentTruncated &&
+        !changedTruncated &&
+        totalUnreadable === 0 &&
+        totalSampled === 0
       );
 
       return makeResult({
@@ -1260,6 +1325,8 @@ export class AgentPodHub {
         is_git_repo: true,
         current_entries_truncated: currentTruncated,
         current_total_entries: currentTotal,
+        unreadable_entries_count: totalUnreadable,
+        sampled_large_entries_count: totalSampled,
         status_short: cappedStatus.text,
         status_short_truncated: cappedStatus.truncated,
         diff_stat: cappedDiff.text,
@@ -1280,6 +1347,8 @@ export class AgentPodHub {
           entries: {},
           total_entries: 0,
           entries_truncated: false,
+          unreadable_entries_count: 0,
+          sampled_large_entries_count: 0,
           captured_at: Date.now(),
         };
       }
@@ -2519,7 +2588,7 @@ export class AgentPodHub {
     const upd = this.db
       .prepare(`
         UPDATE tasks
-        SET status = ?, error_message = COALESCE(?, error_message), updated_at = ?, finished_at = ?
+        SET status = ?, error_message = ?, updated_at = ?, finished_at = ?
         WHERE task_id = ? AND status NOT IN ('SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED')
       `)
       .run(nextStatus, taskErrorMessage, now, now, taskId);
@@ -5145,12 +5214,21 @@ export class AgentPodHub {
           this.activeWorkspaceWriteLocks.set(cwd, runId);
           newlyReservedWriteLockKeys.push({ key: cwd, runId });
         }
+        this.pendingRunReservations.set(runId, {
+          attemptId,
+          lockKey: item.lockKey || null,
+          turnKey: item.turnKey || null,
+          workspaceWriteLockKey: rec.workspaceWriteLockKey || null,
+        });
         runRecords.push(rec);
       }
 
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
+      for (const rec of runRecords) {
+        this.pendingRunReservations.delete(rec.runId);
+      }
       for (const tk of newlyReservedTurnKeys) {
         if (this.activeThreadBotTurns.get(tk.key) === tk.runId) this.activeThreadBotTurns.delete(tk.key);
       }
@@ -5183,44 +5261,49 @@ export class AgentPodHub {
       throw err;
     }
 
-    // Phase 3.2.2 (P1-R02): Capture pre-run Git baseline ONLY AFTER exclusive workspaceWriteLock is acquired!
-    let workspaceBaseline = null;
-    if (writePolicy === 'workspace_write') {
-      try {
-        workspaceBaseline = await this.#captureGitWorkspaceChangesAsync(cwd, null, { baselineOnly: true });
-        this.db
-          .prepare('UPDATE tasks SET workspace_baseline_json = ?, updated_at = ? WHERE task_id = ?')
-          .run(JSON.stringify(workspaceBaseline), Date.now(), taskId);
-      } catch (baseErr) {
-        for (const rec of runRecords) {
-          this.#failRunOnStartupError({
-            taskId,
-            runId: rec.runId,
-            attemptId: rec.attemptId,
-            lockKey: rec.lockKey,
-            turnKey: rec.turnKey,
-            workspaceWriteLockKey: rec.workspaceWriteLockKey || null,
-            runTmpDir: null,
-            sup: null,
-            error: baseErr,
-          });
+    // Phase 3.2.2/3.2.3 (P1-R01 & P1-R02): Capture pre-run Git baseline ONLY AFTER exclusive workspaceWriteLock is acquired!
+    // If wait_seconds === 0, run baseline + serialized launch asynchronously so cancel_task can cancel mid-baseline cleanly!
+    const baselineAndLaunch = async () => {
+      let workspaceBaseline = null;
+      if (writePolicy === 'workspace_write') {
+        try {
+          workspaceBaseline = await this.#captureGitWorkspaceChangesAsync(cwd, null, { baselineOnly: true });
+          this.db
+            .prepare("UPDATE tasks SET workspace_baseline_json = ?, updated_at = ? WHERE task_id = ? AND status NOT IN ('SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED')")
+            .run(JSON.stringify(workspaceBaseline), Date.now(), taskId);
+        } catch (baseErr) {
+          for (const rec of runRecords) {
+            await this.#withRunFinalizerLock(rec.runId, async () => {
+              const cur = this.db?.prepare('SELECT status FROM task_runs WHERE run_id = ? AND attempt_id = ?').get(rec.runId, rec.attemptId);
+              if (!cur || cur.status !== 'SPAWNING') return;
+              this.#failRunOnStartupError({
+                taskId,
+                runId: rec.runId,
+                attemptId: rec.attemptId,
+                lockKey: rec.lockKey,
+                turnKey: rec.turnKey,
+                workspaceWriteLockKey: rec.workspaceWriteLockKey || null,
+                runTmpDir: null,
+                sup: null,
+                error: baseErr,
+              });
+            });
+          }
+          return;
         }
-        return {
-          deduplicated: false,
-          ...this.getTaskSnapshot({ task_id: taskId }, ctx, {
-            includeUiReadToken: ctx.authenticatedByHook,
-          }),
-        };
       }
-    }
 
-    for (const rec of runRecords) {
-      this.#launchSupervisorForRun({ taskId, threadId: thread.thread_id, prompt, cwd, writePolicy, ephemeral, timeoutMs, workspaceBaseline, rec });
-    }
+      for (const rec of runRecords) {
+        await this.#launchSupervisorForRun({ taskId, threadId: thread.thread_id, prompt, cwd, writePolicy, ephemeral, timeoutMs, workspaceBaseline, rec });
+      }
+    };
 
     const waitSec = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
     if (waitSec > 0) {
+      await baselineAndLaunch();
       await this.waitForTask(taskId, waitSec * 1000);
+    } else {
+      void baselineAndLaunch();
     }
 
     return {
@@ -5240,6 +5323,7 @@ export class AgentPodHub {
     preserveRunTmpDir = false,
   }) {
     this.activeSupervisors.delete(runId);
+    this.pendingRunReservations.delete(runId);
     this.eventCursors.delete(runId);
     if (lockKey && this.activeProviderSessions.get(lockKey) === runId) {
       this.activeProviderSessions.delete(lockKey);
@@ -5329,187 +5413,214 @@ export class AgentPodHub {
     }
   }
 
-  #launchSupervisorForRun({ taskId, threadId, prompt, cwd, writePolicy, ephemeral, timeoutMs, workspaceBaseline = null, rec }) {
+  async #launchSupervisorForRun({ taskId, threadId, prompt, cwd, writePolicy, ephemeral, timeoutMs, workspaceBaseline = null, rec }) {
     const {
       runId, attemptId, bot, adapter, resumeSessionId, lockKey, turnKey,
       workspaceWriteLockKey = null, metaPath, eventsPath, receiptPath,
     } = rec;
-    let runTmpDir = null;
-    let invocation;
-    let sup;
-    let settled = false;
 
-    try {
-      // Phase 3.2.1 (P1-02): Allocate per-run temp directory INSIDE try/catch so FS errors converge cleanly via #failRunOnStartupError!
-      if (writePolicy === 'workspace_write') {
-        mkdirSync(this.rwTmpRoot, { recursive: true, mode: 0o700 });
-        runTmpDir = realpathSync(mkdtempSync(join(this.rwTmpRoot, `${runId}_`)));
-        try { chmodSync(runTmpDir, 0o700); } catch {}
-      } else {
-        runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
+    // Phase 3.2.3 (P1-R01): Serialize launch authorization with cancel & close through `#withRunFinalizerLock`!
+    // If the run was already cancelled (e.g. during async pre-run baseline capture), NEVER spawn a supervisor!
+    await this.#withRunFinalizerLock(runId, async () => {
+      if (!this.db) return;
+      const preCheck = this.db
+        .prepare('SELECT status FROM task_runs WHERE run_id = ? AND attempt_id = ?')
+        .get(runId, attemptId);
+      if (!preCheck || preCheck.status !== 'SPAWNING') {
+        this.pendingRunReservations.delete(runId);
+        return;
       }
 
-      // Phase 3.2.2 (P2-01): Keep runtime policy synchronized with THIS turn's active write_policy on writable-capable
-      // non-Group threads ONLY (read-only Group chat threads never receive policy boilerplate even for RW-capable Bots!).
-      const threadRowForPreamble = threadId
-        ? this.db.prepare('SELECT owner_type, group_id FROM threads WHERE thread_id = ?').get(threadId)
-        : null;
-      const isGroupThread = Boolean(threadRowForPreamble?.group_id || threadRowForPreamble?.owner_type === 'group');
-      const effectivePreamble = resumeSessionId
-        ? (!isGroupThread && bot.write_policy_max === 'workspace_write'
-            ? (writePolicy === 'workspace_write'
-                ? '[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under Seatbelt isolation (.git, ~, dataRoot, and network remain kernel-denied).]'
-                : '[RUNTIME TURN POLICY: write_policy="readonly" — OS Seatbelt enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]')
-            : '')
-        : ((writePolicy === 'workspace_write' && bot.soul_rw) ? bot.soul_rw : bot.soul);
+      let runTmpDir = null;
+      let invocation;
+      let sup;
+      let settled = false;
 
-      invocation = adapter.buildInvocation({
-        prompt,
-        cwd,
-        dataRoot: this.paths.dataRoot,
-        writePolicy,
-        runTmpDir: writePolicy === 'workspace_write' ? runTmpDir : null,
-        resumeSessionId,
-        ephemeral,
-        systemPreamble: effectivePreamble,
-      });
-
-      sup = spawn(
-        process.execPath,
-        ['--no-warnings', SUPERVISOR_SCRIPT, `--run-id=${runId}`, `--attempt-id=${attemptId}`],
-        {
-          cwd,
-          detached: true,
-          stdio: ['pipe', 'ignore', 'ignore'],
+      try {
+        // Phase 3.2.1 (P1-02): Allocate per-run temp directory INSIDE try/catch so FS errors converge cleanly via #failRunOnStartupError!
+        if (writePolicy === 'workspace_write') {
+          mkdirSync(this.rwTmpRoot, { recursive: true, mode: 0o700 });
+          runTmpDir = realpathSync(mkdtempSync(join(this.rwTmpRoot, `${runId}_`)));
+          try { chmodSync(runTmpDir, 0o700); } catch {}
+        } else {
+          runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
         }
-      );
 
-      // Register listeners & tracking IMMEDIATELY after spawn (before DB write) so zero unhandled gap exists!
-      this.activeSupervisors.set(runId, { child: sup, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir });
+        // Phase 3.2.2 (P2-01): Keep runtime policy synchronized with THIS turn's active write_policy on writable-capable
+        // non-Group threads ONLY (read-only Group chat threads never receive policy boilerplate even for RW-capable Bots!).
+        const threadRowForPreamble = threadId
+          ? this.db.prepare('SELECT owner_type, group_id FROM threads WHERE thread_id = ?').get(threadId)
+          : null;
+        const isGroupThread = Boolean(threadRowForPreamble?.group_id || threadRowForPreamble?.owner_type === 'group');
+        const effectivePreamble = resumeSessionId
+          ? (!isGroupThread && bot.write_policy_max === 'workspace_write'
+              ? (writePolicy === 'workspace_write'
+                  ? '[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under Seatbelt isolation (.git, ~, dataRoot, and network remain kernel-denied).]'
+                  : '[RUNTIME TURN POLICY: write_policy="readonly" — OS Seatbelt enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]')
+              : '')
+          : ((writePolicy === 'workspace_write' && bot.soul_rw) ? bot.soul_rw : bot.soul);
 
-      sup.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, sup, error: err });
-      });
-
-      sup.on('close', () => {
-        if (settled) return;
-        settled = true;
-        // Phase 3.2.2 (P1-R01 & P0-R01): Serialize close vs cancel via per-run finalizer lock AND preserve full process identity on error retry!
-        void this.#withRunFinalizerLock(runId, async () => {
-          let canReleaseSessionLock = false;
-          let canReleaseTurnLock = false;
-          try {
-            const res = await this.#finalizeRunFromReceipt({
-              taskId,
-              runId,
-              attemptId,
-              provider: bot.provider,
-              cwd,
-              writePolicy,
-              workspaceBaseline,
-              runTmpDir,
-              metaPath,
-              eventsPath,
-              receiptPath,
-              turnKey,
-            });
-            if (!res?.unverifiedAlive) {
-              canReleaseSessionLock = true;
-              canReleaseTurnLock = true;
-            } else if (res?.sessionInvalidatedInDb) {
-              // Keep lockKey, workspaceWriteLockKey & runTmpDir quarantined, while allowing new readonly turns once old session is invalidated!
-              canReleaseTurnLock = true;
-            }
-          } catch (finErr) {
-            if (writePolicy === 'workspace_write' && runTmpDir) {
-              this.quarantinedRunTmpDirs.add(runTmpDir);
-            }
-            const errMeta = this.#readRunMeta(metaPath, attemptId);
-            let dbPidRow = null;
-            try {
-              dbPidRow = this.db?.prepare('SELECT supervisor_pid, worker_pgid FROM task_runs WHERE run_id = ? AND attempt_id = ?').get(runId, attemptId);
-            } catch {}
-            const capturedSupPid = sup?.pid || dbPidRow?.supervisor_pid || errMeta?.supervisor_pid || null;
-            const capturedSupLstart = errMeta?.supervisor_lstart || null;
-            const capturedWorkerPgid = dbPidRow?.worker_pgid || errMeta?.worker_pgid || null;
-            const capturedWorkerLstart = errMeta?.worker_lstart || null;
-            this.pendingFailedRuns.set(runId, {
-              taskId,
-              runId,
-              attemptId,
-              targetStatus: 'INTERRUPTED',
-              requireSessionInvalidation: true,
-              invalidateThreadId: threadId,
-              invalidateMemberKey: bot.member_key,
-              releaseTurnKeyOnCommit: turnKey,
-              quarantineSpec: writePolicy === 'workspace_write' && cwd
-                ? {
-                    cwd,
-                    taskId,
-                    runId,
-                    attemptId,
-                    supervisorPid: capturedSupPid,
-                    supervisorLstart: capturedSupLstart,
-                    workerPgid: capturedWorkerPgid,
-                    workerLstart: capturedWorkerLstart,
-                    runTmpDir,
-                    reason: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 200)})`,
-                  }
-                : null,
-              errorMessage: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 260)}); session invalidated & quarantined.`,
-            });
-          } finally {
-            this.#releaseRunLocks({
-              runId,
-              lockKey: canReleaseSessionLock ? lockKey : null,
-              turnKey: canReleaseTurnLock ? turnKey : null,
-              workspaceWriteLockKey: canReleaseSessionLock ? workspaceWriteLockKey : null,
-              runTmpDir,
-              preserveRunTmpDir: !canReleaseSessionLock,
-            });
-          }
+        invocation = adapter.buildInvocation({
+          prompt,
+          cwd,
+          dataRoot: this.paths.dataRoot,
+          writePolicy,
+          runTmpDir: writePolicy === 'workspace_write' ? runTmpDir : null,
+          resumeSessionId,
+          ephemeral,
+          systemPreamble: effectivePreamble,
         });
-      });
 
-      const startedAt = Date.now();
-      this.db
-        .prepare(`
-          UPDATE task_runs
-          SET status = 'RUNNING', stage = 'starting', supervisor_pid = ?, started_at = ?, updated_at = ?
-          WHERE run_id = ? AND attempt_id = ? AND status = 'SPAWNING'
-        `)
-        .run(sup.pid || null, startedAt, startedAt, runId, attemptId);
+        sup = spawn(
+          process.execPath,
+          ['--no-warnings', SUPERVISOR_SCRIPT, `--run-id=${runId}`, `--attempt-id=${attemptId}`],
+          {
+            cwd,
+            detached: true,
+            stdio: ['pipe', 'ignore', 'ignore'],
+          }
+        );
 
-      const payload = {
-        taskId,
-        runId,
-        attemptId,
-        provider: bot.provider,
-        cmd: invocation.cmd,
-        args: invocation.args,
-        cwd: invocation.cwd,
-        stdinPrompt: invocation.stdinPrompt,
-        extraEnv: invocation.extraEnv,
-        pathPrepend: invocation.pathPrepend || [],
-        runTmpDir,
-        metaPath,
-        eventsPath,
-        receiptPath,
-        receiptHmacKey: this.receiptKey,
-        timeoutMs,
-      };
+        // Register listeners & tracking IMMEDIATELY after spawn (before DB write) so zero unhandled gap exists!
+        this.activeSupervisors.set(runId, { child: sup, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir });
+        this.pendingRunReservations.delete(runId);
 
-      sup.stdin.on('error', () => {});
-      sup.stdin.end(JSON.stringify(payload));
-      sup.unref();
-    } catch (launchErr) {
-      if (!settled) {
-        settled = true;
-        this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, sup, error: launchErr });
+        sup.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, sup, error: err });
+        });
+
+        sup.on('close', () => {
+          if (settled) return;
+          settled = true;
+          // Phase 3.2.2 (P1-R01 & P0-R01): Serialize close vs cancel via per-run finalizer lock AND preserve full process identity on error retry!
+          void this.#withRunFinalizerLock(runId, async () => {
+            let canReleaseSessionLock = false;
+            let canReleaseTurnLock = false;
+            try {
+              const res = await this.#finalizeRunFromReceipt({
+                taskId,
+                runId,
+                attemptId,
+                provider: bot.provider,
+                cwd,
+                writePolicy,
+                workspaceBaseline,
+                runTmpDir,
+                metaPath,
+                eventsPath,
+                receiptPath,
+                turnKey,
+              });
+              if (!res?.unverifiedAlive) {
+                canReleaseSessionLock = true;
+                canReleaseTurnLock = true;
+              } else if (res?.sessionInvalidatedInDb) {
+                // Keep lockKey, workspaceWriteLockKey & runTmpDir quarantined, while allowing new readonly turns once old session is invalidated!
+                canReleaseTurnLock = true;
+              }
+            } catch (finErr) {
+              if (writePolicy === 'workspace_write' && runTmpDir) {
+                this.quarantinedRunTmpDirs.add(runTmpDir);
+              }
+              const errMeta = this.#readRunMeta(metaPath, attemptId);
+              let dbPidRow = null;
+              try {
+                dbPidRow = this.db?.prepare('SELECT supervisor_pid, worker_pgid FROM task_runs WHERE run_id = ? AND attempt_id = ?').get(runId, attemptId);
+              } catch {}
+              const capturedSupPid = sup?.pid || dbPidRow?.supervisor_pid || errMeta?.supervisor_pid || null;
+              const capturedSupLstart = errMeta?.supervisor_lstart || null;
+              const capturedWorkerPgid = dbPidRow?.worker_pgid || errMeta?.worker_pgid || null;
+              const capturedWorkerLstart = errMeta?.worker_lstart || null;
+              this.pendingFailedRuns.set(runId, {
+                taskId,
+                runId,
+                attemptId,
+                targetStatus: 'INTERRUPTED',
+                requireSessionInvalidation: true,
+                invalidateThreadId: threadId,
+                invalidateMemberKey: bot.member_key,
+                releaseTurnKeyOnCommit: turnKey,
+                quarantineSpec: writePolicy === 'workspace_write' && cwd
+                  ? {
+                      cwd,
+                      taskId,
+                      runId,
+                      attemptId,
+                      supervisorPid: capturedSupPid,
+                      supervisorLstart: capturedSupLstart,
+                      workerPgid: capturedWorkerPgid,
+                      workerLstart: capturedWorkerLstart,
+                      runTmpDir,
+                      reason: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 200)})`,
+                    }
+                  : null,
+                errorMessage: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 260)}); session invalidated & quarantined.`,
+              });
+            } finally {
+              this.#releaseRunLocks({
+                runId,
+                lockKey: canReleaseSessionLock ? lockKey : null,
+                turnKey: canReleaseTurnLock ? turnKey : null,
+                workspaceWriteLockKey: canReleaseSessionLock ? workspaceWriteLockKey : null,
+                runTmpDir,
+                preserveRunTmpDir: !canReleaseSessionLock,
+              });
+            }
+          });
+        });
+
+        const startedAt = Date.now();
+        const startUpd = this.db
+          .prepare(`
+            UPDATE task_runs
+            SET status = 'RUNNING', stage = 'starting', supervisor_pid = ?, started_at = ?, updated_at = ?
+            WHERE run_id = ? AND attempt_id = ? AND status = 'SPAWNING'
+          `)
+          .run(sup.pid || null, startedAt, startedAt, runId, attemptId);
+
+        if (startUpd.changes !== 1) {
+          settled = true;
+          if (sup?.pid) {
+            try { process.kill(sup.pid, 'SIGKILL'); } catch {}
+          }
+          this.activeSupervisors.delete(runId);
+          if (runTmpDir && !this.quarantinedRunTmpDirs.has(runTmpDir)) {
+            try { rmSync(runTmpDir, { recursive: true, force: true }); } catch {}
+          }
+          return;
+        }
+
+        const payload = {
+          taskId,
+          runId,
+          attemptId,
+          provider: bot.provider,
+          cmd: invocation.cmd,
+          args: invocation.args,
+          cwd: invocation.cwd,
+          stdinPrompt: invocation.stdinPrompt,
+          extraEnv: invocation.extraEnv,
+          pathPrepend: invocation.pathPrepend || [],
+          runTmpDir,
+          metaPath,
+          eventsPath,
+          receiptPath,
+          receiptHmacKey: this.receiptKey,
+          timeoutMs,
+        };
+
+        sup.stdin.on('error', () => {});
+        sup.stdin.end(JSON.stringify(payload));
+        sup.unref();
+      } catch (launchErr) {
+        if (!settled) {
+          settled = true;
+          this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, sup, error: launchErr });
+        }
       }
-    }
+    });
   }
 
   async #finalizeRunFromReceipt({
@@ -5853,22 +5964,29 @@ export class AgentPodHub {
           }
 
           // Release locks & runTmpDir strictly AFTER terminal DB commit (and NEVER on unverifiedAlive)!
-          if (committedThisRun && !fenceRes.unverifiedAlive && active && active.attemptId === freshRun.attempt_id) {
+          // Falls back to `pendingRunReservations` when cancelled while still in SPAWNING / pre-run baseline capture!
+          const lockSource = (active && active.attemptId === freshRun.attempt_id)
+            ? active
+            : (() => {
+                const p = this.pendingRunReservations.get(freshRun.run_id);
+                return p && p.attemptId === freshRun.attempt_id ? p : null;
+              })();
+          if (committedThisRun && !fenceRes.unverifiedAlive && lockSource) {
             this.#releaseRunLocks({
               runId: freshRun.run_id,
-              lockKey: active.lockKey,
-              turnKey: active.turnKey,
-              workspaceWriteLockKey: active.workspaceWriteLockKey,
-              runTmpDir: active.runTmpDir,
+              lockKey: lockSource.lockKey,
+              turnKey: lockSource.turnKey,
+              workspaceWriteLockKey: lockSource.workspaceWriteLockKey,
+              runTmpDir: lockSource.runTmpDir || null,
               preserveRunTmpDir: false,
             });
-          } else if (committedThisRun && fenceRes.unverifiedAlive && active && active.attemptId === freshRun.attempt_id) {
+          } else if (committedThisRun && fenceRes.unverifiedAlive && lockSource) {
             this.#releaseRunLocks({
               runId: freshRun.run_id,
               lockKey: null,
-              turnKey: active.turnKey,
+              turnKey: lockSource.turnKey,
               workspaceWriteLockKey: null,
-              runTmpDir: active.runTmpDir,
+              runTmpDir: lockSource.runTmpDir || null,
               preserveRunTmpDir: true,
             });
           }

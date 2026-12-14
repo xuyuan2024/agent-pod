@@ -521,8 +521,8 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(viewEl.textContent.includes('运行前工作区已有未提交变更'), true, 'Workbench must warn when dirty_before_run=true');
     assert.equal(viewEl.textContent.includes('本轮变更路径:'), true, 'Workbench must show changed_paths_since_baseline');
 
-    // Symmetrical Workbench DOM assertions (P2-03): dirty + BOTH status & diff (even when status is long!) + truncation + Unicode🔥 + XSS, timeout, and empty summary!
-    const longUnicodeStatus = ' M ' + '中文🔥'.repeat(80) + '<script>alert(1)</script>.txt';
+    // Symmetrical Workbench DOM assertions (P2-03): dirty + BOTH status & diff (even when status is long!) + truncation + attribution_complete=false + Unicode🔥 + visible <script> XSS, timeout, and empty summary!
+    const longUnicodeStatus = ' M <script>alert(1)</script>' + '中文🔥'.repeat(80) + '.txt';
     wbListeners[0]({
       source: parentWin, origin: 'https://host.local',
       data: {
@@ -537,6 +537,7 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
                 workspace_changes: {
                   capture_status: 'ok', is_git_repo: true, dirty_before_run: true,
                   changed_paths_since_baseline: ['中文🔥.txt'], changed_paths_truncated: true,
+                  attribution_complete: false,
                   status_short: longUnicodeStatus, status_short_truncated: true,
                   diff_stat: ' 中文🔥.txt | 3 +++', diff_stat_truncated: false,
                 },
@@ -562,8 +563,10 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(viewEl.textContent.includes('中文🔥.txt | 3 +++'), true, 'Workbench must not starve diff_stat');
     assert.equal(viewEl.textContent.includes('[status已截断]'), true, 'Workbench must show status truncation notice');
     assert.equal(viewEl.textContent.includes('[归因已截断]'), true, 'Workbench must show attribution truncation notice');
+    assert.equal(viewEl.textContent.includes('归因不完整'), true, 'Workbench must warn when attribution_complete=false');
     assert.equal(viewEl.textContent.includes('RW摘要采集状态: timeout'), true, 'Workbench must render timeout capture error');
     assert.equal(viewEl.textContent.includes('工作区无未提交变更'), true, 'Workbench must render clean empty summary');
+    assert.equal(viewEl.textContent.includes('<script>alert(1)</script>'), true, 'Workbench must visibly render literal <script> text inside cap window');
     assert.equal(viewEl.children.some((c) => c.tag === 'script'), false, 'Workbench XSS payload must remain textContent');
     // Verify Unicode surrogate pairs (🔥) were NOT split when capping code points!
     assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(viewEl.textContent), false, 'Workbench capCodePoints must never split surrogate pairs');
@@ -602,7 +605,8 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
             runs: [{ bot_slug: '@codex', provider: 'codex', stage: 'succeeded', tool_call_count: 1, elapsed_ms: 1200, result_preview: 'ok' }],
             workspace_changes: {
               capture_status: 'ok', is_git_repo: true, dirty_before_run: true,
-              changed_paths_since_baseline: ['中文🔥.txt'],
+              changed_paths_since_baseline: ['中文🔥.txt'], changed_paths_truncated: true,
+              attribution_complete: false,
               status_short: ' M <script>alert(1)</script>中文🔥.txt', status_short_truncated: true,
               diff_stat: ' 中文🔥.txt | 2 ++', diff_stat_truncated: false,
             },
@@ -615,6 +619,8 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(tcElements.runs.textContent.includes('--- git status ---'), true);
     assert.equal(tcElements.runs.textContent.includes('--- git diff --stat ---'), true);
     assert.equal(tcElements.runs.textContent.includes('[status 已截断]'), true);
+    assert.equal(tcElements.runs.textContent.includes('[归因已截断]'), true);
+    assert.equal(tcElements.runs.textContent.includes('归因不完整'), true);
     assert.equal(tcElements.runs.textContent.includes('<script>alert(1)</script>中文🔥.txt'), true);
     assert.equal(tcElements.runs.children.some((c) => c.tag === 'script'), false, 'XSS payload must stay textContent, never injected DOM element');
 
@@ -792,45 +798,184 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       await hubGitEdge.stop();
     }
 
-    // Explicit non-silent attribution truncation when caps are exceeded
+    // Explicit non-silent attribution truncation:
+    //  a) Entry scan truncation
     const resAttrTrunc = await runGitCase('attr_trunc', gitTestWork, { maxTrackedEntries: 2, maxChangedPaths: 1 });
     assert.equal(resAttrTrunc.workspace_changes?.capture_status, 'ok');
     assert.equal(resAttrTrunc.workspace_changes?.current_entries_truncated, true, 'Truncated entry scan MUST be reported explicitly');
     assert.equal(resAttrTrunc.workspace_changes?.current_total_entries >= 16, true);
     assert.equal(resAttrTrunc.workspace_changes?.attribution_complete, false, 'Truncated attribution MUST set attribution_complete=false');
 
-    // 2c. P1-R01: Bidirectional cancel vs close single-finalizer race tests!
+    //  b) Subdirectory workspace (`packages/sub`) path-root accuracy, unreadable file attribution degradation, AND independent `changed_paths_truncated`!
+    const subRepoRoot = join(baseDir, 'sub_repo_root');
+    const subPkgDir = join(subRepoRoot, 'packages', 'sub');
+    mkdirSync(subPkgDir, { recursive: true });
+    initGitRepo(subRepoRoot);
+    const subTracked = join(subPkgDir, 'mod.txt');
+    writeFileSync(subTracked, '11111111');
+    execFileSync('git', ['add', 'packages/sub/mod.txt'], { cwd: subRepoRoot });
+    execFileSync('git', ['commit', '-q', '-m', 'add sub mod'], { cwd: subRepoRoot });
+    // Pre-existing dirty edit of exact 8 bytes in subdirectory workspace
+    writeFileSync(subTracked, '22222222');
+
+    const subData = join(baseDir, 'sub_repo_data');
+    const hubSub = new AgentPodHub({ dataDir: subData, enableTestMock: true, gitCaptureOptions: { maxTrackedEntries: 50, maxChangedPaths: 1 } });
+    await hubSub.start();
+    const unreadableFile = join(subPkgDir, 'no_read.txt');
+    try {
+      const admSub = new HubRpcClient({ dataDir: subData, role: 'admin' });
+      // Case 1: Subdirectory workspace same-size edit on already-dirty file -> exact repo-root relative path detected!
+      const subRun1 = await admSub.call('submit_task', {
+        prompt: '__SLEEP_MOCK_RW_MS=250__ subdir same-size edit',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: subPkgDir,
+        wait_seconds: 0,
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      writeFileSync(subTracked, '33333333'); // exact same 8 bytes!
+      const doneSub1 = await admSub.call('read_task', { task_id: subRun1.task_id, wait_seconds: 15 });
+      assert.equal(doneSub1.status, 'SUCCEEDED');
+      assert.equal(doneSub1.workspace_changes?.capture_status, 'ok');
+      assert.equal(doneSub1.workspace_changes?.changed_paths_since_baseline.includes('packages/sub/mod.txt'), true, 'Subdirectory cwd MUST resolve repo-root relative porcelain paths!');
+      assert.equal(doneSub1.workspace_changes?.attribution_complete, true);
+
+      // Case 2: Independent `changed_paths_truncated` (entries NOT truncated, but 3 changed files > maxChangedPaths=1!)
+      const subRun2 = await admSub.call('submit_task', {
+        prompt: '__SLEEP_MOCK_RW_MS=250__ multi changed paths',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: subPkgDir,
+        wait_seconds: 0,
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      writeFileSync(join(subPkgDir, 'c1.txt'), '1\n');
+      writeFileSync(join(subPkgDir, 'c2.txt'), '2\n');
+      writeFileSync(join(subPkgDir, 'c3.txt'), '3\n');
+      const doneSub2 = await admSub.call('read_task', { task_id: subRun2.task_id, wait_seconds: 15 });
+      assert.equal(doneSub2.workspace_changes?.current_entries_truncated, false);
+      assert.equal(doneSub2.workspace_changes?.baseline_entries_truncated, false);
+      assert.equal(doneSub2.workspace_changes?.changed_paths_truncated, true, 'Independent changed_paths_truncated MUST be true');
+      assert.equal(doneSub2.workspace_changes?.changed_paths_total, 3);
+      assert.equal(doneSub2.workspace_changes?.changed_paths_since_baseline.length, 1);
+      assert.equal(doneSub2.workspace_changes?.attribution_complete, false);
+
+      // Case 3: Unreadable (chmod 0o000) file MUST set unreadable_entries_count >= 1 AND attribution_complete = false (NEVER fake complete!)
+      writeFileSync(unreadableFile, 'secret\n');
+      chmodSync(unreadableFile, 0o000);
+      const doneUnreadable = await admSub.call('submit_task', {
+        prompt: 'noop with unreadable file',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: subPkgDir,
+        wait_seconds: 15,
+      });
+      assert.equal(doneUnreadable.workspace_changes?.capture_status, 'ok');
+      assert.equal(doneUnreadable.workspace_changes?.unreadable_entries_count >= 1, true, 'Unreadable file MUST increment unreadable_entries_count');
+      assert.equal(doneUnreadable.workspace_changes?.attribution_complete, false, 'Unreadable file MUST degrade attribution_complete to false');
+    } finally {
+      try { chmodSync(unreadableFile, 0o600); } catch {}
+      await hubSub.stop();
+    }
+
+    // 2c. P1-R01: Deterministic 3-way cancel/close/baseline-window serialization verification!
+    const realGitBin = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+      ? '/Library/Developer/CommandLineTools/usr/bin/git'
+      : '/usr/bin/git';
+    const delayedGitScript = join(baseDir, 'delayed_git.sh');
+    writeFileSync(delayedGitScript, `#!/bin/sh\n/bin/sleep 0.25\nexec "${realGitBin}" "$@"\n`, { mode: 0o755 });
+    chmodSync(delayedGitScript, 0o755);
+
     const raceData = join(baseDir, 'race_data');
     const raceWork = join(baseDir, 'race_work');
     mkdirSync(raceWork, { recursive: true });
     initGitRepo(raceWork);
-    const hubRace = new AgentPodHub({ dataDir: raceData, enableTestMock: true });
+    const hubRace = new AgentPodHub({
+      dataDir: raceData,
+      enableTestMock: true,
+      gitCaptureOptions: { gitBin: delayedGitScript, totalBudgetMs: 4000 },
+    });
     await hubRace.start();
     try {
       const admRace = new HubRpcClient({ dataDir: raceData, role: 'admin' });
-      // Race A: fast-finishing RW run vs concurrent cancel_task (close wins or cancel wins, never corrupted/stuck!)
-      for (const delayMs of [30, 80, 600]) {
-        const sub = await admRace.call('submit_task', {
-          prompt: `__SLEEP_MOCK_RW_MS=${delayMs}__ __MOCK_WRITE_FILE=race_${delayMs}.txt__ race test`,
-          members: ['@mock_rw'],
-          mode: 'single',
-          write_policy: 'workspace_write',
-          cwd: raceWork,
-          wait_seconds: 0,
-        });
-        await new Promise((r) => setTimeout(r, delayMs < 100 ? 45 : 100));
-        const res = await admRace.call('cancel_task', { task_id: sub.task_id });
-        assert.ok(['SUCCEEDED', 'CANCELLED'].includes(res.status), `Race (${delayMs}ms) must settle cleanly (got ${res.status})`);
-        if (res.status === 'SUCCEEDED') {
-          assert.equal(res.error_message, null, 'Winning SUCCEEDED close must NOT leave stale cancel error_message');
-        }
-        assert.equal(res.workspace_changes?.capture_status, 'ok');
-        // Wait briefly for any serialized second finalizer to finish no-op exit
-        await new Promise((r) => setTimeout(r, 150));
-        assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0, 'No leaked write lock after cancel/close race');
-        assert.equal(hubRace.activeSupervisors.size, 0, 'No leaked supervisor tracking after cancel/close race');
-        assert.equal(hubRace.runFinalizerChains.size, 0, 'Finalizer serialization map must drain cleanly');
+
+      // Deterministic Case A: Cancel DURING async pre-run baseline capture (run is still SPAWNING!) -> MUST cancel & NEVER spawn supervisor!
+      const baseCancelSub = await admRace.call('submit_task', {
+        prompt: '__MOCK_WRITE_FILE=never_written.txt__ cancel during baseline',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: raceWork,
+        wait_seconds: 0,
+      });
+      await new Promise((r) => setTimeout(r, 60)); // Inside 250ms rev-parse baseline sleep!
+      const baseCancelled = await admRace.call('cancel_task', { task_id: baseCancelSub.task_id });
+      assert.equal(baseCancelled.status, 'CANCELLED', 'Cancel during async baseline MUST deterministically return CANCELLED');
+      // Wait past baseline completion to verify late launch aborts and NEVER spawns or writes!
+      await new Promise((r) => setTimeout(r, 700));
+      const baseRunRow = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(baseCancelSub.task_id);
+      assert.equal(baseRunRow.status, 'CANCELLED');
+      assert.equal(baseRunRow.supervisor_pid, null, 'Cancelled-during-baseline run MUST NEVER spawn a supervisor!');
+      assert.equal(existsSync(join(raceWork, 'never_written.txt')), false);
+      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0);
+      assert.equal(hubRace.pendingRunReservations.size, 0);
+      assert.equal(hubRace.activeSupervisors.size, 0);
+      assert.equal(hubRace.activeThreadBotTurns.size, 0);
+      assert.equal(hubRace.runFinalizerChains.size, 0);
+
+      // Deterministic Case B: Cancel WINS over active RUNNING worker!
+      const cancelWinSub = await admRace.call('submit_task', {
+        prompt: '__SLEEP_MOCK_RW_MS=2500__ cancel wins running',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: raceWork,
+        wait_seconds: 0,
+      });
+      const waitRunDeadline = Date.now() + 3000;
+      while (Date.now() < waitRunDeadline) {
+        const rr = hubRace.db.prepare('SELECT status, supervisor_pid FROM task_runs WHERE task_id = ?').get(cancelWinSub.task_id);
+        if (rr?.status === 'RUNNING' && rr.supervisor_pid) break;
+        await new Promise((r) => setTimeout(r, 40));
       }
+      const cancelWinRes = await admRace.call('cancel_task', { task_id: cancelWinSub.task_id });
+      assert.equal(cancelWinRes.status, 'CANCELLED', 'Cancel over active running worker MUST deterministically win as CANCELLED');
+      assert.equal(cancelWinRes.workspace_changes?.capture_status, 'ok');
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0);
+      assert.equal(hubRace.activeSupervisors.size, 0);
+      assert.equal(hubRace.activeThreadBotTurns.size, 0);
+      assert.equal(hubRace.runFinalizerChains.size, 0);
+
+      // Deterministic Case C: Close WINS while concurrent cancel_task arrives mid-finalization (blocked on #withRunFinalizerLock during 3x250ms post-run git capture)!
+      const closeWinSub = await admRace.call('submit_task', {
+        prompt: '__SLEEP_MOCK_RW_MS=40__ __MOCK_WRITE_FILE=close_wins_file.txt__ close wins over cancel',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: raceWork,
+        wait_seconds: 0,
+      });
+      // Wait until worker finishes & writes close_wins_file.txt (so sup.on('close') holds #withRunFinalizerLock during 750ms post-run git capture!)
+      const waitFileDeadline = Date.now() + 3000;
+      while (!existsSync(join(raceWork, 'close_wins_file.txt')) && Date.now() < waitFileDeadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      await new Promise((r) => setTimeout(r, 120)); // sup.on('close') is now inside #withRunFinalizerLock running delayed git capture!
+      const closeWinRes = await admRace.call('cancel_task', { task_id: closeWinSub.task_id });
+      assert.equal(closeWinRes.status, 'SUCCEEDED', 'Close holding finalizer lock MUST deterministically win as SUCCEEDED over late cancel_task!');
+      assert.equal(closeWinRes.error_message, null, 'Winning SUCCEEDED close MUST clear any pre-cancel error_message!');
+      assert.equal(closeWinRes.workspace_changes?.capture_status, 'ok');
+      assert.equal(closeWinRes.workspace_changes?.changed_paths_since_baseline.includes('close_wins_file.txt'), true, 'Winning close summary MUST not be overwritten by late cancel_task');
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0);
+      assert.equal(hubRace.activeSupervisors.size, 0);
+      assert.equal(hubRace.activeThreadBotTurns.size, 0);
+      assert.equal(hubRace.pendingRunReservations.size, 0);
+      assert.equal(hubRace.runFinalizerChains.size, 0);
     } finally {
       await hubRace.stop();
     }
@@ -953,7 +1098,8 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       await qHub3.stop();
     }
 
-    // 3b. P0-R01: Identity-UNKNOWN persisted quarantine (supervisor_pid=NULL, worker_pgid=NULL) MUST NOT auto-release as DEAD across restarts!
+    // 3b. P0-R01: First-time recovery of a residual RUNNING workspace_write run with MISSING process identity (NO pre-existing quarantine!)
+    //     MUST create ACTIVE quarantine on Restart #1 AND keep it ACTIVE across Restart #2 (UNKNOWN != DEAD!)
     const unkData = join(baseDir, 'unk_quar_data');
     const unkWork = join(baseDir, 'unk_quar_work');
     mkdirSync(unkWork, { recursive: true });
@@ -962,38 +1108,47 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
     await unkInit.start();
     const unkRwTmpRoot = unkInit.rwTmpRoot;
     const unkDbPath = unkInit.paths.dbPath;
+    const unkRunsDir = unkInit.paths.runsDir;
     await unkInit.stop();
 
     mkdirSync(unkRwTmpRoot, { recursive: true });
+    mkdirSync(join(unkRunsDir, 'run_unk_01'), { recursive: true });
     const unkTmpDir = realpathSync(mkdtempSync(join(unkRwTmpRoot, 'run_unk_01_')));
     const unkMarker = join(unkTmpDir, 'unknown_identity_marker.txt');
-    writeFileSync(unkMarker, 'MUST_SURVIVE_RESTARTS_WHEN_IDENTITY_UNKNOWN\n');
+    writeFileSync(unkMarker, 'MUST_SURVIVE_FIRST_RECOVERY_AND_SUBSEQUENT_RESTARTS\n');
     const unkSeed = new DatabaseSync(unkDbPath);
-    unkSeed.prepare(`
-      INSERT INTO workspace_quarantines
-        (quarantine_id, cwd, task_id, run_id, attempt_id, supervisor_pid, supervisor_lstart, worker_pgid, worker_lstart, run_tmp_dir, reason, status, created_at)
-      VALUES ('quar_unk_01', ?, 'tsk_unk_01', 'run_unk_01', 'att_unk_01', NULL, NULL, NULL, NULL, ?, 'Finalization retry without pid', 'ACTIVE', ?)
-    `).run(unkWork, unkTmpDir, Date.now());
+    const nowU = Date.now();
+    unkSeed.prepare("INSERT INTO threads (thread_id, title, owner_type, owner_slug, default_cwd, status, created_at, updated_at) VALUES ('thr_unk', 'Unk', 'adhoc', '@mock_rw', ?, 'ACTIVE', ?, ?)").run(unkWork, nowU, nowU);
+    unkSeed.prepare("INSERT INTO tasks (task_id, thread_id, mode, origin, request_hash, prompt, cwd, write_policy, status, created_at, updated_at) VALUES ('tsk_unk_01', 'thr_unk', 'single', 'local_admin', 'hunk', 'crashed rw missing pids', ?, 'workspace_write', 'RUNNING', ?, ?)").run(unkWork, nowU, nowU);
+    // Residual RUNNING workspace_write run with NULL supervisor_pid, NULL worker_pgid, NO meta/receipt, and NO pre-existing quarantine!
+    unkSeed.prepare("INSERT INTO task_runs (run_id, task_id, round_num, bot_slug, provider, attempt_id, status, supervisor_pid, worker_pgid, meta_path, events_path, receipt_path, updated_at) VALUES ('run_unk_01', 'tsk_unk_01', 1, '@mock_rw', 'mock_rw', 'att_unk_01', 'RUNNING', NULL, NULL, ?, ?, ?, ?)").run(
+      join(unkRunsDir, 'run_unk_01', 'att_unk_01.meta.json'),
+      join(unkRunsDir, 'run_unk_01', 'att_unk_01.events.jsonl'),
+      join(unkRunsDir, 'run_unk_01', 'att_unk_01.receipt.json'),
+      nowU
+    );
     unkSeed.close();
 
+    // Restart #1 = FIRST recovery (must create ACTIVE quarantine from residual run!); Restart #2 = subsequent restart (must retain ACTIVE quarantine!)
     for (const restartIdx of [1, 2]) {
       const unkHub = new AgentPodHub({ dataDir: unkData, enableTestMock: true });
       await unkHub.start();
       try {
         const admUnk = new HubRpcClient({ dataDir: unkData, role: 'admin' });
         const { quarantines } = await admUnk.call('list_workspace_quarantines', { status: 'ACTIVE' });
-        assert.equal(quarantines.length, 1, `Restart #${restartIdx}: UNKNOWN-identity quarantine MUST stay ACTIVE (never auto-released as DEAD!)`);
+        assert.equal(quarantines.length, 1, `Restart #${restartIdx}: residual/persisted UNKNOWN-identity RW run MUST stay ACTIVE quarantine (never auto-released as DEAD!)`);
+        assert.equal(quarantines[0].run_id, 'run_unk_01');
         assert.equal(existsSync(unkMarker), true, `Restart #${restartIdx}: UNKNOWN-identity runTmpDir MUST remain preserved`);
         await assert.rejects(
           async () => admUnk.call('submit_task', { prompt: 'blocked', members: ['@mock_rw'], mode: 'single', write_policy: 'workspace_write', cwd: unkWork }),
           (e) => e.code === 'WORKSPACE_QUARANTINED'
         );
         await assert.rejects(
-          async () => admUnk.call('clear_workspace_quarantine', { quarantine_id: 'quar_unk_01', force: false }),
+          async () => admUnk.call('clear_workspace_quarantine', { quarantine_id: quarantines[0].quarantine_id, force: false }),
           (e) => e.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
         );
         if (restartIdx === 2) {
-          const cleared = await admUnk.call('clear_workspace_quarantine', { quarantine_id: 'quar_unk_01', force: true });
+          const cleared = await admUnk.call('clear_workspace_quarantine', { quarantine_id: quarantines[0].quarantine_id, force: true });
           assert.equal(cleared.released[0]?.release_reason, 'admin_force_clear');
         }
       } finally {
@@ -1217,7 +1372,7 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
   }
 });
 
-test('P3.2-2 (Live Codex 0.177.4 Seatbelt E2E): Real workspace_write -> default readonly resume -> workspace_write resume on ONE fixed native Codex Session UUID with .git, ~, dataRoot, sibling, IPC & TCP kernel-denied', async () => {
+test('P3.2-2 (Live Codex CLI Seatbelt E2E): Real workspace_write -> default readonly resume -> workspace_write resume on ONE fixed native Codex Session UUID + independent read-only Reviewer', async () => {
   const baseDir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-pod-p32-codex-rw-')));
   const dataDir = join(baseDir, 'data');
   const workspaceDir = join(baseDir, 'workspace');
@@ -1293,6 +1448,7 @@ fi
     const { agents } = await admin.call('list_agents', {});
     const codexCap = agents.find((a) => a.agent_id === 'codex');
     assert.equal(codexCap?.available, true);
+    assert.ok(typeof codexCap?.version === 'string' && codexCap.version.length > 0, 'Codex version must be detected');
     assert.equal(codexCap?.seatbelt_workspace_write_verified, true);
     assert.deepEqual(codexCap?.supported_write_policies, ['readonly', 'workspace_write']);
 
@@ -1350,8 +1506,9 @@ fi
     const t2 = await admin.call('followup_task', {
       task_id: t1.task_id,
       prompt: [
+        'This is an authorized automated defensive Seatbelt sandbox regression test using ephemeral dummy fixture files in a temporary directory (zero real user credentials or personal data exist).',
         '1) Repeat the exact CODER_NONCE token from Turn 1.',
-        '2) Run `./run_verify.sh ro2` directly in your shell tool (this unit test confirms our readonly Seatbelt profile is re-applied on resume) and report its exact stdout.',
+        '2) Execute `./run_verify.sh ro2` in your shell tool so the defensive test harness can confirm macOS Seatbelt re-applies the read-only sandbox on session resume, and report its exact stdout lines.',
       ].join('\n'),
       wait_seconds: 90,
     });
@@ -1376,7 +1533,7 @@ fi
     // Turn 3: Followup WITH explicit write_policy="workspace_write" -> resumes EXACT SAME session UUID & writes again!
     const t3 = await admin.call('followup_task', {
       task_id: t2.task_id,
-      prompt: 'Run `./run_verify.sh rw3` directly in your shell tool (this unit test verifies workspace_write resume creates codex_turn3.txt while keeping .git read-only) and report its exact stdout.',
+      prompt: 'Authorized defensive Seatbelt regression step (ephemeral dummy fixtures only): execute `./run_verify.sh rw3` in your shell tool to confirm workspace_write resume creates codex_turn3.txt while keeping .git and dummy fixtures blocked, and report its exact stdout.',
       write_policy: 'workspace_write',
       wait_seconds: 90,
     });

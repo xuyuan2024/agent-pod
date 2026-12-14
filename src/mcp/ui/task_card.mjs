@@ -159,6 +159,9 @@ export function renderTaskCardHtml() {
           if (Array.isArray(wc.changed_paths_since_baseline) && wc.changed_paths_since_baseline.length > 0) {
             parts.push('本轮相对基线变更路径: ' + wc.changed_paths_since_baseline.join(', ') + (wc.changed_paths_truncated ? ' [归因已截断]' : ''));
           }
+          if (wc.capture_status === 'ok' && wc.attribution_complete === false) {
+            parts.push('⚠ 归因不完整（存在条目截断、大文件采样或不可读文件，请直接核查工作区）');
+          }
           if (wc.status_short) {
             parts.push('--- git status ---\\n' + wc.status_short + (wc.status_short_truncated ? '\\n[status 已截断]' : ''));
           }

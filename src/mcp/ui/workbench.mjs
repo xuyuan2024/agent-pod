@@ -189,6 +189,9 @@ export function renderWorkbenchHtml() {
               if (Array.isArray(wc.changed_paths_since_baseline) && wc.changed_paths_since_baseline.length > 0) {
                 lines.push('本轮变更路径: ' + capCodePoints(wc.changed_paths_since_baseline.join(', '), 180) + (wc.changed_paths_truncated ? ' [归因已截断]' : ''));
               }
+              if (wc.capture_status === 'ok' && wc.attribution_complete === false) {
+                lines.push('⚠ 归因不完整（存在条目截断、大文件采样或不可读文件，请直接核查工作区）');
+              }
               if (wc.status_short) {
                 lines.push('--- git status ---\\n' + capCodePoints(wc.status_short, 220) + (wc.status_short_truncated ? ' [status已截断]' : ''));
               }
