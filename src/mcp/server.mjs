@@ -24,22 +24,25 @@ const TOOLS = [
   },
   {
     name: 'pod_submit',
-    title: 'Submit Async Consultation or Advisor Task',
-    description: 'Submits a read-only consultation or code/architecture review to external advisor(s) (default ["@codex"]). Uses bounded fast-wait (default 45s, max 90s) and returns task_id immediately if still running.',
+    title: 'Submit Async Consultation, Bot, or Group Task',
+    description: 'Submits a read-only consultation, single Bot task, or structured Bot Group collaboration ("independent", "lead" 2-stage synthesis, or "debate" multi-round cross-critique). Uses bounded fast-wait (default 45s, max 90s) and returns task_id immediately if still running.',
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Self-contained review or consultation question.' },
+        prompt: { type: 'string', description: 'Self-contained review, consultation, or team discussion question.' },
+        group_id: { type: 'string', description: 'Optional persistent Bot Group ID for structured team collaboration.' },
+        group_slug: { type: 'string', description: 'Optional persistent Bot Group slug (e.g. "@research").' },
         members: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Advisor Bot slugs to consult (default: ["@codex"]).',
+          description: 'Advisor/Bot slugs to consult (default: ["@codex"], or active Group members when group_id/group_slug is set).',
         },
         mode: {
           type: 'string',
-          enum: ['independent', 'single'],
-          description: '"independent" starts a clean isolated session for unbiased audit; "single" continues or starts a stateful Thread session.',
+          enum: ['independent', 'single', 'lead', 'debate'],
+          description: '"independent" runs isolated unbiased turns; "single" continues a stateful Thread; "lead" runs Round 1 specialists + Round 2 Lead synthesis; "debate" runs bounded multi-round cross-critique.',
         },
+        max_rounds: { type: 'number', description: 'Number of debate rounds (2..4) when mode="debate".' },
         thread_id: { type: 'string', description: 'Optional logical Thread ID to continue.' },
         title: { type: 'string', description: 'Optional short title when creating a new Thread.' },
         cwd: { type: 'string', description: 'Absolute workspace directory within trusted host/admin workspaces for read-only inspection.' },
@@ -83,7 +86,12 @@ const TOOLS = [
       properties: {
         action: { type: 'string', enum: ['list', 'get', 'create'] },
         thread_id: { type: 'string' },
+        group_id: { type: 'string', description: 'Optional Group ID when action="create" to open a persistent Group chat thread.' },
+        group_slug: { type: 'string', description: 'Optional Group slug (e.g. "@research") when action="create".' },
+        bot_id: { type: 'string', description: 'Optional Bot ID when action="create".' },
+        bot_slug: { type: 'string', description: 'Optional Bot slug when action="create".' },
         title: { type: 'string' },
+        default_cwd: { type: 'string' },
         limit: { type: 'number' },
         offset: { type: 'number' },
       },
@@ -174,6 +182,86 @@ const TOOLS = [
         timeout_ms: { type: 'number' },
       },
       required: ['question'],
+    },
+  },
+  {
+    name: 'pod_group_manage',
+    title: 'Manage Persistent Bot Groups, Charter (RULES.md), and Shared Group Memory',
+    description: 'Creates, lists, inspects, and updates persistent Bot Groups (immutable group_id, member roster keyed by bot_id, RULES.md charter, default collaboration mode, routing policy, and max_rounds/max_auto_turns limits) and manages 3-layer protected Group MEMORY.md (append/forget/revisions/undo with conflict preservation).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'list',
+            'get',
+            'create',
+            'update',
+            'add_member',
+            'remove_member',
+            'memory_append',
+            'memory_forget',
+            'memory_revisions',
+            'memory_undo',
+          ],
+        },
+        group_id: { type: 'string' },
+        slug: { type: 'string', description: 'Group slug such as @research or @personal_team.' },
+        rename_slug: { type: 'string' },
+        display_name: { type: 'string' },
+        status: { type: 'string', enum: ['ACTIVE', 'ARCHIVED'] },
+        visibility: { type: 'string', enum: ['owner_only', 'personal_global'] },
+        default_mode: { type: 'string', enum: ['independent', 'lead', 'debate', 'conversation'] },
+        routing_policy: { type: 'string', enum: ['mention', 'lead', 'broadcast', 'passive'] },
+        lead_bot: { type: 'string', description: 'Lead Bot ID or slug (empty string clears lead).' },
+        rules: { type: 'string', description: 'Group charter RULES.md markdown content.' },
+        expected_rules_sha256: { type: 'string' },
+        max_rounds: { type: 'number', description: 'Default debate round cap (1..4).' },
+        max_auto_turns: { type: 'number', description: 'Max Bot-to-Bot @mention auto-relay turns per user message (0..6, default 3).' },
+        members: {
+          type: 'array',
+          description: 'Optional initial Bot members (slugs/bot_ids or {bot_slug, role, response_policy}) when action="create".',
+        },
+        bot_id: { type: 'string' },
+        bot_slug: { type: 'string' },
+        role: { type: 'string', enum: ['lead', 'member'] },
+        response_policy: { type: 'string', enum: ['default', 'mention', 'passive'] },
+        include_archived: { type: 'boolean' },
+        fact: { type: 'string', description: 'Learned decision fact for group memory_append.' },
+        fact_id: { type: 'string', description: 'Fact ID for group memory_forget.' },
+        expected_sha256: { type: 'string' },
+        source_task_id: { type: 'string' },
+        source_run_id: { type: 'string' },
+        revision_id: { type: 'string' },
+        limit: { type: 'number' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'pod_send',
+    title: 'Send Message in Continuous Group or Bot Thread Chat',
+    description: 'Sends a message into a Group or Bot logical Thread in continuous chat ("conversation") mode. Supports explicit @bot_slug / @all mentions, reply_to_message_id, 4-tier routing (mention/lead/broadcast/passive), stateful per-Bot session continuity with incremental peer message digests, and hard-bounded Bot-to-Bot @mention auto-relay (max_auto_turns).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string', description: 'Target Group ID (optional if thread_id is provided).' },
+        group_slug: { type: 'string', description: 'Target Group slug such as "@research" (optional if thread_id is provided).' },
+        thread_id: { type: 'string', description: 'Existing Group or Bot Thread ID to continue.' },
+        message: { type: 'string', description: 'Message content (supports @bot_slug and @all routing mentions).' },
+        reply_to_message_id: { type: 'string', description: 'Optional message_id within the same Thread being replied to.' },
+        routing_override: { type: 'string', enum: ['mention', 'lead', 'broadcast', 'passive'] },
+        max_auto_turns: { type: 'number', description: 'Optional override (0..6) capping Bot-to-Bot @mention auto-relay turns.' },
+        cwd: { type: 'string', description: 'Authorized workspace directory for read-only inspection.' },
+        title: { type: 'string', description: 'Optional title when opening a new Group Thread.' },
+        idempotency_key: { type: 'string', description: 'Optional client idempotency key.' },
+        wait_seconds: { type: 'number', description: 'Seconds to wait inline (0..90, default 45).' },
+      },
+      required: ['message'],
+    },
+    _meta: {
+      ui: { resourceUri: TASK_CARD_URI, visibility: ['model', 'app'] },
     },
   },
   {
@@ -418,6 +506,27 @@ async function handleToolCall(name, args) {
 
     case 'pod_bot_ask':
       return await hubClient.call('bot_ask', args);
+
+    case 'pod_group_manage': {
+      const actionMap = {
+        list: 'group_list',
+        get: 'group_get',
+        create: 'group_create',
+        update: 'group_update',
+        add_member: 'group_add_member',
+        remove_member: 'group_remove_member',
+        memory_append: 'group_memory_append',
+        memory_forget: 'group_memory_forget',
+        memory_revisions: 'group_memory_revisions',
+        memory_undo: 'group_memory_undo',
+      };
+      const rpcMethod = actionMap[args.action];
+      if (!rpcMethod) throw new Error(`Unsupported pod_group_manage action: ${args.action}`);
+      return await hubClient.call(rpcMethod, args);
+    }
+
+    case 'pod_send':
+      return await hubClient.call('group_send', args);
 
     case 'pod_workbench': {
       const action = args.action || 'overview';

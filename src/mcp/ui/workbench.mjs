@@ -235,6 +235,35 @@ export function renderWorkbenchHtml() {
             }
           }
 
+          const groupsTitle = document.createElement('div');
+          groupsTitle.className = 'sec-hdr';
+          groupsTitle.textContent = 'Bot 协作群组 (Groups · 只读概览)';
+          root.appendChild(groupsTitle);
+
+          const groups = overviewData.groups || [];
+          if (groups.length === 0) {
+            const emptyG = document.createElement('div');
+            emptyG.className = 'card';
+            emptyG.textContent = '暂无已创建的 Bot 群组（可通过 pod_group_manage 创建）。';
+            root.appendChild(emptyG);
+          } else {
+            for (const g of groups) {
+              const c = document.createElement('div');
+              c.className = 'card';
+              const top = document.createElement('div');
+              top.style.fontWeight = '600';
+              top.textContent = g.slug + ' · ' + g.display_name + ' (' + g.member_count + ' 成员)';
+              c.appendChild(top);
+              const meta = document.createElement('div');
+              meta.className = 'mono';
+              meta.style.marginTop = '4px';
+              const roster = (g.members || []).map((m) => m.slug + (m.role === 'lead' ? '[lead]' : '')).join(', ');
+              meta.textContent = 'id=' + g.group_id + ' · mode=' + g.default_mode + ' · routing=' + g.routing_policy + ' · maxAuto=' + g.max_auto_turns + ' · 成员=[' + roster + ']';
+              c.appendChild(meta);
+              root.appendChild(c);
+            }
+          }
+
           const itemsTitle = document.createElement('div');
           itemsTitle.className = 'sec-hdr';
           itemsTitle.textContent = '置顶清单 (Pinned Items)';

@@ -118,6 +118,29 @@ function classifyAgentPodAction(toolName, innerArgs) {
       : (innerArgs?.target_slug ? String(innerArgs.target_slug) : '');
     return { requiresTicket: true, expectedAction: 'bot_ask', targetResourceId: targetId };
   }
+  if (toolName === 'pod_group_manage') {
+    const action = innerArgs?.action;
+    const groupTarget = innerArgs?.group_id
+      ? String(innerArgs.group_id)
+      : (innerArgs?.slug ? String(innerArgs.slug) : '');
+    if (action === 'list') return { requiresTicket: true, expectedAction: 'group_list', targetResourceId: null };
+    if (action === 'get') return { requiresTicket: true, expectedAction: 'group_get', targetResourceId: groupTarget };
+    if (action === 'create') return { requiresTicket: true, expectedAction: 'group_create', targetResourceId: null };
+    if (action === 'update') return { requiresTicket: true, expectedAction: 'group_update', targetResourceId: groupTarget };
+    if (action === 'add_member') return { requiresTicket: true, expectedAction: 'group_add_member', targetResourceId: groupTarget };
+    if (action === 'remove_member') return { requiresTicket: true, expectedAction: 'group_remove_member', targetResourceId: groupTarget };
+    if (action === 'memory_append') return { requiresTicket: true, expectedAction: 'group_memory_append', targetResourceId: groupTarget };
+    if (action === 'memory_forget') return { requiresTicket: true, expectedAction: 'group_memory_forget', targetResourceId: groupTarget };
+    if (action === 'memory_revisions') return { requiresTicket: true, expectedAction: 'group_memory_revisions', targetResourceId: groupTarget };
+    if (action === 'memory_undo') return { requiresTicket: true, expectedAction: 'group_memory_undo', targetResourceId: groupTarget };
+    return { invalid: true, reason: `Unsupported pod_group_manage action: ${String(action)}` };
+  }
+  if (toolName === 'pod_send') {
+    const sendTarget = innerArgs?.thread_id
+      ? String(innerArgs.thread_id)
+      : (innerArgs?.group_id ? String(innerArgs.group_id) : (innerArgs?.group_slug ? String(innerArgs.group_slug) : ''));
+    return { requiresTicket: true, expectedAction: 'group_send', targetResourceId: sendTarget };
+  }
   return { invalid: true, reason: `Tool "${toolName}" is not permitted for direct LLM invocation` };
 }
 

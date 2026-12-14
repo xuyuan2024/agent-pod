@@ -49,6 +49,16 @@ if (subcmd === 'hub') {
     console.error('Usage: agent-pod.mjs bots <list|grant-user-sections <bot_id|slug> [sections...]>');
     process.exit(2);
   }
+} else if (subcmd === 'groups') {
+  const action = rest[0] || 'list';
+  const client = new HubRpcClient({ role: 'admin' });
+  if (action === 'list') {
+    const res = await client.call('group_list', { include_archived: true });
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    console.error('Usage: agent-pod.mjs groups <list>');
+    process.exit(2);
+  }
 } else if (subcmd === 'user-md') {
   const action = rest[0] || 'show';
   const client = new HubRpcClient({ role: 'admin' });
@@ -88,6 +98,6 @@ if (subcmd === 'hub') {
     }
   }
 } else {
-  console.error('Usage: agent-pod.mjs <hub|status|workspaces|bots|user-md|cancel <task_id>|wait <task_id>>');
+  console.error('Usage: agent-pod.mjs <hub|status|workspaces|bots|groups|user-md|cancel <task_id>|wait <task_id>>');
   process.exit(2);
 }

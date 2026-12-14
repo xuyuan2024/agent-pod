@@ -874,3 +874,174 @@ export function buildCrossBotAskPreamble({ bot, crossBotContext = null }) {
 
   return capPreambleUtf8(blocks.join('\n\n'));
 }
+
+// --- Phase 3: Persistent Bot Group Filesystem, Mention Parser & Shared Context ---
+
+export const RESERVED_GROUP_SLUGS = new Set([
+  '@codex',
+  '@mock',
+  '@mock2',
+  '@mock_fail',
+  '@all',
+  '@coordinator',
+  '@system',
+  '@owner',
+]);
+
+const MAX_GROUP_CONTEXT_BYTES = 16 * 1024;
+
+export function normalizeGroupSlug(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) {
+    throw Object.assign(new Error('Group slug cannot be empty'), { code: 'INVALID_GROUP_SLUG' });
+  }
+  const withAt = s.startsWith('@') ? s : `@${s}`;
+  if (!/^@[a-z][a-z0-9_-]{1,31}$/.test(withAt)) {
+    throw Object.assign(
+      new Error(`INVALID_GROUP_SLUG: "${raw}" must match ^@[a-z][a-z0-9_-]{1,31}$`),
+      { code: 'INVALID_GROUP_SLUG' }
+    );
+  }
+  if (RESERVED_GROUP_SLUGS.has(withAt)) {
+    throw Object.assign(
+      new Error(`RESERVED_GROUP_SLUG: "${withAt}" is reserved and cannot be used as a Group slug`),
+      { code: 'RESERVED_GROUP_SLUG' }
+    );
+  }
+  return withAt;
+}
+
+export function resolveGroupFiles(dataPaths, slug) {
+  const normalized = normalizeGroupSlug(slug);
+  const bareSlug = normalized.slice(1);
+  const groupDir = assertContainedInDir(join(dataPaths.groupsDir, bareSlug), dataPaths.groupsDir);
+  return {
+    slug: normalized,
+    bareSlug,
+    groupDir,
+    groupJsonPath: assertContainedInDir(join(groupDir, 'group.json'), dataPaths.groupsDir),
+    rulesPath: assertContainedInDir(join(groupDir, 'RULES.md'), dataPaths.groupsDir),
+    memoryPath: assertContainedInDir(join(groupDir, 'MEMORY.md'), dataPaths.groupsDir),
+  };
+}
+
+export function renderInitialGroupRulesMarkdown({ displayName, slug, rules = '' }) {
+  const body = String(rules || '').trim();
+  if (body.startsWith('#')) {
+    return `${body}\n`;
+  }
+  return [
+    `# ${displayName} (${slug}) — Team Charter & Rules`,
+    '',
+    body || `Collaborate concisely, challenge assumptions rigorously, and stay strictly within read-only workspace bounds.`,
+    '',
+  ].join('\n');
+}
+
+export function renderInitialGroupMemoryMarkdown({ displayName, slug }) {
+  return [
+    `# ${displayName} (${slug}) — Group Shared Memory`,
+    '',
+    '## User Notes',
+    '<!-- Manual team decisions & conventions; NEVER modified by automated Agent Pod writes -->',
+    '',
+    '## Learned Facts',
+    '<!-- Managed by Agent Pod (append/forget/undo with revision snapshots) -->',
+    '',
+  ].join('\n');
+}
+
+export function writeGroupMemoryConflictArtifact({ dataPaths, groupDir, proposedContent }) {
+  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const fileName = `MEMORY.conflict-${ts}-${randomUUID().slice(0, 6)}.md`;
+  const conflictPath = assertContainedInDir(join(groupDir, fileName), dataPaths.groupsDir);
+  writeFileAtomicSecure(conflictPath, proposedContent, dataPaths.groupsDir);
+  return { conflictPath, fileName };
+}
+
+/**
+ * Deterministic fence-aware & inline-code-aware @mention extractor:
+ * - Ignores fenced code blocks (``` / ~~~) and inline code spans (`...`).
+ * - Ignores email addresses (requires start-of-line or whitespace/punctuation before `@`).
+ * - Returns deduplicated lowercase mentions (`@slug`) in order of appearance plus `hasAll`.
+ */
+export function extractMentions(text) {
+  const raw = String(text || '');
+  const lines = raw.split(/\r?\n/);
+  const mentions = [];
+  const seen = new Set();
+  let hasAll = false;
+  let activeFence = null;
+
+  for (const line of lines) {
+    const wasInFence = activeFence !== null;
+    const nextFence = updateFenceState(line, activeFence);
+    const isBoundary = (!wasInFence && nextFence !== null) || (wasInFence && nextFence === null);
+    activeFence = nextFence;
+    if (wasInFence || isBoundary) continue;
+
+    // Strip inline backtick spans (`...`) so code literals like `@stat_expert` do not trigger dispatches!
+    const stripped = line.replace(/`[^`]*`/g, ' ');
+    const re = /(?:^|[\s([{:;,，。！？、"'“”‘’（【])(@[a-zA-Z][a-zA-Z0-9_-]{1,31})(?=$|[\s)\]}:;,.\?!，。！？、"'“”‘’）】])/g;
+    let m;
+    while ((m = re.exec(stripped)) !== null) {
+      const slug = m[1].toLowerCase();
+      if (slug === '@all') {
+        hasAll = true;
+        continue;
+      }
+      if (!seen.has(slug)) {
+        seen.add(slug);
+        mentions.push(slug);
+      }
+    }
+  }
+
+  return { mentions, hasAll };
+}
+
+function capUtf8Bytes(text, maxBytes, suffix) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const buf = Buffer.from(text, 'utf8');
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8') + suffix;
+}
+
+/**
+ * Builds shared Group context (`RULES.md` + Group `MEMORY.md` + Roster) ONLY.
+ * NEVER reads or injects any member Bot's private `SOUL.md`, `MEMORY.md`, or `USER.md`.
+ */
+export function buildGroupSharedContextBlock({ group, members = [], dataPaths, mode, memberRole = 'member' }) {
+  const files = resolveGroupFiles(dataPaths, group.slug);
+  const rulesText = (readFileSafeUtf8(files.rulesPath, dataPaths.groupsDir) || '').trim();
+  const memoryText = (readFileSafeUtf8(files.memoryPath, dataPaths.groupsDir) || '').trim();
+
+  const rosterLines = members.map(
+    (m) => `- ${m.slug} (${m.display_name}) | role=${m.role} | policy=${m.response_policy} | status=${m.bot_status || 'ACTIVE'}`
+  );
+
+  const blocks = [
+    `[AGENT POD GROUP CONTEXT: ${group.slug} | id=${group.group_id} | name=${group.display_name} | mode=${mode} | your_role=${memberRole}]`,
+    `[GROUP ROSTER]\n${rosterLines.join('\n') || '(no members)'}`,
+  ];
+
+  if (rulesText) {
+    blocks.push('[GROUP CHARTER / RULES.md (READ-ONLY)]', rulesText);
+  }
+  if (memoryText) {
+    blocks.push('[GROUP SHARED MEMORY / MEMORY.md (READ-ONLY)]', memoryText);
+  }
+
+  return capUtf8Bytes(
+    blocks.join('\n\n'),
+    MAX_GROUP_CONTEXT_BYTES,
+    '\n...[group shared context truncated at 16 KiB budget]'
+  );
+}
+
+export function combineBotAndGroupPreamble(botPreamble, groupContextBlock) {
+  if (!groupContextBlock) return botPreamble;
+  if (!botPreamble) return capPreambleUtf8(groupContextBlock);
+  return capPreambleUtf8(`${botPreamble}\n\n${groupContextBlock}`);
+}

@@ -31,7 +31,21 @@ import {
 import { CodexAdapter } from './adapters/codex.mjs';
 import { MockAdapter } from './adapters/mock.mjs';
 import { BotManager, MAX_BOT_ASK_HOPS, MAX_BOT_ASKS_PER_ROOT } from './bots.mjs';
-import { normalizeBotSlug, buildBotSystemPreamble, buildCrossBotAskPreamble } from './memory.mjs';
+import {
+  GroupManager,
+  MAX_GROUP_MEMBERS,
+  MAX_DEBATE_ROUNDS,
+  MAX_AUTO_TURNS_CEILING,
+  MAX_GROUP_TOTAL_RUNS,
+} from './groups.mjs';
+import {
+  normalizeBotSlug,
+  buildBotSystemPreamble,
+  buildCrossBotAskPreamble,
+  extractMentions,
+  buildGroupSharedContextBlock,
+  combineBotAndGroupPreamble,
+} from './memory.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR_SCRIPT = join(__dirname, 'supervisor.mjs');
@@ -74,6 +88,18 @@ const VALID_TICKET_ACTIONS = new Set([
   'inbox_mark_read',
   'bot_ask',
   'bot_ask_audit_list',
+  // Phase 3 Bot Group collaboration & continuous group chat
+  'group_list',
+  'group_get',
+  'group_create',
+  'group_update',
+  'group_add_member',
+  'group_remove_member',
+  'group_memory_append',
+  'group_memory_forget',
+  'group_memory_revisions',
+  'group_memory_undo',
+  'group_send',
 ]);
 
 const MUTATING_TICKET_ACTIONS = new Set([
@@ -91,6 +117,14 @@ const MUTATING_TICKET_ACTIONS = new Set([
   'item_delete',
   'inbox_mark_read',
   'bot_ask',
+  'group_create',
+  'group_update',
+  'group_add_member',
+  'group_remove_member',
+  'group_memory_append',
+  'group_memory_forget',
+  'group_memory_undo',
+  'group_send',
 ]);
 
 function isPidAlive(pid) {
@@ -311,12 +345,13 @@ export class AgentPodHub {
 
     this.taskWaiters = new Map(); // task_id -> Set<() => void>
     this.activeSupervisors = new Map(); // run_id -> { child, attemptId, lockKey, turnKey, runTmpDir }
-    this.activeProviderSessions = new Set(); // `${provider}:${uuid}`
-    this.activeThreadBotTurns = new Set(); // `${threadId}::${memberKey}`
+    this.activeProviderSessions = new Map(); // `${provider}:${uuid}` -> runId (ownership-tagged!)
+    this.activeThreadBotTurns = new Map(); // `${threadId}::${memberKey}` -> runId (ownership-tagged!)
     this.eventCursors = new Map(); // run_id -> incremental byte cursor
     this.pendingFailedRuns = new Map(); // run_id -> retryable failure spec if DB encountered transient error
     this.progressPoller = null;
     this.botManager = new BotManager(this);
+    this.groupManager = new GroupManager(this);
   }
 
   async start() {
@@ -560,8 +595,9 @@ export class AgentPodHub {
   }
 
   async recoverInFlightTasks() {
-    // F-03: Reconcile any uncommitted or partially-applied Bot FS transactions FIRST!
+    // F-03: Reconcile any uncommitted or partially-applied Bot & Group FS transactions FIRST!
     this.botManager.reconcilePendingFsTransactions();
+    this.groupManager.reconcilePendingFsTransactions();
 
     const residuals = this.db
       .prepare("SELECT * FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
@@ -622,7 +658,22 @@ export class AgentPodHub {
           : wasStillRunningAtBoot
             ? 'Hub restarted while worker was still active; orphan worker fenced.'
             : null,
+        isRecovery: true,
       });
+    }
+
+    // Phase 3: Interrupt any pending multi-round Group orchestration whose Hub restarted before all rounds settled!
+    const pendingOrchs = this.db
+      .prepare("SELECT task_id, state_json FROM group_orchestration_state WHERE phase = 'running'")
+      .all();
+    const orchRecoverNow = Date.now();
+    for (const orch of pendingOrchs) {
+      let stateObj = {};
+      try { stateObj = JSON.parse(orch.state_json || '{}'); } catch {}
+      stateObj.stop_reason = 'HUB_RESTART_RECOVERY';
+      this.db
+        .prepare("UPDATE group_orchestration_state SET phase = 'interrupted', state_json = ?, updated_at = ? WHERE task_id = ? AND phase = 'running'")
+        .run(JSON.stringify(stateObj), orchRecoverNow, orch.task_id);
     }
 
     const stuckParentTasks = this.db
@@ -788,12 +839,13 @@ export class AgentPodHub {
     supervisorPid = null,
     workerPgid = null,
     forcedInterruptReason = null,
+    isRecovery = false,
   }) {
     if (!this.db) return null;
     const runMetaRow = this.db
       .prepare(`
         SELECT tr.run_id, tr.attempt_id, tr.bot_id, tr.bot_session_generation, tr.bot_slug, tr.provider, tr.is_ephemeral, tr.resumed_from_session_id,
-               t.thread_id, t.mode
+               t.thread_id, t.mode, t.group_id
         FROM task_runs tr
         JOIN tasks t ON t.task_id = tr.task_id
         WHERE tr.run_id = ? AND tr.attempt_id = ?
@@ -849,6 +901,9 @@ export class AgentPodHub {
     }
 
     let parentStatus = null;
+    let nextWaveSpecs = [];
+    const nextWaveReservedTurns = [];
+    const nextWaveReservedLocks = [];
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       // Never COALESCE unverified incremental values into a SUCCEEDED run!
@@ -889,11 +944,11 @@ export class AgentPodHub {
 
       // P1-03: Bind Provider Session & insert trusted Thread message IMMEDIATELY when THIS member finishes
       // (before releasing this member's turn mutex!), preventing multi-member stateful session splits!
+      // Phase 3: ONLY stateful modes ('single' and 'conversation') bind reusable ACTIVE provider sessions;
+      // structured panel/debate/lead runs ('independent', 'lead', 'debate') remain clean & isolated!
       if (runUpd.changes === 1 && finalStatus === 'SUCCEEDED') {
-        if (trustedSessionId && runMetaRow.mode !== 'independent') {
+        if (trustedSessionId && ['single', 'conversation'].includes(runMetaRow.mode) && !runMetaRow.is_ephemeral) {
           // F-02: Coordinate in-flight run completion against Bot's current session_generation!
-          // If provider, SOUL.md, USER.md grants/allows, or Bot ACTIVE status changed after this run started,
-          // NEVER establish an ACTIVE session binding — record it directly as INVALIDATED!
           let targetSessionStatus = 'ACTIVE';
           if (runMetaRow.bot_id) {
             const botNow = this.db
@@ -905,6 +960,25 @@ export class AgentPodHub {
               runMetaRow.bot_session_generation === null ||
               runMetaRow.bot_session_generation === undefined ||
               Number(botNow.session_generation) !== Number(runMetaRow.bot_session_generation)
+            ) {
+              targetSessionStatus = 'INVALIDATED';
+            }
+          }
+          if (targetSessionStatus === 'ACTIVE' && runMetaRow.group_id) {
+            const grpNow = this.db.prepare('SELECT status, rules_generation FROM groups WHERE group_id = ?').get(runMetaRow.group_id);
+            const stillMember = runMetaRow.bot_id
+              ? this.db.prepare('SELECT 1 FROM group_members WHERE group_id = ? AND bot_id = ?').get(runMetaRow.group_id, runMetaRow.bot_id)
+              : true;
+            let expectedRulesGen = null;
+            const orchMeta = this.db.prepare('SELECT state_json FROM group_orchestration_state WHERE task_id = ?').get(taskId);
+            if (orchMeta?.state_json) {
+              try { expectedRulesGen = JSON.parse(orchMeta.state_json)?.group_rules_generation ?? null; } catch {}
+            }
+            if (
+              !grpNow ||
+              grpNow.status !== 'ACTIVE' ||
+              !stillMember ||
+              (expectedRulesGen !== null && Number(grpNow.rules_generation) !== Number(expectedRulesGen))
             ) {
               targetSessionStatus = 'INVALIDATED';
             }
@@ -921,26 +995,549 @@ export class AgentPodHub {
           });
         }
         if (finalResultText) {
+          const parsedMentions = extractMentions(finalResultText);
           this.db
             .prepare(`
               INSERT OR IGNORE INTO thread_messages
-                (message_id, thread_id, task_id, run_id, role, author_slug, content, is_trusted_result, created_at)
-              VALUES (?, ?, ?, ?, 'bot', ?, ?, 1, ?)
+                (message_id, thread_id, task_id, run_id, role, author_slug, content, mentions_json, is_trusted_result, created_at)
+              VALUES (?, ?, ?, ?, 'bot', ?, ?, ?, 1, ?)
             `)
-            .run(`msg_${runId}`, runMetaRow.thread_id, taskId, runId, runMetaRow.bot_slug, finalResultText, now);
+            .run(
+              `msg_${runId}`,
+              runMetaRow.thread_id,
+              taskId,
+              runId,
+              runMetaRow.bot_slug,
+              finalResultText,
+              JSON.stringify(parsedMentions.mentions),
+              now
+            );
         }
         this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, runMetaRow.thread_id);
+      }
+
+      if (!isRecovery) {
+        const adv = this.#advanceGroupOrchestrationInTx({
+          taskId,
+          finishingRunId: runId,
+          now,
+          reservedTurnsOut: nextWaveReservedTurns,
+          reservedLocksOut: nextWaveReservedLocks,
+        });
+        nextWaveSpecs = adv.launchSpecs;
       }
 
       parentStatus = this.#recomputeParentTaskStatusInTx(taskId, now);
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
+      for (const t of nextWaveReservedTurns) {
+        if (this.activeThreadBotTurns.get(t.key) === t.runId) this.activeThreadBotTurns.delete(t.key);
+      }
+      for (const l of nextWaveReservedLocks) {
+        if (this.activeProviderSessions.get(l.key) === l.runId) this.activeProviderSessions.delete(l.key);
+      }
       throw err;
+    }
+
+    for (const spec of nextWaveSpecs) {
+      this.#launchSupervisorForRun(spec);
     }
 
     this.#notifyWaitersIfTerminal(taskId, parentStatus);
     return parentStatus;
+  }
+
+  #buildIncrementalThreadDigest(threadId, botId, botSlug, maxBytes = 16384) {
+    let lastBotMsgRowId = 0;
+    if (botId) {
+      const lastRow = this.db
+        .prepare(`
+          SELECT MAX(tm.rowid) AS max_rid
+          FROM thread_messages tm
+          JOIN task_runs tr ON tr.run_id = tm.run_id
+          WHERE tm.thread_id = ? AND tm.role = 'bot' AND tr.bot_id = ?
+        `)
+        .get(threadId, botId);
+      lastBotMsgRowId = Number(lastRow?.max_rid || 0);
+    } else if (botSlug) {
+      const lastRow = this.db
+        .prepare(`
+          SELECT MAX(rowid) AS max_rid
+          FROM thread_messages
+          WHERE thread_id = ? AND role = 'bot' AND LOWER(author_slug) = LOWER(?)
+        `)
+        .get(threadId, botSlug);
+      lastBotMsgRowId = Number(lastRow?.max_rid || 0);
+    }
+
+    const recent = this.db
+      .prepare(`
+        SELECT message_id, role, author_slug, content, reply_to_message_id, created_at
+        FROM thread_messages
+        WHERE thread_id = ? AND is_trusted_result = 1 AND rowid > ?
+        ORDER BY rowid DESC
+        LIMIT 20
+      `)
+      .all(threadId, lastBotMsgRowId)
+      .reverse();
+
+    if (recent.length === 0) return '';
+    const lines = [`[RECENT SHARED GROUP THREAD MESSAGES (${threadId})]`];
+    let used = Buffer.byteLength(lines[0], 'utf8');
+    for (const m of recent) {
+      const replyTag = m.reply_to_message_id ? ` reply_to=${m.reply_to_message_id}` : '';
+      const capped = truncateUtf8ByBytes(String(m.content || ''), 3072).text;
+      const entry = `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}`;
+      const entryBytes = Buffer.byteLength(entry, 'utf8') + 2;
+      if (lines.length > 1 && used + entryBytes > maxBytes) break;
+      lines.push(entry);
+      used += entryBytes;
+    }
+    return lines.join('\n\n');
+  }
+
+  #advanceGroupOrchestrationInTx({ taskId, finishingRunId, now, reservedTurnsOut, reservedLocksOut }) {
+    const task = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+    if (!task || TERMINAL_TASK_STATES.has(task.status)) {
+      return { launchSpecs: [] };
+    }
+    const orch = this.db
+      .prepare("SELECT * FROM group_orchestration_state WHERE task_id = ? AND phase = 'running'")
+      .get(taskId);
+    if (!orch) {
+      return { launchSpecs: [] };
+    }
+
+    const allRuns = this.db
+      .prepare('SELECT * FROM task_runs WHERE task_id = ? ORDER BY round_num ASC, run_id ASC')
+      .all(taskId);
+    if (allRuns.some((r) => !TERMINAL_RUN_STATES.has(r.status))) {
+      return { launchSpecs: [] };
+    }
+
+    let state = {};
+    try { state = JSON.parse(orch.state_json || '{}'); } catch {}
+
+    const settleOrch = (phase, stopReason) => {
+      state.stop_reason = stopReason;
+      this.db
+        .prepare('UPDATE group_orchestration_state SET phase = ?, state_json = ?, updated_at = ? WHERE task_id = ?')
+        .run(phase, JSON.stringify(state), now, taskId);
+      return { launchSpecs: [] };
+    };
+
+    const currentRound = Number(orch.current_round || 1);
+    const currentRoundRuns = allRuns.filter((r) => Number(r.round_num) === currentRound);
+    const succeededInRound = currentRoundRuns.filter((r) => r.status === 'SUCCEEDED');
+    const allCancelledInRound = currentRoundRuns.length > 0 && currentRoundRuns.every((r) => r.status === 'CANCELLED');
+
+    if (allCancelledInRound) {
+      return settleOrch('cancelled', 'CANCELLED');
+    }
+
+    if (orch.orchestration_kind === 'independent') {
+      return settleOrch('settled', 'COMPLETED');
+    }
+
+    const groupRow = this.db.prepare('SELECT * FROM groups WHERE group_id = ?').get(orch.group_id);
+    if (!groupRow || groupRow.status !== 'ACTIVE') {
+      return settleOrch('settled', 'GROUP_ARCHIVED');
+    }
+    const groupMembers = this.groupManager.listGroupMemberRows(groupRow.group_id);
+    const storedCtx = {
+      callerRole: state.caller_role || (task.caller_conversation_id ? 'mcp_server' : 'local_admin'),
+      conversationId: state.caller_conversation_id ?? task.caller_conversation_id ?? null,
+      origin: state.origin || task.origin || 'group_turn',
+    };
+    const timeoutMs = Number(state.timeout_ms || 240000);
+    const writePolicy = state.write_policy || 'readonly';
+
+    // Helper: build verified round contributions text
+    const renderRoundContributions = (roundNum, runs) => {
+      const chunks = runs.map((r) => {
+        const body = r.status === 'SUCCEEDED'
+          ? truncateUtf8ByBytes(String(r.result_text || ''), 12 * 1024).text
+          : `[Status: ${r.status}${r.error_message ? ` — ${r.error_message}` : ''}]`;
+        return `<member_contribution round="${roundNum}" slug="${r.bot_slug}" status="${r.status}">\n${body}\n</member_contribution>`;
+      });
+      return chunks.join('\n\n');
+    };
+
+    // 1. LEAD MODE: Round 1 specialists -> Round 2 lead synthesis
+    if (orch.orchestration_kind === 'lead') {
+      if (state.stage === 'lead_synthesis') {
+        return settleOrch('settled', 'LEAD_SYNTHESIS_COMPLETED');
+      }
+      if (succeededInRound.length === 0) {
+        return settleOrch('settled', 'ALL_SPECIALISTS_FAILED');
+      }
+      const leadMember = groupMembers.find((m) => m.bot_id === state.lead_bot_id && m.bot_status === 'ACTIVE');
+      if (!leadMember) {
+        return settleOrch('settled', 'LEAD_BOT_UNAVAILABLE');
+      }
+      if (Number(orch.runs_launched) + 1 > Number(orch.total_runs_budget)) {
+        return settleOrch('settled', 'RUN_BUDGET_REACHED');
+      }
+      const activeCount = this.db
+        .prepare("SELECT COUNT(*) as c FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
+        .get()?.c || 0;
+      if (activeCount + 1 > MAX_CONCURRENT_ACTIVE_RUNS) {
+        return settleOrch('settled', 'CONCURRENCY_LIMIT_REACHED');
+      }
+
+      let leadBot;
+      try {
+        leadBot = this.#resolveMemberBotForExecution(leadMember.bot_id, storedCtx, null);
+      } catch {
+        return settleOrch('settled', 'LEAD_BOT_ACCESS_DENIED');
+      }
+      const adapter = this.adapters.get(leadBot.provider);
+      if (!adapter || !adapter.getCapabilities()?.available) {
+        return settleOrch('settled', 'PROVIDER_UNAVAILABLE');
+      }
+      const groupCtxBlock = buildGroupSharedContextBlock({
+        group: groupRow,
+        members: groupMembers,
+        dataPaths: this.paths,
+        mode: 'lead',
+        memberRole: 'lead',
+      });
+      leadBot = { ...leadBot, soul: combineBotAndGroupPreamble(leadBot.soul, groupCtxBlock) };
+
+      const synthesisPrompt = [
+        `[GROUP LEAD SYNTHESIS — ROUND 2]`,
+        `You are the Lead (${leadBot.slug}) of Group ${groupRow.slug}. Synthesize the specialist contributions below into a decisive, well-structured final answer for the user's request.`,
+        `[ORIGINAL REQUEST]\n${state.base_prompt || task.prompt}`,
+        `[ROUND 1 SPECIALIST CONTRIBUTIONS]\n${renderRoundContributions(1, currentRoundRuns)}`,
+      ].join('\n\n');
+
+      const nextRound = currentRound + 1;
+      const runId = `run_${randomUUID().slice(0, 12)}`;
+      const attemptId = `att_${randomUUID().slice(0, 12)}`;
+      const runDir = join(this.paths.runsDir, runId);
+      mkdirSync(runDir, { recursive: true, mode: 0o700 });
+      const metaPath = join(runDir, `${attemptId}.meta.json`);
+      const eventsPath = join(runDir, `${attemptId}.events.jsonl`);
+      const receiptPath = join(runDir, `${attemptId}.receipt.json`);
+
+      this.db
+        .prepare(`
+          INSERT INTO task_runs
+            (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'SPAWNING', 'spawning', NULL, NULL, ?, ?, ?, ?)
+        `)
+        .run(runId, taskId, nextRound, leadBot.bot_id, leadBot.session_generation, leadBot.slug, leadBot.provider, attemptId, metaPath, eventsPath, receiptPath, now);
+
+      state.stage = 'lead_synthesis';
+      this.db
+        .prepare('UPDATE group_orchestration_state SET current_round = ?, runs_launched = ?, state_json = ?, updated_at = ? WHERE task_id = ?')
+        .run(nextRound, Number(orch.runs_launched) + 1, JSON.stringify(state), now, taskId);
+
+      return {
+        launchSpecs: [{
+          taskId,
+          threadId: task.thread_id,
+          prompt: synthesisPrompt,
+          cwd: task.cwd,
+          writePolicy,
+          ephemeral: true,
+          timeoutMs,
+          rec: {
+            runId, attemptId, runDir, metaPath, eventsPath, receiptPath,
+            bot: leadBot, adapter, resumeSessionId: null, turnKey: null, lockKey: null,
+          },
+        }],
+      };
+    }
+
+    // 2. DEBATE MODE: Round k -> Round k+1 cross-critique up to max_rounds
+    if (orch.orchestration_kind === 'debate') {
+      if (currentRound >= Number(orch.max_rounds)) {
+        return settleOrch('settled', 'MAX_ROUNDS_COMPLETED');
+      }
+      if (succeededInRound.length === 0) {
+        return settleOrch('settled', 'PREVIOUS_ROUND_FAILED');
+      }
+      const nextRound = currentRound + 1;
+      const targetIds = Array.isArray(state.member_bot_ids) ? state.member_bot_ids : [];
+      const activeMembers = targetIds
+        .map((id) => groupMembers.find((m) => m.bot_id === id && m.bot_status === 'ACTIVE'))
+        .filter(Boolean);
+      if (activeMembers.length === 0) {
+        return settleOrch('settled', 'NO_ACTIVE_MEMBERS');
+      }
+      if (Number(orch.runs_launched) + activeMembers.length > Number(orch.total_runs_budget)) {
+        return settleOrch('settled', 'RUN_BUDGET_REACHED');
+      }
+      const activeCount = this.db
+        .prepare("SELECT COUNT(*) as c FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
+        .get()?.c || 0;
+      if (activeCount + activeMembers.length > MAX_CONCURRENT_ACTIVE_RUNS) {
+        return settleOrch('settled', 'CONCURRENCY_LIMIT_REACHED');
+      }
+
+      const priorTranscript = renderRoundContributions(currentRound, currentRoundRuns);
+      const launchSpecs = [];
+      for (const m of activeMembers) {
+        let memberBot;
+        try {
+          memberBot = this.#resolveMemberBotForExecution(m.bot_id, storedCtx, null);
+        } catch {
+          continue;
+        }
+        const adapter = this.adapters.get(memberBot.provider);
+        if (!adapter || !adapter.getCapabilities()?.available) continue;
+        const groupCtxBlock = buildGroupSharedContextBlock({
+          group: groupRow,
+          members: groupMembers,
+          dataPaths: this.paths,
+          mode: 'debate',
+          memberRole: m.role,
+        });
+        memberBot = { ...memberBot, soul: combineBotAndGroupPreamble(memberBot.soul, groupCtxBlock) };
+
+        const debatePrompt = [
+          `[GROUP STRUCTURED DEBATE — ROUND ${nextRound} OF ${orch.max_rounds}]`,
+          `Review all Round ${currentRound} positions below. Critically evaluate peer arguments, challenge weak assumptions, acknowledge valid points, and refine your own conclusion.`,
+          `[ORIGINAL QUESTION]\n${state.base_prompt || task.prompt}`,
+          `[ROUND ${currentRound} POSITIONS]\n${priorTranscript}`,
+        ].join('\n\n');
+
+        const runId = `run_${randomUUID().slice(0, 12)}`;
+        const attemptId = `att_${randomUUID().slice(0, 12)}`;
+        const runDir = join(this.paths.runsDir, runId);
+        mkdirSync(runDir, { recursive: true, mode: 0o700 });
+        const metaPath = join(runDir, `${attemptId}.meta.json`);
+        const eventsPath = join(runDir, `${attemptId}.events.jsonl`);
+        const receiptPath = join(runDir, `${attemptId}.receipt.json`);
+
+        this.db
+          .prepare(`
+            INSERT INTO task_runs
+              (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'SPAWNING', 'spawning', NULL, NULL, ?, ?, ?, ?)
+          `)
+          .run(runId, taskId, nextRound, memberBot.bot_id, memberBot.session_generation, memberBot.slug, memberBot.provider, attemptId, metaPath, eventsPath, receiptPath, now);
+
+        launchSpecs.push({
+          taskId,
+          threadId: task.thread_id,
+          prompt: debatePrompt,
+          cwd: task.cwd,
+          writePolicy,
+          ephemeral: true,
+          timeoutMs,
+          rec: {
+            runId, attemptId, runDir, metaPath, eventsPath, receiptPath,
+            bot: memberBot, adapter, resumeSessionId: null, turnKey: null, lockKey: null,
+          },
+        });
+      }
+
+      if (launchSpecs.length === 0) {
+        return settleOrch('settled', 'NO_ELIGIBLE_DEBATE_MEMBERS');
+      }
+      this.db
+        .prepare('UPDATE group_orchestration_state SET current_round = ?, runs_launched = ?, state_json = ?, updated_at = ? WHERE task_id = ?')
+        .run(nextRound, Number(orch.runs_launched) + launchSpecs.length, JSON.stringify(state), now, taskId);
+      return { launchSpecs };
+    }
+
+    // 3. CONVERSATION MODE (`pod_send`): Bot-to-Bot `@mention` auto-relay with strict circuit breakers!
+    if (orch.orchestration_kind === 'conversation') {
+      if (succeededInRound.length === 0) {
+        return settleOrch('settled', 'COMPLETED');
+      }
+      // Collect explicit peer `@slug` mentions from this round's verified Bot responses:
+      // - Bots CANNOT trigger `@all` broadcast storms
+      // - Bots CANNOT self-trigger
+      // - Bots CANNOT auto-wake `passive` observers (only explicit user mentions wake passive members!)
+      const memberByLowerSlug = new Map(
+        groupMembers
+          .filter((m) => m.bot_status === 'ACTIVE')
+          .map((m) => [m.slug.toLowerCase(), m])
+      );
+      const relayQueue = [];
+      const seenTargetBotIds = new Set();
+      let sawIgnoredAll = false;
+      let sawIgnoredPassive = false;
+
+      for (const r of succeededInRound) {
+        const extracted = extractMentions(r.result_text || '');
+        if (extracted.hasAll) sawIgnoredAll = true;
+        for (const mSlug of extracted.mentions) {
+          const target = memberByLowerSlug.get(mSlug);
+          if (!target) continue;
+          if (target.bot_id === r.bot_id) continue; // Never self-mention loop
+          if (target.response_policy === 'passive') {
+            sawIgnoredPassive = true;
+            continue;
+          }
+          if (seenTargetBotIds.has(target.bot_id)) continue;
+          seenTargetBotIds.add(target.bot_id);
+          relayQueue.push({ target, triggeredBySlug: r.bot_slug, triggeredByRunId: r.run_id });
+        }
+      }
+
+      if (sawIgnoredAll) state.ignored_bot_all_mention = true;
+      if (sawIgnoredPassive) state.ignored_bot_passive_mention = true;
+
+      if (relayQueue.length === 0) {
+        return settleOrch('settled', 'NO_FURTHER_MENTIONS');
+      }
+
+      const remainingAuto = Math.max(0, Number(orch.max_auto_turns) - Number(orch.auto_turns_used));
+      const remainingBudget = Math.max(0, Number(orch.total_runs_budget) - Number(orch.runs_launched));
+      const allowedCount = Math.min(remainingAuto, remainingBudget);
+      if (allowedCount <= 0) {
+        return settleOrch('settled', remainingAuto <= 0 ? 'MAX_AUTO_TURNS_REACHED' : 'RUN_BUDGET_REACHED');
+      }
+
+      const activeCount = this.db
+        .prepare("SELECT COUNT(*) as c FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
+        .get()?.c || 0;
+      const concurrencyRoom = Math.max(0, MAX_CONCURRENT_ACTIVE_RUNS - activeCount);
+      const batch = relayQueue.slice(0, Math.min(allowedCount, concurrencyRoom));
+      if (batch.length === 0) {
+        return settleOrch('settled', 'CONCURRENCY_LIMIT_REACHED');
+      }
+      if (batch.length < relayQueue.length) {
+        state.relay_truncated_by_cap = true;
+      }
+
+      const nextRound = currentRound + 1;
+      const launchSpecs = [];
+      const txTurnKeys = new Set();
+      const txLockKeys = new Set();
+
+      for (const item of batch) {
+        const m = item.target;
+        let memberBot;
+        try {
+          memberBot = this.#resolveMemberBotForExecution(m.bot_id, storedCtx, null);
+        } catch {
+          continue;
+        }
+        const adapter = this.adapters.get(memberBot.provider);
+        if (!adapter || !adapter.getCapabilities()?.available) continue;
+
+        const turnKey = `${task.thread_id}::${memberBot.member_key}`;
+        const existingTurnHolder = this.activeThreadBotTurns.get(turnKey);
+        if ((existingTurnHolder && existingTurnHolder !== finishingRunId) || txTurnKeys.has(turnKey)) {
+          continue;
+        }
+        const activeTurnInDb = this.db
+          .prepare(`
+            SELECT 1 FROM task_runs tr
+            JOIN tasks t ON t.task_id = tr.task_id
+            WHERE t.thread_id = ? AND COALESCE(tr.bot_id, LOWER(tr.bot_slug)) = ? AND t.mode IN ('single', 'conversation')
+              AND tr.status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')
+            LIMIT 1
+          `)
+          .get(task.thread_id, memberBot.member_key);
+        if (activeTurnInDb) continue;
+
+        let resumeSessionId = null;
+        let lockKey = null;
+        const activeBinding = this.db
+          .prepare("SELECT provider_session_id FROM provider_sessions WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
+          .get(task.thread_id, memberBot.member_key);
+        if (activeBinding) {
+          resumeSessionId = activeBinding.provider_session_id;
+          lockKey = `${memberBot.provider}:${resumeSessionId}`;
+          const existingLockHolder = this.activeProviderSessions.get(lockKey);
+          if ((existingLockHolder && existingLockHolder !== finishingRunId) || txLockKeys.has(lockKey)) {
+            continue;
+          }
+          const dbBusy = this.db
+            .prepare("SELECT 1 FROM task_runs WHERE provider = ? AND provider_session_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
+            .get(memberBot.provider, resumeSessionId);
+          if (dbBusy) continue;
+        }
+
+        const groupCtxBlock = buildGroupSharedContextBlock({
+          group: groupRow,
+          members: groupMembers,
+          dataPaths: this.paths,
+          mode: 'conversation',
+          memberRole: m.role,
+        });
+        memberBot = { ...memberBot, soul: combineBotAndGroupPreamble(memberBot.soul, groupCtxBlock) };
+
+        const threadDigest = this.#buildIncrementalThreadDigest(task.thread_id, memberBot.bot_id, memberBot.slug);
+        const relayPrompt = [
+          threadDigest,
+          `[GROUP CHAT AUTO-RELAY (auto_turn ${Number(orch.auto_turns_used) + launchSpecs.length + 1}/${orch.max_auto_turns})]`,
+          `Teammate ${item.triggeredBySlug} explicitly mentioned you (${memberBot.slug}) in Group ${groupRow.slug}. Respond concisely to their point.`,
+        ].filter(Boolean).join('\n\n');
+
+        const runId = `run_${randomUUID().slice(0, 12)}`;
+        const attemptId = `att_${randomUUID().slice(0, 12)}`;
+        const runDir = join(this.paths.runsDir, runId);
+        mkdirSync(runDir, { recursive: true, mode: 0o700 });
+        const metaPath = join(runDir, `${attemptId}.meta.json`);
+        const eventsPath = join(runDir, `${attemptId}.events.jsonl`);
+        const receiptPath = join(runDir, `${attemptId}.receipt.json`);
+
+        this.db
+          .prepare(`
+            INSERT INTO task_runs
+              (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            runId, taskId, nextRound, memberBot.bot_id, memberBot.session_generation,
+            memberBot.slug, memberBot.provider, attemptId,
+            resumeSessionId, resumeSessionId, metaPath, eventsPath, receiptPath, now
+          );
+
+        txTurnKeys.add(turnKey);
+        this.activeThreadBotTurns.set(turnKey, runId);
+        reservedTurnsOut.push({ key: turnKey, runId });
+        if (lockKey) {
+          txLockKeys.add(lockKey);
+          this.activeProviderSessions.set(lockKey, runId);
+          reservedLocksOut.push({ key: lockKey, runId });
+        }
+
+        launchSpecs.push({
+          taskId,
+          threadId: task.thread_id,
+          prompt: relayPrompt,
+          cwd: task.cwd,
+          writePolicy,
+          ephemeral: false,
+          timeoutMs,
+          rec: {
+            runId, attemptId, runDir, metaPath, eventsPath, receiptPath,
+            bot: memberBot, adapter, resumeSessionId, turnKey, lockKey,
+          },
+        });
+      }
+
+      if (launchSpecs.length === 0) {
+        return settleOrch('settled', 'RELAY_TARGETS_BUSY_OR_UNAVAILABLE');
+      }
+
+      this.db
+        .prepare(`
+          UPDATE group_orchestration_state
+          SET current_round = ?, auto_turns_used = ?, runs_launched = ?, state_json = ?, updated_at = ?
+          WHERE task_id = ?
+        `)
+        .run(
+          nextRound,
+          Number(orch.auto_turns_used) + launchSpecs.length,
+          Number(orch.runs_launched) + launchSpecs.length,
+          JSON.stringify(state),
+          now,
+          taskId
+        );
+      return { launchSpecs };
+    }
+
+    return settleOrch('settled', 'COMPLETED');
   }
 
   #recomputeParentTaskStatusInTx(taskId, now = Date.now()) {
@@ -966,12 +1563,35 @@ export class AgentPodHub {
     const counts = { SUCCEEDED: 0, FAILED: 0, CANCELLED: 0, INTERRUPTED: 0 };
     for (const r of runs) counts[r.status] = (counts[r.status] || 0) + 1;
 
+    const orchRow = this.db
+      .prepare('SELECT phase FROM group_orchestration_state WHERE task_id = ?')
+      .get(taskId);
+
     let nextStatus;
-    if (counts.SUCCEEDED === runs.length && runs.length > 0) nextStatus = 'SUCCEEDED';
-    else if (counts.CANCELLED === runs.length && runs.length > 0) nextStatus = 'CANCELLED';
-    else if (counts.SUCCEEDED > 0) nextStatus = 'PARTIAL';
-    else if (counts.INTERRUPTED > 0) nextStatus = 'INTERRUPTED';
-    else nextStatus = 'FAILED';
+    if (orchRow?.phase === 'interrupted') {
+      nextStatus = 'INTERRUPTED';
+    } else if (orchRow?.phase === 'cancelled' || (counts.CANCELLED === runs.length && runs.length > 0)) {
+      nextStatus = 'CANCELLED';
+    } else if (counts.SUCCEEDED === runs.length && runs.length > 0) {
+      nextStatus = 'SUCCEEDED';
+    } else if (counts.SUCCEEDED > 0) {
+      nextStatus = 'PARTIAL';
+    } else if (counts.INTERRUPTED > 0) {
+      nextStatus = 'INTERRUPTED';
+    } else {
+      nextStatus = 'FAILED';
+    }
+
+    if (orchRow && orchRow.phase === 'running') {
+      const nextOrchPhase = nextStatus === 'CANCELLED'
+        ? 'cancelled'
+        : nextStatus === 'INTERRUPTED'
+          ? 'interrupted'
+          : 'settled';
+      this.db
+        .prepare('UPDATE group_orchestration_state SET phase = ?, updated_at = ? WHERE task_id = ?')
+        .run(nextOrchPhase, now, taskId);
+    }
 
     const upd = this.db
       .prepare(`
@@ -1404,7 +2024,17 @@ export class AgentPodHub {
   }
 
   createOrGetThread(
-    { thread_id, title, owner_type = 'adhoc', owner_slug = '@codex', bot_id = null, default_cwd = null },
+    {
+      thread_id,
+      title,
+      owner_type = 'adhoc',
+      owner_slug = '@codex',
+      bot_id = null,
+      bot_slug = null,
+      group_id = null,
+      group_slug = null,
+      default_cwd = null,
+    },
     ctx = { callerRole: 'local_admin', conversationId: null }
   ) {
     const now = Date.now();
@@ -1428,20 +2058,49 @@ export class AgentPodHub {
       }
       return existing;
     }
+
+    let resolvedOwnerType = owner_type;
+    let resolvedOwnerSlug = owner_slug;
+    let resolvedBotId = bot_id || null;
+    let resolvedGroupId = group_id || null;
+
+    if (group_id || group_slug) {
+      const groupRow = this.groupManager.resolveGroupRow(group_id || group_slug);
+      this.groupManager.assertGroupReadAccess(groupRow, ctx);
+      if (groupRow.status !== 'ACTIVE') {
+        throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is archived`), { code: 'GROUP_ARCHIVED' });
+      }
+      resolvedOwnerType = 'group';
+      resolvedOwnerSlug = groupRow.slug;
+      resolvedGroupId = groupRow.group_id;
+      resolvedBotId = null;
+    } else if (bot_slug && !bot_id) {
+      const botRow = this.botManager.resolveBotRow(bot_slug);
+      this.botManager.assertBotReadAccess(botRow, ctx);
+      if (botRow.status !== 'ACTIVE') {
+        throw Object.assign(new Error(`BOT_ARCHIVED: Bot ${botRow.slug} is archived`), { code: 'BOT_ARCHIVED' });
+      }
+      resolvedOwnerType = 'bot';
+      resolvedOwnerSlug = botRow.slug;
+      resolvedBotId = botRow.bot_id;
+      resolvedGroupId = null;
+    }
+
     const safeDefaultCwd = default_cwd ? this.#resolveAuthorizedCwd(default_cwd, ctx) : null;
     const newId = `thr_${randomUUID().slice(0, 12)}`;
     this.db
       .prepare(`
         INSERT INTO threads
-          (thread_id, title, owner_type, owner_slug, bot_id, owner_conversation_id, default_cwd, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+          (thread_id, title, owner_type, owner_slug, bot_id, group_id, owner_conversation_id, default_cwd, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
       `)
       .run(
         newId,
-        String(title || 'Consultation Thread').slice(0, 160),
-        owner_type,
-        owner_slug,
-        bot_id || null,
+        String(title || (resolvedGroupId ? `Group Chat (${resolvedOwnerSlug})` : 'Consultation Thread')).slice(0, 160),
+        resolvedOwnerType,
+        resolvedOwnerSlug,
+        resolvedBotId,
+        resolvedGroupId,
         ctx.conversationId || null,
         safeDefaultCwd,
         now,
@@ -2114,7 +2773,943 @@ export class AgentPodHub {
   }
 
   async submitTask(params, ctx) {
+    if (params.group_id || params.group_slug) {
+      return await this.#submitGroupStructuredTask(params, ctx);
+    }
     return await this.#executeTaskSubmission(params, ctx);
+  }
+
+  /**
+   * Phase 3: Structured Group Task Orchestration (`independent`, `lead`, `debate`).
+   * - Round 1 ALWAYS uses clean isolated Provider Sessions (`is_ephemeral = 1`) so members never copy prior shared group answers.
+   * - Each member receives ONLY its own owner-gated Bot preamble + shared Group `RULES.md` & `MEMORY.md` (never peer private files!).
+   * - Multi-round progression (`lead` Round 2 synthesis, `debate` Rounds 2..N cross-critique) runs atomically inside `#commitRunTerminalAndParent`.
+   */
+  async #submitGroupStructuredTask(params, ctx) {
+    if (!['user_request', 'scheduled_job', 'local_admin'].includes(ctx.origin)) {
+      throw Object.assign(new Error(`Origin "${ctx.origin}" is not authorized to submit Group tasks`), {
+        code: ctx.origin === 'system_delivery' ? 'FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY' : 'UNAUTHORIZED_ORIGIN',
+      });
+    }
+    const prompt = String(params.prompt || '').trim();
+    if (!prompt) {
+      throw Object.assign(new Error('submitTask requires a non-empty prompt'), { code: 'INVALID_PARAMS' });
+    }
+    const writePolicy = params.write_policy || 'readonly';
+    if (writePolicy !== 'readonly') {
+      throw Object.assign(new Error('Phase 3 enforces write_policy="readonly" across external Group tasks'), {
+        code: 'FORBIDDEN_WRITE_POLICY',
+      });
+    }
+
+    const groupRow = this.groupManager.resolveGroupRow(params.group_id || params.group_slug);
+    if (groupRow.status !== 'ACTIVE') {
+      throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is archived`), { code: 'GROUP_ARCHIVED' });
+    }
+    this.groupManager.assertGroupReadAccess(groupRow, ctx);
+
+    const mode = params.mode || groupRow.default_mode || 'independent';
+    if (mode === 'conversation') {
+      throw Object.assign(new Error('INVALID_PARAMS: Use pod_send for continuous group chat ("conversation") mode'), {
+        code: 'INVALID_PARAMS',
+      });
+    }
+    if (!['independent', 'lead', 'debate'].includes(mode)) {
+      throw Object.assign(new Error(`Invalid Group structured mode: "${mode}" (expected independent, lead, or debate)`), {
+        code: 'INVALID_PARAMS',
+      });
+    }
+
+    const cwd = this.#resolveAuthorizedCwd(params.cwd, ctx);
+    const timeoutMs = Math.min(Math.max(5000, Number(params.timeout_ms) || 240000), 600000);
+    const allMembers = this.groupManager.listGroupMemberRows(groupRow.group_id);
+
+    let selectedMembers;
+    if (Array.isArray(params.members) && params.members.length > 0) {
+      selectedMembers = [];
+      const seen = new Set();
+      for (const rawRef of params.members) {
+        const refStr = String(rawRef || '').trim();
+        const found = refStr.startsWith('bot_')
+          ? allMembers.find((m) => m.bot_id === refStr)
+          : allMembers.find((m) => m.slug.toLowerCase() === (refStr.startsWith('@') ? refStr : `@${refStr}`).toLowerCase());
+        if (!found) {
+          throw Object.assign(
+            new Error(`GROUP_MEMBER_NOT_FOUND: "${refStr}" is not a member of Group ${groupRow.slug}`),
+            { code: 'GROUP_MEMBER_NOT_FOUND' }
+          );
+        }
+        if (found.bot_status !== 'ACTIVE') {
+          throw Object.assign(new Error(`BOT_ARCHIVED: Group member ${found.slug} is archived`), { code: 'BOT_ARCHIVED' });
+        }
+        if (seen.has(found.bot_id)) {
+          throw Object.assign(new Error(`DUPLICATE_TASK_MEMBERS: duplicate member ${found.slug}`), {
+            code: 'DUPLICATE_TASK_MEMBERS',
+          });
+        }
+        seen.add(found.bot_id);
+        selectedMembers.push(found);
+      }
+    } else {
+      selectedMembers = allMembers.filter((m) => m.bot_status === 'ACTIVE' && m.response_policy !== 'passive');
+    }
+
+    if (selectedMembers.length === 0) {
+      throw Object.assign(
+        new Error(`GROUP_NO_ACTIVE_MEMBERS: Group ${groupRow.slug} has no eligible active members`),
+        { code: 'GROUP_NO_ACTIVE_MEMBERS' }
+      );
+    }
+    if (selectedMembers.length > MAX_GROUP_MEMBERS) {
+      throw Object.assign(new Error(`TOO_MANY_MEMBERS: max ${MAX_GROUP_MEMBERS} members per Group task`), {
+        code: 'TOO_MANY_MEMBERS',
+      });
+    }
+
+    let round1Members = selectedMembers;
+    let maxRounds = 1;
+    let leadMember = null;
+    let orchStage = 'round_1';
+    let plannedRunsTotal = selectedMembers.length;
+
+    if (mode === 'lead') {
+      leadMember = groupRow.lead_bot_id
+        ? allMembers.find((m) => m.bot_id === groupRow.lead_bot_id && m.bot_status === 'ACTIVE')
+        : null;
+      if (!leadMember) {
+        throw Object.assign(
+          new Error(`GROUP_LEAD_REQUIRED: Group ${groupRow.slug} requires an ACTIVE lead_bot for mode="lead"`),
+          { code: 'GROUP_LEAD_REQUIRED' }
+        );
+      }
+      const specialists = selectedMembers.filter((m) => m.bot_id !== leadMember.bot_id);
+      if (specialists.length === 0) {
+        round1Members = [leadMember];
+        maxRounds = 1;
+        orchStage = 'lead_synthesis';
+        plannedRunsTotal = 1;
+      } else {
+        round1Members = specialists;
+        maxRounds = 2;
+        orchStage = 'specialists';
+        plannedRunsTotal = specialists.length + 1;
+      }
+    } else if (mode === 'debate') {
+      if (selectedMembers.length < 2) {
+        throw Object.assign(
+          new Error(`GROUP_MIN_MEMBERS_REQUIRED: mode="debate" requires at least 2 active Group members (got ${selectedMembers.length})`),
+          { code: 'GROUP_MIN_MEMBERS_REQUIRED' }
+        );
+      }
+      const rawRounds = params.max_rounds !== undefined ? Number(params.max_rounds) : Number(groupRow.max_rounds || 2);
+      maxRounds = Math.min(Math.max(2, Math.floor(rawRounds)), MAX_DEBATE_ROUNDS);
+      plannedRunsTotal = selectedMembers.length * maxRounds;
+      if (plannedRunsTotal > MAX_GROUP_TOTAL_RUNS) {
+        throw Object.assign(
+          new Error(`GROUP_BUDGET_EXCEEDED: debate plan (${selectedMembers.length} members x ${maxRounds} rounds = ${plannedRunsTotal}) exceeds hard cap ${MAX_GROUP_TOTAL_RUNS}`),
+          { code: 'GROUP_BUDGET_EXCEEDED' }
+        );
+      }
+    }
+
+    // Resolve all participating Bots (including lead if lead mode) BEFORE DB lock to validate access & providers!
+    const botsToCheck = mode === 'lead' && leadMember && !round1Members.some((m) => m.bot_id === leadMember.bot_id)
+      ? [...round1Members, leadMember]
+      : round1Members;
+    const resolvedByBotId = new Map();
+    for (const m of botsToCheck) {
+      const bot = this.#resolveMemberBotForExecution(m.bot_id, ctx, null);
+      const adapter = this.adapters.get(bot.provider);
+      if (!adapter || !adapter.getCapabilities()?.available) {
+        throw Object.assign(
+          new Error(`PROVIDER_UNAVAILABLE: provider "${bot.provider}" is unavailable for ${bot.slug}`),
+          { code: 'PROVIDER_UNAVAILABLE' }
+        );
+      }
+      const groupCtxBlock = buildGroupSharedContextBlock({
+        group: groupRow,
+        members: allMembers,
+        dataPaths: this.paths,
+        mode,
+        memberRole: m.role,
+      });
+      resolvedByBotId.set(m.bot_id, {
+        member: m,
+        bot: { ...bot, soul: combineBotAndGroupPreamble(bot.soul, groupCtxBlock) },
+        adapter,
+      });
+    }
+
+    const requestHash = sha256Hex(
+      canonicalJson({
+        kind: 'group_submit',
+        group_id: groupRow.group_id,
+        mode,
+        members: selectedMembers.map((m) => m.bot_id),
+        max_rounds: maxRounds,
+        prompt,
+        cwd,
+        thread_id: params.thread_id || null,
+        write_policy: writePolicy,
+        timeout_ms: timeoutMs,
+      })
+    );
+    const idemKey = params.idempotency_key ? String(params.idempotency_key) : null;
+    const idemScope = idemKey ? (ctx.conversationId || ctx.origin) : null;
+
+    if (idemKey) {
+      const existing = this.db
+        .prepare('SELECT * FROM tasks WHERE idempotency_scope = ? AND idempotency_key = ?')
+        .get(idemScope, idemKey);
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw Object.assign(
+            new Error(`IDEMPOTENCY_CONFLICT: key "${idemKey}" already used with a different request payload`),
+            { code: 'IDEMPOTENCY_CONFLICT' }
+          );
+        }
+        return {
+          deduplicated: true,
+          ...this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
+            includeUiReadToken: ctx.authenticatedByHook,
+          }),
+        };
+      }
+    }
+
+    const now = Date.now();
+    const taskId = `tsk_${randomUUID().slice(0, 12)}`;
+    const launchSpecs = [];
+    let thread;
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const activeCountRow = this.db
+        .prepare("SELECT COUNT(*) as count FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
+        .get();
+      if ((activeCountRow?.count || 0) + round1Members.length > MAX_CONCURRENT_ACTIVE_RUNS) {
+        throw Object.assign(
+          new Error(`CONCURRENCY_LIMIT_EXCEEDED: active runs limit (${MAX_CONCURRENT_ACTIVE_RUNS}) reached`),
+          { code: 'CONCURRENCY_LIMIT_EXCEEDED' }
+        );
+      }
+
+      if (params.thread_id) {
+        thread = this.createOrGetThread({ thread_id: params.thread_id }, ctx);
+        if (thread.group_id !== groupRow.group_id) {
+          throw Object.assign(
+            new Error(`THREAD_GROUP_MISMATCH: Thread ${thread.thread_id} does not belong to Group ${groupRow.slug}`),
+            { code: 'THREAD_GROUP_MISMATCH' }
+          );
+        }
+      } else {
+        thread = this.createOrGetThread(
+          {
+            title: params.title || `[${groupRow.slug} ${mode}] ${prompt.slice(0, 64)}`,
+            group_id: groupRow.group_id,
+            default_cwd: cwd,
+          },
+          ctx
+        );
+      }
+
+      // Re-verify Bot ACTIVE status and session_generation inside BEGIN IMMEDIATE
+      for (const m of round1Members) {
+        const entry = resolvedByBotId.get(m.bot_id);
+        const freshBot = this.db
+          .prepare('SELECT status, session_generation FROM bots WHERE bot_id = ?')
+          .get(entry.bot.bot_id);
+        if (!freshBot || freshBot.status !== 'ACTIVE') {
+          throw Object.assign(new Error(`BOT_ARCHIVED: Bot "${entry.bot.slug}" is no longer ACTIVE`), {
+            code: 'BOT_ARCHIVED',
+          });
+        }
+        if (Number(freshBot.session_generation) !== Number(entry.bot.session_generation)) {
+          throw Object.assign(
+            new Error(`BOT_CONFIG_CHANGED: Bot "${entry.bot.slug}" configuration changed concurrently; retry submission`),
+            { code: 'BOT_CONFIG_CHANGED' }
+          );
+        }
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO tasks
+            (task_id, thread_id, mode, origin, caller_conversation_id, parent_task_id, root_task_id, hop_depth, bot_id, group_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, NULL, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)
+        `)
+        .run(
+          taskId,
+          thread.thread_id,
+          mode,
+          ctx.origin,
+          ctx.conversationId,
+          taskId,
+          groupRow.group_id,
+          idemScope,
+          idemKey,
+          requestHash,
+          prompt,
+          cwd,
+          writePolicy,
+          now,
+          now
+        );
+
+      this.db
+        .prepare(`
+          INSERT INTO thread_messages (message_id, thread_id, task_id, role, author_slug, content, is_trusted_result, created_at)
+          VALUES (?, ?, ?, 'user', 'owner', ?, 1, ?)
+        `)
+        .run(`msg_u_${taskId}`, thread.thread_id, taskId, prompt, now);
+
+      const round1Prompt = mode === 'debate'
+        ? `[GROUP STRUCTURED DEBATE — ROUND 1 OF ${maxRounds} (INDEPENDENT OPENING POSITION)]\nProvide your independent position on the question below without assuming peer consensus.\n\n${prompt}`
+        : mode === 'lead' && orchStage === 'specialists'
+          ? `[GROUP LEAD WORKFLOW — ROUND 1 SPECIALIST INPUT]\nProvide your domain-specific analysis for the Group Lead (${leadMember.slug}) to synthesize.\n\n${prompt}`
+          : `[GROUP INDEPENDENT CONSULTATION — ROUND 1 (ISOLATED)]\nProvide your independent analysis on the question below.\n\n${prompt}`;
+
+      for (const m of round1Members) {
+        const entry = resolvedByBotId.get(m.bot_id);
+        const runId = `run_${randomUUID().slice(0, 12)}`;
+        const attemptId = `att_${randomUUID().slice(0, 12)}`;
+        const runDir = join(this.paths.runsDir, runId);
+        mkdirSync(runDir, { recursive: true, mode: 0o700 });
+        const metaPath = join(runDir, `${attemptId}.meta.json`);
+        const eventsPath = join(runDir, `${attemptId}.events.jsonl`);
+        const receiptPath = join(runDir, `${attemptId}.receipt.json`);
+
+        this.db
+          .prepare(`
+            INSERT INTO task_runs
+              (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, 1, 'SPAWNING', 'spawning', NULL, NULL, ?, ?, ?, ?)
+          `)
+          .run(
+            runId,
+            taskId,
+            entry.bot.bot_id,
+            entry.bot.session_generation,
+            entry.bot.slug,
+            entry.bot.provider,
+            attemptId,
+            metaPath,
+            eventsPath,
+            receiptPath,
+            now
+          );
+
+        launchSpecs.push({
+          taskId,
+          threadId: thread.thread_id,
+          prompt: round1Prompt,
+          cwd,
+          writePolicy,
+          ephemeral: true,
+          timeoutMs,
+          rec: {
+            runId, attemptId, runDir, metaPath, eventsPath, receiptPath,
+            bot: entry.bot, adapter: entry.adapter, resumeSessionId: null, turnKey: null, lockKey: null,
+          },
+        });
+      }
+
+      const orchStateObj = {
+        stage: orchStage,
+        lead_bot_id: leadMember?.bot_id || null,
+        member_bot_ids: selectedMembers.map((m) => m.bot_id),
+        base_prompt: prompt,
+        timeout_ms: timeoutMs,
+        write_policy: writePolicy,
+        cwd,
+        caller_role: ctx.callerRole,
+        caller_conversation_id: ctx.conversationId || null,
+        origin: ctx.origin,
+      };
+      this.db
+        .prepare(`
+          INSERT INTO group_orchestration_state
+            (task_id, group_id, orchestration_kind, current_round, max_rounds, max_auto_turns, auto_turns_used, total_runs_budget, runs_launched, phase, state_json, updated_at)
+          VALUES (?, ?, ?, 1, ?, 0, 0, ?, ?, 'running', ?, ?)
+        `)
+        .run(
+          taskId,
+          groupRow.group_id,
+          mode,
+          maxRounds,
+          MAX_GROUP_TOTAL_RUNS,
+          round1Members.length,
+          JSON.stringify(orchStateObj),
+          now
+        );
+
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      if (idemKey && String(err?.message || '').includes('UNIQUE')) {
+        const existing = this.db
+          .prepare('SELECT task_id, request_hash FROM tasks WHERE idempotency_scope = ? AND idempotency_key = ?')
+          .get(idemScope, idemKey);
+        if (existing) {
+          if (existing.request_hash !== requestHash) {
+            throw Object.assign(
+              new Error(`IDEMPOTENCY_CONFLICT: key "${idemKey}" already used with a different request payload`),
+              { code: 'IDEMPOTENCY_CONFLICT' }
+            );
+          }
+          return {
+            deduplicated: true,
+            ...this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
+              includeUiReadToken: ctx.authenticatedByHook,
+            }),
+          };
+        }
+      }
+      throw err;
+    }
+
+    for (const spec of launchSpecs) {
+      this.#launchSupervisorForRun(spec);
+    }
+
+    const waitSec = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
+    if (waitSec > 0) {
+      await this.waitForTask(taskId, waitSec * 1000);
+    }
+
+    return {
+      deduplicated: false,
+      ...this.getTaskSnapshot({ task_id: taskId }, ctx, {
+        includeUiReadToken: ctx.authenticatedByHook,
+      }),
+    };
+  }
+
+  /**
+   * Phase 3: Continuous Group / Thread Chat (`pod_send`) with Mention/Lead/Broadcast/Passive routing
+   * and bounded Bot-to-Bot `@mention` auto-relay (`max_auto_turns` hard circuit breaker).
+   */
+  async sendGroupMessage(params, ctx) {
+    if (ctx.origin === 'system_delivery') {
+      throw Object.assign(new Error('FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY'), {
+        code: 'FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY',
+      });
+    }
+    if (!['user_request', 'local_admin'].includes(ctx.origin)) {
+      throw Object.assign(new Error(`Origin "${ctx.origin}" cannot invoke pod_send`), {
+        code: 'UNAUTHORIZED_ORIGIN',
+      });
+    }
+
+    const message = String(params.message || '').trim();
+    if (!message) {
+      throw Object.assign(new Error('pod_send requires a non-empty message'), { code: 'INVALID_PARAMS' });
+    }
+
+    let existingThread = null;
+    if (params.thread_id) {
+      existingThread = this.createOrGetThread({ thread_id: params.thread_id }, ctx);
+    }
+
+    let groupRow = null;
+    if (params.group_id || params.group_slug) {
+      groupRow = this.groupManager.resolveGroupRow(params.group_id || params.group_slug);
+      if (existingThread && existingThread.group_id !== groupRow.group_id) {
+        throw Object.assign(
+          new Error(`THREAD_GROUP_MISMATCH: Thread ${existingThread.thread_id} does not belong to Group ${groupRow.slug}`),
+          { code: 'THREAD_GROUP_MISMATCH' }
+        );
+      }
+    } else if (existingThread?.group_id) {
+      groupRow = this.groupManager.resolveGroupRow(existingThread.group_id);
+    } else if (existingThread?.owner_type === 'bot' && existingThread.bot_id) {
+      // Single-Bot continuous chat shortcut via `pod_send(thread_id=...)`
+      return await this.#executeTaskSubmission(
+        {
+          prompt: message,
+          thread_id: existingThread.thread_id,
+          mode: 'single',
+          members: [existingThread.bot_id],
+          cwd: params.cwd || existingThread.default_cwd,
+          write_policy: 'readonly',
+          idempotency_key: params.idempotency_key,
+          wait_seconds: params.wait_seconds ?? 45,
+          timeout_ms: params.timeout_ms,
+        },
+        ctx
+      );
+    } else {
+      throw Object.assign(
+        new Error('pod_send requires group_id/group_slug or a Group/Bot thread_id'),
+        { code: 'INVALID_PARAMS' }
+      );
+    }
+
+    if (groupRow.status !== 'ACTIVE') {
+      throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is archived`), { code: 'GROUP_ARCHIVED' });
+    }
+    this.groupManager.assertGroupReadAccess(groupRow, ctx);
+
+    const replyToMessageId = params.reply_to_message_id ? String(params.reply_to_message_id).trim() : null;
+    let replyTargetRow = null;
+    if (replyToMessageId) {
+      if (!existingThread) {
+        throw Object.assign(new Error('reply_to_message_id requires thread_id'), { code: 'INVALID_PARAMS' });
+      }
+      replyTargetRow = this.db
+        .prepare('SELECT message_id, author_slug, content FROM thread_messages WHERE message_id = ? AND thread_id = ?')
+        .get(replyToMessageId, existingThread.thread_id);
+      if (!replyTargetRow) {
+        throw Object.assign(
+          new Error(`MESSAGE_NOT_FOUND: message ${replyToMessageId} not found in thread ${existingThread.thread_id}`),
+          { code: 'MESSAGE_NOT_FOUND' }
+        );
+      }
+    }
+
+    const routingOverride = params.routing_override ? String(params.routing_override) : null;
+    if (routingOverride && !['mention', 'lead', 'broadcast', 'passive'].includes(routingOverride)) {
+      throw Object.assign(new Error(`Invalid routing_override: ${routingOverride}`), { code: 'INVALID_PARAMS' });
+    }
+    const effectivePolicy = routingOverride || groupRow.routing_policy || 'mention';
+    const effectiveMaxAutoTurns = params.max_auto_turns !== undefined
+      ? Math.min(Math.max(0, Math.floor(Number(params.max_auto_turns))), MAX_AUTO_TURNS_CEILING)
+      : Number(groupRow.max_auto_turns ?? 3);
+    const timeoutMs = Math.min(Math.max(5000, Number(params.timeout_ms) || 240000), 600000);
+
+    const allMembers = this.groupManager.listGroupMemberRows(groupRow.group_id);
+    const memberByLowerSlug = new Map(allMembers.map((m) => [m.slug.toLowerCase(), m]));
+    const parsedMentions = extractMentions(message);
+
+    const matchedTargets = [];
+    const seenTargetIds = new Set();
+    const unmatchedMentions = [];
+    let routingApplied = effectivePolicy;
+
+    if (parsedMentions.hasAll) {
+      routingApplied = 'explicit_all';
+      for (const m of allMembers) {
+        if (m.bot_status === 'ACTIVE' && m.response_policy !== 'passive' && !seenTargetIds.has(m.bot_id)) {
+          seenTargetIds.add(m.bot_id);
+          matchedTargets.push(m);
+        }
+      }
+    } else if (parsedMentions.mentions.length > 0) {
+      for (const mSlug of parsedMentions.mentions) {
+        const found = memberByLowerSlug.get(mSlug);
+        if (!found) {
+          unmatchedMentions.push(mSlug);
+          continue;
+        }
+        if (found.bot_status !== 'ACTIVE') {
+          throw Object.assign(
+            new Error(`BOT_ARCHIVED: explicitly mentioned Group member ${found.slug} is archived`),
+            { code: 'BOT_ARCHIVED' }
+          );
+        }
+        if (!seenTargetIds.has(found.bot_id)) {
+          seenTargetIds.add(found.bot_id);
+          matchedTargets.push(found);
+        }
+      }
+      if (matchedTargets.length > 0) {
+        routingApplied = 'explicit_mention';
+      }
+    }
+
+    if (matchedTargets.length === 0 && !parsedMentions.hasAll) {
+      if (effectivePolicy === 'lead') {
+        const leadRow = groupRow.lead_bot_id
+          ? allMembers.find((m) => m.bot_id === groupRow.lead_bot_id && m.bot_status === 'ACTIVE')
+          : null;
+        if (!leadRow) {
+          throw Object.assign(
+            new Error(`GROUP_LEAD_REQUIRED: Group ${groupRow.slug} routing_policy="lead" requires an ACTIVE lead_bot`),
+            { code: 'GROUP_LEAD_REQUIRED' }
+          );
+        }
+        matchedTargets.push(leadRow);
+        routingApplied = 'lead';
+      } else if (effectivePolicy === 'broadcast') {
+        for (const m of allMembers) {
+          if (m.bot_status === 'ACTIVE' && m.response_policy !== 'passive') {
+            matchedTargets.push(m);
+          }
+        }
+        routingApplied = 'broadcast';
+      } else {
+        routingApplied = `${effectivePolicy}_no_dispatch`;
+      }
+    }
+
+    let cwd = '';
+    if (matchedTargets.length > 0 || params.cwd || existingThread?.default_cwd) {
+      cwd = this.#resolveAuthorizedCwd(params.cwd || existingThread?.default_cwd, ctx);
+    }
+
+    const resolvedTargets = [];
+    for (const m of matchedTargets) {
+      const bot = this.#resolveMemberBotForExecution(m.bot_id, ctx, null);
+      const adapter = this.adapters.get(bot.provider);
+      if (!adapter || !adapter.getCapabilities()?.available) {
+        throw Object.assign(
+          new Error(`PROVIDER_UNAVAILABLE: provider "${bot.provider}" is unavailable for ${bot.slug}`),
+          { code: 'PROVIDER_UNAVAILABLE' }
+        );
+      }
+      const groupCtxBlock = buildGroupSharedContextBlock({
+        group: groupRow,
+        members: allMembers,
+        dataPaths: this.paths,
+        mode: 'conversation',
+        memberRole: m.role,
+      });
+      resolvedTargets.push({
+        member: m,
+        bot: { ...bot, soul: combineBotAndGroupPreamble(bot.soul, groupCtxBlock) },
+        adapter,
+      });
+    }
+
+    const requestHash = sha256Hex(
+      canonicalJson({
+        kind: 'group_send',
+        group_id: groupRow.group_id,
+        thread_id: existingThread?.thread_id || null,
+        message,
+        reply_to_message_id: replyToMessageId,
+        routing_override: routingOverride,
+        max_auto_turns: effectiveMaxAutoTurns,
+        targets: matchedTargets.map((m) => m.bot_id),
+        cwd,
+      })
+    );
+    const idemKey = params.idempotency_key ? `podsend:${String(params.idempotency_key)}` : null;
+    const idemScope = idemKey ? (ctx.conversationId || ctx.origin) : null;
+
+    if (idemKey) {
+      const existing = this.db
+        .prepare('SELECT * FROM tasks WHERE idempotency_scope = ? AND idempotency_key = ?')
+        .get(idemScope, idemKey);
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw Object.assign(
+            new Error(`IDEMPOTENCY_CONFLICT: key "${params.idempotency_key}" already used with a different message payload`),
+            { code: 'IDEMPOTENCY_CONFLICT' }
+          );
+        }
+        const snap = this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
+          includeUiReadToken: ctx.authenticatedByHook,
+        });
+        const msgRow = this.db
+          .prepare("SELECT message_id FROM thread_messages WHERE task_id = ? AND role = 'user' LIMIT 1")
+          .get(existing.task_id);
+        return {
+          deduplicated: true,
+          dispatched: (snap.runs?.length || 0) > 0,
+          message_id: msgRow?.message_id || null,
+          routing_applied: routingApplied,
+          unmatched_mentions: unmatchedMentions,
+          ...snap,
+          status: (snap.runs?.length || 0) === 0 ? 'RECORDED_NO_DISPATCH' : snap.status,
+        };
+      }
+    }
+
+    const now = Date.now();
+    const taskId = `tsk_${randomUUID().slice(0, 12)}`;
+    const userMessageId = `msg_u_${taskId}`;
+    const launchSpecs = [];
+    const newlyReservedTurnKeys = [];
+    const newlyReservedLockKeys = [];
+    let thread = existingThread;
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (!thread) {
+        thread = this.createOrGetThread(
+          {
+            title: params.title || `[${groupRow.slug}] ${message.slice(0, 64)}`,
+            group_id: groupRow.group_id,
+            default_cwd: cwd || null,
+          },
+          ctx
+        );
+      }
+
+      if (resolvedTargets.length === 0) {
+        this.db
+          .prepare(`
+            INSERT INTO tasks
+              (task_id, thread_id, mode, origin, caller_conversation_id, parent_task_id, root_task_id, hop_depth, bot_id, group_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, created_at, updated_at, finished_at)
+            VALUES (?, ?, 'conversation', ?, ?, NULL, ?, 0, NULL, ?, ?, ?, ?, ?, ?, 'readonly', 'SUCCEEDED', ?, ?, ?)
+          `)
+          .run(
+            taskId, thread.thread_id, ctx.origin, ctx.conversationId, taskId,
+            groupRow.group_id, idemScope, idemKey, requestHash, message, cwd, now, now, now
+          );
+        this.db
+          .prepare(`
+            INSERT INTO thread_messages
+              (message_id, thread_id, task_id, role, author_slug, content, reply_to_message_id, mentions_json, is_trusted_result, created_at)
+            VALUES (?, ?, ?, 'user', 'owner', ?, ?, ?, 1, ?)
+          `)
+          .run(userMessageId, thread.thread_id, taskId, message, replyToMessageId, JSON.stringify(parsedMentions.mentions), now);
+        this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, thread.thread_id);
+        this.db.exec('COMMIT;');
+
+        return {
+          deduplicated: false,
+          dispatched: false,
+          status: 'RECORDED_NO_DISPATCH',
+          task_id: taskId,
+          thread_id: thread.thread_id,
+          group_id: groupRow.group_id,
+          message_id: userMessageId,
+          routing_applied: routingApplied,
+          unmatched_mentions: unmatchedMentions,
+          runs: [],
+        };
+      }
+
+      const activeCountRow = this.db
+        .prepare("SELECT COUNT(*) as count FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
+        .get();
+      if ((activeCountRow?.count || 0) + resolvedTargets.length > MAX_CONCURRENT_ACTIVE_RUNS) {
+        throw Object.assign(
+          new Error(`CONCURRENCY_LIMIT_EXCEEDED: active runs limit (${MAX_CONCURRENT_ACTIVE_RUNS}) reached`),
+          { code: 'CONCURRENCY_LIMIT_EXCEEDED' }
+        );
+      }
+
+      const preparedRuns = [];
+      const txTurnKeys = new Set();
+      const txLockKeys = new Set();
+
+      for (const entry of resolvedTargets) {
+        const freshBot = this.db
+          .prepare('SELECT status, session_generation FROM bots WHERE bot_id = ?')
+          .get(entry.bot.bot_id);
+        if (!freshBot || freshBot.status !== 'ACTIVE') {
+          throw Object.assign(new Error(`BOT_ARCHIVED: Bot "${entry.bot.slug}" is no longer ACTIVE`), {
+            code: 'BOT_ARCHIVED',
+          });
+        }
+        if (Number(freshBot.session_generation) !== Number(entry.bot.session_generation)) {
+          throw Object.assign(
+            new Error(`BOT_CONFIG_CHANGED: Bot "${entry.bot.slug}" configuration changed concurrently; retry send`),
+            { code: 'BOT_CONFIG_CHANGED' }
+          );
+        }
+
+        const turnKey = `${thread.thread_id}::${entry.bot.member_key}`;
+        const activeTurnInDb = this.db
+          .prepare(`
+            SELECT 1 FROM task_runs tr
+            JOIN tasks t ON t.task_id = tr.task_id
+            WHERE t.thread_id = ? AND COALESCE(tr.bot_id, LOWER(tr.bot_slug)) = ? AND t.mode IN ('single', 'conversation')
+              AND tr.status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')
+            LIMIT 1
+          `)
+          .get(thread.thread_id, entry.bot.member_key);
+        if (this.activeThreadBotTurns.has(turnKey) || txTurnKeys.has(turnKey) || activeTurnInDb) {
+          throw Object.assign(
+            new Error(`PROVIDER_SESSION_BUSY: (${thread.thread_id}, ${entry.bot.slug}) already has an in-flight stateful turn`),
+            { code: 'PROVIDER_SESSION_BUSY' }
+          );
+        }
+
+        let resumeSessionId = null;
+        let lockKey = null;
+        const activeBinding = this.db
+          .prepare("SELECT provider_session_id FROM provider_sessions WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
+          .get(thread.thread_id, entry.bot.member_key);
+        if (activeBinding) {
+          resumeSessionId = activeBinding.provider_session_id;
+          lockKey = `${entry.bot.provider}:${resumeSessionId}`;
+          const dbBusy = this.db
+            .prepare("SELECT 1 FROM task_runs WHERE provider = ? AND provider_session_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
+            .get(entry.bot.provider, resumeSessionId);
+          if (this.activeProviderSessions.has(lockKey) || txLockKeys.has(lockKey) || dbBusy) {
+            throw Object.assign(
+              new Error(`PROVIDER_SESSION_BUSY: session ${resumeSessionId} for ${entry.bot.slug} already has an active turn`),
+              { code: 'PROVIDER_SESSION_BUSY' }
+            );
+          }
+        }
+        txTurnKeys.add(turnKey);
+        if (lockKey) txLockKeys.add(lockKey);
+        preparedRuns.push({
+          ...entry,
+          turnKey,
+          lockKey,
+          resumeSessionId,
+          lockedSessionGeneration: Number(freshBot.session_generation),
+        });
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO tasks
+            (task_id, thread_id, mode, origin, caller_conversation_id, parent_task_id, root_task_id, hop_depth, bot_id, group_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, created_at, updated_at)
+          VALUES (?, ?, 'conversation', ?, ?, NULL, ?, 0, NULL, ?, ?, ?, ?, ?, ?, 'readonly', 'RUNNING', ?, ?)
+        `)
+        .run(
+          taskId, thread.thread_id, ctx.origin, ctx.conversationId, taskId,
+          groupRow.group_id, idemScope, idemKey, requestHash, message, cwd, now, now
+        );
+
+      this.db
+        .prepare(`
+          INSERT INTO thread_messages
+            (message_id, thread_id, task_id, role, author_slug, content, reply_to_message_id, mentions_json, is_trusted_result, created_at)
+          VALUES (?, ?, ?, 'user', 'owner', ?, ?, ?, 1, ?)
+        `)
+        .run(userMessageId, thread.thread_id, taskId, message, replyToMessageId, JSON.stringify(parsedMentions.mentions), now);
+
+      const replySnippet = replyTargetRow
+        ? `[IN REPLY TO ${replyTargetRow.message_id} BY ${replyTargetRow.author_slug}]\n${truncateUtf8ByBytes(replyTargetRow.content || '', 1500).text}`
+        : '';
+
+      for (const item of preparedRuns) {
+        const threadDigest = this.#buildIncrementalThreadDigest(thread.thread_id, item.bot.bot_id, item.bot.slug);
+        const turnPrompt = [
+          threadDigest,
+          replySnippet,
+          `[GROUP CHAT MESSAGE IN ${groupRow.slug} | routing=${routingApplied}]`,
+          message,
+        ].filter(Boolean).join('\n\n');
+
+        const runId = `run_${randomUUID().slice(0, 12)}`;
+        const attemptId = `att_${randomUUID().slice(0, 12)}`;
+        const runDir = join(this.paths.runsDir, runId);
+        mkdirSync(runDir, { recursive: true, mode: 0o700 });
+        const metaPath = join(runDir, `${attemptId}.meta.json`);
+        const eventsPath = join(runDir, `${attemptId}.events.jsonl`);
+        const receiptPath = join(runDir, `${attemptId}.receipt.json`);
+
+        this.db
+          .prepare(`
+            INSERT INTO task_runs
+              (run_id, task_id, round_num, bot_id, bot_session_generation, bot_slug, provider, attempt_id, is_ephemeral, status, stage, resumed_from_session_id, provider_session_id, meta_path, events_path, receipt_path, updated_at)
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?, 0, 'SPAWNING', 'spawning', ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            runId, taskId, item.bot.bot_id, item.lockedSessionGeneration, item.bot.slug, item.bot.provider,
+            attemptId, item.resumeSessionId, item.resumeSessionId, metaPath, eventsPath, receiptPath, now
+          );
+
+        this.activeThreadBotTurns.set(item.turnKey, runId);
+        newlyReservedTurnKeys.push({ key: item.turnKey, runId });
+        if (item.lockKey) {
+          this.activeProviderSessions.set(item.lockKey, runId);
+          newlyReservedLockKeys.push({ key: item.lockKey, runId });
+        }
+
+        launchSpecs.push({
+          taskId,
+          threadId: thread.thread_id,
+          prompt: turnPrompt,
+          cwd,
+          writePolicy: 'readonly',
+          ephemeral: false,
+          timeoutMs,
+          rec: {
+            runId, attemptId, runDir, metaPath, eventsPath, receiptPath,
+            bot: item.bot, adapter: item.adapter,
+            resumeSessionId: item.resumeSessionId, turnKey: item.turnKey, lockKey: item.lockKey,
+          },
+        });
+      }
+
+      const orchStateObj = {
+        routing_applied: routingApplied,
+        original_message: message,
+        group_rules_generation: Number(groupRow.rules_generation || 1),
+        timeout_ms: timeoutMs,
+        write_policy: 'readonly',
+        cwd,
+        caller_role: ctx.callerRole,
+        caller_conversation_id: ctx.conversationId || null,
+        origin: ctx.origin,
+      };
+      this.db
+        .prepare(`
+          INSERT INTO group_orchestration_state
+            (task_id, group_id, orchestration_kind, current_round, max_rounds, max_auto_turns, auto_turns_used, total_runs_budget, runs_launched, phase, state_json, updated_at)
+          VALUES (?, ?, 'conversation', 1, ?, ?, 0, ?, ?, 'running', ?, ?)
+        `)
+        .run(
+          taskId,
+          groupRow.group_id,
+          effectiveMaxAutoTurns + 1,
+          effectiveMaxAutoTurns,
+          MAX_GROUP_TOTAL_RUNS,
+          preparedRuns.length,
+          JSON.stringify(orchStateObj),
+          now
+        );
+
+      this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, thread.thread_id);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK;'); } catch {}
+      for (const tk of newlyReservedTurnKeys) {
+        if (this.activeThreadBotTurns.get(tk.key) === tk.runId) this.activeThreadBotTurns.delete(tk.key);
+      }
+      for (const lk of newlyReservedLockKeys) {
+        if (this.activeProviderSessions.get(lk.key) === lk.runId) this.activeProviderSessions.delete(lk.key);
+      }
+      if (idemKey && String(err?.message || '').includes('UNIQUE')) {
+        const existing = this.db
+          .prepare('SELECT task_id, request_hash FROM tasks WHERE idempotency_scope = ? AND idempotency_key = ?')
+          .get(idemScope, idemKey);
+        if (existing) {
+          if (existing.request_hash !== requestHash) {
+            throw Object.assign(
+              new Error(`IDEMPOTENCY_CONFLICT: key "${params.idempotency_key}" already used with a different message payload`),
+              { code: 'IDEMPOTENCY_CONFLICT' }
+            );
+          }
+          const snap = this.getTaskSnapshot({ task_id: existing.task_id }, ctx, {
+            includeUiReadToken: ctx.authenticatedByHook,
+          });
+          const msgRow = this.db
+            .prepare("SELECT message_id FROM thread_messages WHERE task_id = ? AND role = 'user' LIMIT 1")
+            .get(existing.task_id);
+          return {
+            deduplicated: true,
+            dispatched: (snap.runs?.length || 0) > 0,
+            message_id: msgRow?.message_id || null,
+            routing_applied: routingApplied,
+            unmatched_mentions: unmatchedMentions,
+            ...snap,
+            status: (snap.runs?.length || 0) === 0 ? 'RECORDED_NO_DISPATCH' : snap.status,
+          };
+        }
+      }
+      throw err;
+    }
+
+    for (const spec of launchSpecs) {
+      this.#launchSupervisorForRun(spec);
+    }
+
+    const waitSec = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
+    if (waitSec > 0) {
+      await this.waitForTask(taskId, waitSec * 1000);
+    }
+
+    return {
+      deduplicated: false,
+      dispatched: true,
+      message_id: userMessageId,
+      routing_applied: routingApplied,
+      unmatched_mentions: unmatchedMentions,
+      ...this.getTaskSnapshot({ task_id: taskId }, ctx, {
+        includeUiReadToken: ctx.authenticatedByHook,
+      }),
+    };
   }
 
   async #executeTaskSubmission(params, ctx, internalMeta = {}) {
@@ -2395,12 +3990,12 @@ export class AgentPodHub {
             now
           );
         if (item.turnKey) {
-          this.activeThreadBotTurns.add(item.turnKey);
-          newlyReservedTurnKeys.push(item.turnKey);
+          this.activeThreadBotTurns.set(item.turnKey, runId);
+          newlyReservedTurnKeys.push({ key: item.turnKey, runId });
         }
         if (item.lockKey) {
-          this.activeProviderSessions.add(item.lockKey);
-          newlyReservedLockKeys.push(item.lockKey);
+          this.activeProviderSessions.set(item.lockKey, runId);
+          newlyReservedLockKeys.push({ key: item.lockKey, runId });
         }
         runRecords.push(rec);
       }
@@ -2408,8 +4003,12 @@ export class AgentPodHub {
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}
-      for (const tk of newlyReservedTurnKeys) this.activeThreadBotTurns.delete(tk);
-      for (const lk of newlyReservedLockKeys) this.activeProviderSessions.delete(lk);
+      for (const tk of newlyReservedTurnKeys) {
+        if (this.activeThreadBotTurns.get(tk.key) === tk.runId) this.activeThreadBotTurns.delete(tk.key);
+      }
+      for (const lk of newlyReservedLockKeys) {
+        if (this.activeProviderSessions.get(lk.key) === lk.runId) this.activeProviderSessions.delete(lk.key);
+      }
 
       if (idemKey && String(err?.message || '').includes('UNIQUE')) {
         const existing = this.db
@@ -2453,8 +4052,12 @@ export class AgentPodHub {
   #releaseRunLocks({ runId, lockKey, turnKey, runTmpDir }) {
     this.activeSupervisors.delete(runId);
     this.eventCursors.delete(runId);
-    if (lockKey) this.activeProviderSessions.delete(lockKey);
-    if (turnKey) this.activeThreadBotTurns.delete(turnKey);
+    if (lockKey && this.activeProviderSessions.get(lockKey) === runId) {
+      this.activeProviderSessions.delete(lockKey);
+    }
+    if (turnKey && this.activeThreadBotTurns.get(turnKey) === runId) {
+      this.activeThreadBotTurns.delete(turnKey);
+    }
     if (runTmpDir) {
       try { rmSync(runTmpDir, { recursive: true, force: true }); } catch {}
     }
@@ -2509,7 +4112,7 @@ export class AgentPodHub {
       try { this.db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
-    if (releaseTurnKeyOnCommit) {
+    if (releaseTurnKeyOnCommit && this.activeThreadBotTurns.get(releaseTurnKeyOnCommit) === runId) {
       this.activeThreadBotTurns.delete(releaseTurnKeyOnCommit);
     }
     this.#notifyWaitersIfTerminal(taskId, parentStatus);
@@ -2868,6 +4471,9 @@ export class AgentPodHub {
             .run(now, now, r.run_id, r.attempt_id);
         }
       }
+      this.db
+        .prepare("UPDATE group_orchestration_state SET phase = 'cancelled', updated_at = ? WHERE task_id = ? AND phase = 'running'")
+        .run(now, targetTask.task_id);
       parentStatus = this.#recomputeParentTaskStatusInTx(targetTask.task_id, now);
       this.db.exec('COMMIT;');
     } catch (err) {
@@ -2925,9 +4531,34 @@ export class AgentPodHub {
       };
     });
 
+    const orchRow = this.db
+      .prepare('SELECT * FROM group_orchestration_state WHERE task_id = ?')
+      .get(task.task_id);
+    let orchestration = null;
+    if (orchRow) {
+      let st = {};
+      try { st = JSON.parse(orchRow.state_json || '{}'); } catch {}
+      orchestration = {
+        group_id: orchRow.group_id,
+        orchestration_kind: orchRow.orchestration_kind,
+        current_round: Number(orchRow.current_round),
+        max_rounds: Number(orchRow.max_rounds),
+        auto_turns_used: Number(orchRow.auto_turns_used),
+        max_auto_turns: Number(orchRow.max_auto_turns),
+        runs_launched: Number(orchRow.runs_launched),
+        total_runs_budget: Number(orchRow.total_runs_budget),
+        phase: orchRow.phase,
+        stop_reason: st.stop_reason || null,
+        ignored_bot_all_mention: Boolean(st.ignored_bot_all_mention),
+        ignored_bot_passive_mention: Boolean(st.ignored_bot_passive_mention),
+        relay_truncated_by_cap: Boolean(st.relay_truncated_by_cap),
+      };
+    }
+
     const out = {
       task_id: task.task_id,
       thread_id: task.thread_id,
+      group_id: task.group_id || null,
       mode: task.mode,
       origin: task.origin,
       cwd: task.cwd,
@@ -2936,6 +4567,7 @@ export class AgentPodHub {
       created_at: task.created_at,
       updated_at: task.updated_at,
       finished_at: task.finished_at,
+      ...(orchestration ? { orchestration } : {}),
       runs,
     };
 
@@ -3049,6 +4681,7 @@ export class AgentPodHub {
     }
 
     const { bots } = this.botManager.listBots({ include_archived: false }, ctx);
+    const { groups } = this.groupManager.listGroups({ include_archived: false }, ctx);
     const { items: pinnedItems } = this.botManager.listPinnedItems({ status: 'OPEN', limit: 30 }, ctx);
 
     const out = {
@@ -3056,6 +4689,7 @@ export class AgentPodHub {
       boot_id: this.lock.bootId,
       agents,
       bots,
+      groups,
       pinned_items: pinnedItems,
       recent_tasks: tasks,
       recent_threads: threads,
@@ -3246,6 +4880,29 @@ export class AgentPodHub {
           return await this.botAsk(params, adminCtx);
         case 'bot_ask_audit_list':
           return this.listBotAskAudit(params, adminCtx);
+        // Phase 3 Admin RPCs (Bot Groups & Continuous Group Chat)
+        case 'group_list':
+          return this.groupManager.listGroups(params, adminCtx);
+        case 'group_get':
+          return this.groupManager.getGroupDetail(params, adminCtx);
+        case 'group_create':
+          return this.groupManager.createGroup(params, adminCtx);
+        case 'group_update':
+          return this.groupManager.updateGroup(params, adminCtx);
+        case 'group_add_member':
+          return this.groupManager.addMember(params, adminCtx);
+        case 'group_remove_member':
+          return this.groupManager.removeMember(params, adminCtx);
+        case 'group_memory_append':
+          return this.groupManager.mutateGroupMemory({ ...params, operation: 'append' }, adminCtx);
+        case 'group_memory_forget':
+          return this.groupManager.mutateGroupMemory({ ...params, operation: 'forget' }, adminCtx);
+        case 'group_memory_revisions':
+          return this.groupManager.listGroupMemoryRevisions(params, adminCtx);
+        case 'group_memory_undo':
+          return this.groupManager.undoGroupMemory(params, adminCtx);
+        case 'group_send':
+          return await this.sendGroupMessage(params, adminCtx);
       }
     }
 
@@ -3372,6 +5029,54 @@ export class AgentPodHub {
         case 'bot_ask_audit_list': {
           const ctx = this.#buildAuthorizedContext('mcp_server', 'bot_ask_audit_list', null, params);
           return this.listBotAskAudit(params, ctx);
+        }
+        // Phase 3 Hook-Ticket-Bound LLM Operations (Bot Groups & Continuous Group Chat)
+        case 'group_list': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_list', null, params);
+          return this.groupManager.listGroups(params, ctx);
+        }
+        case 'group_get': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_get', params.group_id || params.slug, params);
+          return this.groupManager.getGroupDetail(params, ctx);
+        }
+        case 'group_create': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_create', null, params);
+          return this.groupManager.createGroup(params, ctx);
+        }
+        case 'group_update': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_update', params.group_id || params.slug, params);
+          return this.groupManager.updateGroup(params, ctx);
+        }
+        case 'group_add_member': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_add_member', params.group_id || params.slug, params);
+          return this.groupManager.addMember(params, ctx);
+        }
+        case 'group_remove_member': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_remove_member', params.group_id || params.slug, params);
+          return this.groupManager.removeMember(params, ctx);
+        }
+        case 'group_memory_append': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_memory_append', params.group_id || params.slug, params);
+          return this.groupManager.mutateGroupMemory({ ...params, operation: 'append' }, ctx);
+        }
+        case 'group_memory_forget': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_memory_forget', params.group_id || params.slug, params);
+          return this.groupManager.mutateGroupMemory({ ...params, operation: 'forget' }, ctx);
+        }
+        case 'group_memory_revisions': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_memory_revisions', params.group_id || params.slug, params);
+          return this.groupManager.listGroupMemoryRevisions(params, ctx);
+        }
+        case 'group_memory_undo': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_memory_undo', params.group_id || params.slug, params);
+          return this.groupManager.undoGroupMemory(params, ctx);
+        }
+        case 'group_send': {
+          const sendTarget = params.thread_id
+            ? String(params.thread_id)
+            : (params.group_id ? String(params.group_id) : (params.group_slug ? String(params.group_slug) : ''));
+          const ctx = this.#buildAuthorizedContext('mcp_server', 'group_send', sendTarget, params);
+          return await this.sendGroupMessage(params, ctx);
         }
         default:
           throw Object.assign(

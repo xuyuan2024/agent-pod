@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -102,6 +102,7 @@ export function openStateDb(dbPath) {
       owner_type TEXT NOT NULL CHECK (owner_type IN ('adhoc', 'bot', 'group')),
       owner_slug TEXT NOT NULL,
       bot_id TEXT,
+      group_id TEXT,
       owner_conversation_id TEXT,
       default_cwd TEXT,
       status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
@@ -118,6 +119,8 @@ export function openStateDb(dbPath) {
       role TEXT NOT NULL CHECK (role IN ('user', 'bot', 'system')),
       author_slug TEXT NOT NULL,
       content TEXT NOT NULL,
+      reply_to_message_id TEXT,
+      mentions_json TEXT NOT NULL DEFAULT '[]',
       is_trusted_result INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     );
@@ -153,6 +156,7 @@ export function openStateDb(dbPath) {
       root_task_id TEXT,
       hop_depth INTEGER NOT NULL DEFAULT 0,
       bot_id TEXT,
+      group_id TEXT,
       idempotency_scope TEXT,
       idempotency_key TEXT,
       request_hash TEXT NOT NULL,
@@ -328,6 +332,83 @@ export function openStateDb(dbPath) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_committed_fs_txns_bot ON committed_fs_txns(bot_id, created_at DESC);
+
+    -- 13. Phase 3 Persistent Bot Groups (immutable group_id, mutable slug, team charter & routing policy)
+    CREATE TABLE IF NOT EXISTS groups (
+      group_id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+      owner_conversation_id TEXT,
+      visibility TEXT NOT NULL DEFAULT 'owner_only' CHECK (visibility IN ('owner_only', 'personal_global')),
+      default_mode TEXT NOT NULL DEFAULT 'independent' CHECK (default_mode IN ('independent', 'lead', 'debate', 'conversation')),
+      routing_policy TEXT NOT NULL DEFAULT 'mention' CHECK (routing_policy IN ('mention', 'lead', 'broadcast', 'passive')),
+      lead_bot_id TEXT REFERENCES bots(bot_id),
+      max_rounds INTEGER NOT NULL DEFAULT 2 CHECK (max_rounds BETWEEN 1 AND 4),
+      max_auto_turns INTEGER NOT NULL DEFAULT 3 CHECK (max_auto_turns BETWEEN 0 AND 6),
+      revision INTEGER NOT NULL DEFAULT 1,
+      rules_generation INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_groups_owner ON groups(owner_conversation_id, status);
+
+    -- 14. Group membership keyed by immutable bot_id (survives Bot slug renames!)
+    CREATE TABLE IF NOT EXISTS group_members (
+      group_id TEXT NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+      bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+      role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('lead', 'member')),
+      response_policy TEXT NOT NULL DEFAULT 'default' CHECK (response_policy IN ('default', 'mention', 'passive')),
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY (group_id, bot_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_group_members_bot ON group_members(bot_id);
+
+    -- 15. Group RULES.md / MEMORY.md revision history (pre-write backup, conflict audit, undo)
+    CREATE TABLE IF NOT EXISTS group_memory_revisions (
+      revision_id TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+      file_kind TEXT NOT NULL CHECK (file_kind IN ('RULES', 'MEMORY')),
+      operation TEXT NOT NULL CHECK (operation IN ('init', 'update', 'append', 'forget', 'undo', 'conflict')),
+      prev_sha256 TEXT,
+      next_sha256 TEXT NOT NULL,
+      prev_content TEXT NOT NULL,
+      next_content TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      actor_origin TEXT NOT NULL,
+      actor_conversation_id TEXT,
+      source_task_id TEXT,
+      source_run_id TEXT,
+      summary TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_group_memory_revisions_group ON group_memory_revisions(group_id, created_at DESC);
+
+    -- 16. Authoritative SQLite commit receipts for Group cross-FS transactions
+    CREATE TABLE IF NOT EXISTS committed_group_fs_txns (
+      tx_id TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_committed_group_fs_txns_group ON committed_group_fs_txns(group_id, created_at DESC);
+
+    -- 17. Durable multi-round Group orchestration state (independent/lead/debate/conversation auto-relay)
+    CREATE TABLE IF NOT EXISTS group_orchestration_state (
+      task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+      group_id TEXT NOT NULL REFERENCES groups(group_id),
+      orchestration_kind TEXT NOT NULL CHECK (orchestration_kind IN ('independent', 'lead', 'debate', 'conversation')),
+      current_round INTEGER NOT NULL DEFAULT 1,
+      max_rounds INTEGER NOT NULL DEFAULT 1,
+      max_auto_turns INTEGER NOT NULL DEFAULT 0,
+      auto_turns_used INTEGER NOT NULL DEFAULT 0,
+      total_runs_budget INTEGER NOT NULL DEFAULT 16,
+      runs_launched INTEGER NOT NULL DEFAULT 0,
+      phase TEXT NOT NULL DEFAULT 'running' CHECK (phase IN ('running', 'settled', 'cancelled', 'interrupted')),
+      state_json TEXT NOT NULL DEFAULT '{}',
+      updated_at INTEGER NOT NULL
+    );
   `);
 
   runMigrations(db, prevVersion);
@@ -365,10 +446,19 @@ function runMigrations(db, prevVersion) {
     if (!threadCols.has('bot_id')) {
       db.exec('ALTER TABLE threads ADD COLUMN bot_id TEXT;');
     }
+    if (!threadCols.has('group_id')) {
+      db.exec('ALTER TABLE threads ADD COLUMN group_id TEXT;');
+    }
 
     const msgCols = getColumnNames(db, 'thread_messages');
     if (!msgCols.has('is_trusted_result')) {
       db.exec('ALTER TABLE thread_messages ADD COLUMN is_trusted_result INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!msgCols.has('reply_to_message_id')) {
+      db.exec('ALTER TABLE thread_messages ADD COLUMN reply_to_message_id TEXT;');
+    }
+    if (!msgCols.has('mentions_json')) {
+      db.exec("ALTER TABLE thread_messages ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]';");
     }
 
     const sessionCols = getColumnNames(db, 'provider_sessions');
@@ -433,6 +523,7 @@ function runMigrations(db, prevVersion) {
           root_task_id TEXT,
           hop_depth INTEGER NOT NULL DEFAULT 0,
           bot_id TEXT,
+          group_id TEXT,
           idempotency_scope TEXT,
           idempotency_key TEXT,
           request_hash TEXT NOT NULL,
@@ -467,6 +558,7 @@ function runMigrations(db, prevVersion) {
       if (!taskCols.has('root_task_id')) db.exec('ALTER TABLE tasks ADD COLUMN root_task_id TEXT;');
       if (!taskCols.has('hop_depth')) db.exec('ALTER TABLE tasks ADD COLUMN hop_depth INTEGER NOT NULL DEFAULT 0;');
       if (!taskCols.has('bot_id')) db.exec('ALTER TABLE tasks ADD COLUMN bot_id TEXT;');
+      if (!taskCols.has('group_id')) db.exec('ALTER TABLE tasks ADD COLUMN group_id TEXT;');
     }
 
     // F-01: Drop legacy unique indexes FIRST inside the migration transaction BEFORE updating historical bot_slug/member_key,
@@ -599,6 +691,8 @@ function runMigrations(db, prevVersion) {
       CREATE INDEX IF NOT EXISTS idx_bot_inbox_owner ON bot_inbox(owner_conversation_id, created_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_ask_audit_child_task
         ON bot_ask_audit(child_task_id) WHERE child_task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_threads_group ON threads(group_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(group_id, created_at DESC);
     `);
 
     if (prevVersion < 3) {

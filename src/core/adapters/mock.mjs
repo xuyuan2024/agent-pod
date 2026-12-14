@@ -99,9 +99,15 @@ export class MockAdapter {
         }
         if (!input.includes('__FORGE_SUCCESS__')) {
           const envKeys = Object.keys(process.env).filter(k => k.startsWith('ANTIGRAVITY_') || k.startsWith('AGENT_POD_'));
-          const text = input.includes('__ECHO_PREAMBLE__')
-            ? 'MOCK_PREAMBLE_OK tid=' + tid + '\\n' + input
-            : 'MOCK_OK tid=' + tid + ' leakedEnv=' + envKeys.length + ' echo=' + input.slice(0, 80).replace(/\\n/g, ' ');
+          const emitMatch = input.match(/__MOCK_EMIT:([^\\n_][^\\n]*?)__/);
+          let text;
+          if (input.includes('__ECHO_PREAMBLE__')) {
+            text = 'MOCK_PREAMBLE_OK tid=' + tid + '\\n' + input;
+          } else if (emitMatch) {
+            text = 'MOCK_OK tid=' + tid + ' ' + emitMatch[1];
+          } else {
+            text = 'MOCK_OK tid=' + tid + ' leakedEnv=' + envKeys.length + ' echo=' + input.slice(0, 80).replace(/\\n/g, ' ');
+          }
           console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text } }));
         }
         if (!input.includes('__OMIT_TURN_COMPLETED__')) {

@@ -26,6 +26,7 @@ export function resolveDataPaths(overrideDataDir) {
   const logsDir = join(runtimeDir, 'logs');
   const tmpDir = join(runtimeDir, 'tmp');
   const fsTxnDir = join(runtimeDir, 'fs_txn');
+  const groupFsTxnDir = join(runtimeDir, 'group_fs_txn');
   const botsDir = join(dataRoot, 'bots');
   const groupsDir = join(dataRoot, 'groups');
 
@@ -33,7 +34,7 @@ export function resolveDataPaths(overrideDataDir) {
     mkdirSync(dir, { recursive: true });
     assertDirNotSymlink(dir);
   }
-  for (const privDir of [runtimeDir, locksDir, runsDir, logsDir, tmpDir, fsTxnDir]) {
+  for (const privDir of [runtimeDir, locksDir, runsDir, logsDir, tmpDir, fsTxnDir, groupFsTxnDir]) {
     mkdirSync(privDir, { recursive: true, mode: 0o700 });
     assertDirNotSymlink(privDir);
     try { chmodSync(privDir, 0o700); } catch {}
@@ -54,6 +55,7 @@ export function resolveDataPaths(overrideDataDir) {
     logsDir,
     tmpDir,
     fsTxnDir,
+    groupFsTxnDir,
     botsDir,
     groupsDir,
     dbPath: join(runtimeDir, 'state.sqlite'),
