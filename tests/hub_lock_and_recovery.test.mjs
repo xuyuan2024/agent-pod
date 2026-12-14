@@ -715,6 +715,136 @@ test('T09-3 & T11 (P1-02..P1-07 Phase 1.2.1): Idempotency, PARTIAL, early-finish
         .get(unverifiedThread.thread_id);
       assert.equal(invSession.status, 'INVALIDATED', 'Active provider session MUST be invalidated when fencing is incomplete');
 
+      // 7b. P1-05 Independent Supervisor SIGKILL while Hub STAYS ALIVE:
+      // Case A: Verified worker_gate PGID must be fenced BEFORE releasing mutex!
+      const supCrashThread = await recoveryAdmin.call('create_thread', { title: 'Independent Supervisor Crash Test' });
+      const supTurn1 = await recoveryAdmin.call('submit_task', {
+        prompt: 'establish active session for sup crash',
+        thread_id: supCrashThread.thread_id,
+        mode: 'single',
+        members: ['@mock'],
+        cwd: workspaceDir,
+        wait_seconds: 5,
+      });
+      assert.equal(supTurn1.status, 'SUCCEEDED');
+      const supTurn1Uuid = supTurn1.runs[0].provider_session_id;
+
+      const supTurn2 = await recoveryAdmin.call('followup_task', {
+        task_id: supTurn1.task_id,
+        prompt: '__SLEEP_MS=25000__ __SPAWN_GRANDCHILD__ independent supervisor sigkill',
+        wait_seconds: 0,
+      });
+      const supRun2 = recoveryHub.db.prepare('SELECT * FROM task_runs WHERE run_id = ?').get(supTurn2.runs[0].run_id);
+      let supMeta2 = null;
+      for (let i = 0; i < 40; i++) {
+        if (existsSync(supRun2.meta_path)) {
+          try {
+            const m = JSON.parse(readFileSync(supRun2.meta_path, 'utf8'));
+            if (m.supervisor_pid > 0 && m.worker_pgid > 0 && m.worker_lstart) {
+              supMeta2 = m;
+              break;
+            }
+          } catch {}
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(supMeta2, 'meta.json must contain supervisor_pid + worker_pgid + worker_lstart');
+      assert.equal(isPgidAlive(supMeta2.worker_pgid), true);
+
+      // SIGKILL ONLY the supervisor (Hub stays completely alive!)
+      process.kill(supMeta2.supervisor_pid, 'SIGKILL');
+      const supTurn2Settled = await recoveryAdmin.call('get_task', { task_id: supTurn2.task_id, wait_seconds: 5 });
+      assert.equal(supTurn2Settled.status, 'INTERRUPTED');
+      assert.equal(isPgidAlive(supMeta2.worker_pgid), false, 'Hub MUST fence orphan worker_gate PGID on independent supervisor crash!');
+      assert.match(supTurn2Settled.runs[0].error_message || '', /orphan worker fenced/i);
+
+      // Case B: Independent Supervisor SIGKILL with unverified PGID -> MUST NOT kill unrelated PGID AND MUST INVALIDATE ACTIVE session so next turn gets a fresh UUID!
+      const supTurn3 = await recoveryAdmin.call('followup_task', {
+        task_id: supTurn1.task_id,
+        prompt: '__SLEEP_MS=25000__ independent supervisor crash unverified pgid',
+        wait_seconds: 0,
+      });
+      const supRun3 = recoveryHub.db.prepare('SELECT * FROM task_runs WHERE run_id = ?').get(supTurn3.runs[0].run_id);
+      let supMeta3 = null;
+      for (let i = 0; i < 40; i++) {
+        if (existsSync(supRun3.meta_path)) {
+          try {
+            const m = JSON.parse(readFileSync(supRun3.meta_path, 'utf8'));
+            if (m.supervisor_pid > 0 && m.worker_pgid > 0 && m.worker_lstart) {
+              supMeta3 = m;
+              break;
+            }
+          } catch {}
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(supMeta3);
+      // Cleanly kill the real mock worker first, then point meta.json to unrelatedPgid with mismatched lstart to deterministically trigger unverifiedAlive on supervisor SIGKILL!
+      try { process.kill(-supMeta3.worker_pgid, 'SIGKILL'); } catch {}
+      writeFileSync(
+        supRun3.meta_path,
+        JSON.stringify({ ...supMeta3, worker_pgid: unrelatedPgid, worker_lstart: 'Mon Jan 1 00:00:00 1999' }) + '\n'
+      );
+      recoveryHub.db.prepare('UPDATE task_runs SET worker_pgid = ? WHERE run_id = ?').run(unrelatedPgid, supRun3.run_id);
+      process.kill(supMeta3.supervisor_pid, 'SIGKILL');
+
+      const supTurn3Settled = await recoveryAdmin.call('get_task', { task_id: supTurn3.task_id, wait_seconds: 5 });
+      assert.equal(supTurn3Settled.status, 'INTERRUPTED');
+      assert.equal(isPgidAlive(unrelatedPgid), true, 'Unrelated PGID must NOT be killed on unverified supervisor crash');
+      assert.match(supTurn3Settled.runs[0].error_message || '', /fencing was incomplete/i);
+      const supSessAfterUnver = recoveryHub.db
+        .prepare("SELECT status FROM provider_sessions WHERE thread_id = ? AND provider_session_id = ?")
+        .get(supCrashThread.thread_id, supTurn1Uuid);
+      assert.equal(supSessAfterUnver.status, 'INVALIDATED', 'Active session MUST be invalidated when supervisor crash fencing is incomplete');
+
+      // Subsequent turn on the same thread MUST NOT reuse invalidated supTurn1Uuid!
+      const supTurn4 = await recoveryAdmin.call('submit_task', {
+        prompt: 'fresh turn after session invalidation',
+        thread_id: supCrashThread.thread_id,
+        mode: 'single',
+        members: ['@mock'],
+        cwd: workspaceDir,
+        wait_seconds: 5,
+      });
+      assert.equal(supTurn4.status, 'SUCCEEDED');
+      assert.notEqual(supTurn4.runs[0].provider_session_id, supTurn1Uuid, 'Invalidated session UUID MUST NEVER be resumed concurrently');
+
+      // 7c. P1-02 SQLite transient write-failure fault injection -> pendingFailedRuns auto-retry convergence
+      const retryTaskId = 'tsk_sql_retry';
+      const retryRunId = 'run_sql_retry';
+      const retryAttId = 'att_sql_retry';
+      recoveryHub.db.prepare(`
+        INSERT INTO tasks (task_id, thread_id, mode, origin, request_hash, prompt, cwd, write_policy, status, created_at, updated_at)
+        VALUES (?, ?, 'independent', 'local_admin', 'h_retry', 'p', ?, 'readonly', 'RUNNING', ?, ?)
+      `).run(retryTaskId, unverifiedThread.thread_id, workspaceDir, now, now);
+      recoveryHub.db.prepare(`
+        INSERT INTO task_runs (run_id, task_id, round_num, bot_slug, provider, attempt_id, status, stage, updated_at)
+        VALUES (?, ?, 1, '@mock', 'mock', ?, 'SPAWNING', 'spawning', ?)
+      `).run(retryRunId, retryTaskId, retryAttId, now);
+
+      // Inject temporary SQLite trigger failure on task_runs UPDATE, enqueue failure, remove trigger, and verify poller converges to FAILED!
+      recoveryHub.db.exec(`
+        CREATE TEMP TRIGGER fail_retry_run_once
+        BEFORE UPDATE ON task_runs
+        WHEN NEW.run_id = 'run_sql_retry'
+        BEGIN
+          SELECT RAISE(ABORT, 'SQLITE_BUSY_INJECTED');
+        END;
+      `);
+      recoveryHub.pendingFailedRuns.set(retryRunId, {
+        taskId: retryTaskId,
+        runId: retryRunId,
+        attemptId: retryAttId,
+        errorMessage: 'Simulated startup error during SQLITE_BUSY',
+      });
+      await new Promise((r) => setTimeout(r, 450));
+      assert.equal(recoveryHub.pendingFailedRuns.has(retryRunId), true, 'Pending failure must remain queued while SQLite throws');
+      recoveryHub.db.exec('DROP TRIGGER fail_retry_run_once;');
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(recoveryHub.pendingFailedRuns.has(retryRunId), false, 'Poller must flush pendingFailedRuns once SQLite recovers');
+      assert.equal(recoveryHub.db.prepare('SELECT status FROM task_runs WHERE run_id = ?').get(retryRunId).status, 'FAILED');
+      assert.equal(recoveryHub.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(retryTaskId).status, 'FAILED');
+
       // 8. Events SHA-256 tamper & Receipt HMAC tamper checks
       const cleanTaskA = await recoveryAdmin.call('submit_task', { prompt: 'events tamper', members: ['@mock'], cwd: workspaceDir, wait_seconds: 5 });
       const cleanTaskB = await recoveryAdmin.call('submit_task', { prompt: 'receipt tamper', members: ['@mock'], cwd: workspaceDir, wait_seconds: 5 });
@@ -916,19 +1046,98 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
     await hubV1.stop();
   }
 
-  // --- Part B: Already-v3 DB polluted by previous backfill bug -> corrective v3->v4 migration MUST revoke ownership! ---
-  const hubV3Seed = new AgentPodHub({ dataDir: dataDirV3, enableTestMock: true });
-  await hubV3Seed.start();
-  hubV3Seed.db.prepare("UPDATE schema_meta SET value = '3' WHERE key = 'schema_version'").run();
-  hubV3Seed.db.prepare("INSERT INTO threads (thread_id, title, owner_type, owner_slug, owner_conversation_id, status, created_at, updated_at) VALUES ('thr_v3_polluted', 'Polluted v3', 'adhoc', '@mock', 'conv-A', 'ACTIVE', ?, ?)").run(now, now);
-  hubV3Seed.db.prepare("INSERT INTO tasks (task_id, thread_id, mode, origin, caller_conversation_id, request_hash, prompt, cwd, write_policy, status, created_at, updated_at) VALUES ('tsk_v3_a', 'thr_v3_polluted', 'single', 'user_request', 'conv-A', 'ha', 'p', ?, 'readonly', 'SUCCEEDED', ?, ?)").run(workspaceDir, now, now);
-  hubV3Seed.db.prepare("INSERT INTO tasks (task_id, thread_id, mode, origin, caller_conversation_id, request_hash, prompt, cwd, write_policy, status, created_at, updated_at) VALUES ('tsk_v3_null', 'thr_v3_polluted', 'single', 'local_admin', NULL, 'hn', 'secret', ?, 'readonly', 'SUCCEEDED', ?, ?)").run(workspaceDir, now + 1, now + 1);
-  await hubV3Seed.stop();
+  // --- Part B: Authentic physical v3 DB (NO hook_tickets.trusted_workspace_roots_json!) polluted by previous backfill bug -> corrective v3->v4 migration MUST revoke ownership & add column! ---
+  const dbPathV3 = join(dataDirV3, '.runtime', 'state.sqlite');
+  const v3Db = new DatabaseSync(dbPathV3);
+  v3Db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE threads (
+      thread_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+      owner_type TEXT NOT NULL CHECK (owner_type IN ('adhoc', 'bot', 'group')),
+      owner_slug TEXT NOT NULL, owner_conversation_id TEXT, default_cwd TEXT,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+      summary_markdown TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE thread_messages (
+      message_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+      task_id TEXT, run_id TEXT,
+      role TEXT NOT NULL CHECK (role IN ('user', 'bot', 'system')),
+      author_slug TEXT NOT NULL, content TEXT NOT NULL,
+      is_trusted_result INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+    );
+    CREATE TABLE provider_sessions (
+      binding_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+      bot_slug TEXT NOT NULL, provider TEXT NOT NULL, provider_session_id TEXT NOT NULL,
+      storage_mode TEXT NOT NULL DEFAULT 'native',
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ROTATED', 'INVALIDATED')),
+      turn_count INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      UNIQUE (provider, provider_session_id)
+    );
+    CREATE TABLE tasks (
+      task_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+      mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
+      origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
+      caller_conversation_id TEXT, idempotency_scope TEXT, idempotency_key TEXT,
+      request_hash TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
+      write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+      status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
+      error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+      UNIQUE (idempotency_scope, idempotency_key)
+    );
+    CREATE TABLE task_runs (
+      run_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+      round_num INTEGER NOT NULL DEFAULT 1, bot_slug TEXT NOT NULL, provider TEXT NOT NULL,
+      attempt_id TEXT NOT NULL, is_ephemeral INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK (status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
+      stage TEXT NOT NULL DEFAULT 'queued',
+      provider_session_id TEXT, resumed_from_session_id TEXT,
+      supervisor_pid INTEGER, worker_pgid INTEGER, events_path TEXT, meta_path TEXT, receipt_path TEXT,
+      events_sha256 TEXT, result_text TEXT, error_message TEXT, tool_call_count INTEGER NOT NULL DEFAULT 0,
+      started_at INTEGER, updated_at INTEGER NOT NULL, finished_at INTEGER
+    );
+    CREATE TABLE delivery_outbox (
+      delivery_id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(task_id) ON DELETE CASCADE,
+      target_conversation_id TEXT,
+      channel TEXT NOT NULL CHECK (channel IN ('inbox_only', 'conversation_notify')),
+      origin TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('PENDING', 'DEFERRED', 'SENT', 'ACKNOWLEDGED', 'FAILED')),
+      payload_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER, last_error TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, acknowledged_at INTEGER
+    );
+    CREATE TABLE bot_inbox (
+      inbox_id TEXT PRIMARY KEY, bot_slug TEXT NOT NULL, owner_conversation_id TEXT,
+      task_id TEXT, thread_id TEXT,
+      severity TEXT NOT NULL CHECK (severity IN ('info', 'action_required', 'urgent')),
+      unread INTEGER NOT NULL DEFAULT 1, title TEXT NOT NULL, summary TEXT NOT NULL,
+      detail_markdown TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+    );
+    CREATE TABLE hook_tickets (
+      ticket_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, tool_call_id TEXT NOT NULL UNIQUE,
+      expected_action TEXT NOT NULL, target_resource_id TEXT, args_sha256 TEXT NOT NULL,
+      origin TEXT NOT NULL DEFAULT 'user_request', expires_at INTEGER NOT NULL,
+      consumed_at INTEGER, created_at INTEGER NOT NULL
+    );
+  `);
+  v3Db.prepare("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')").run();
+  v3Db.prepare("INSERT INTO threads (thread_id, title, owner_type, owner_slug, owner_conversation_id, status, created_at, updated_at) VALUES ('thr_v3_polluted', 'Polluted v3', 'adhoc', '@mock', 'conv-A', 'ACTIVE', ?, ?)").run(now, now);
+  v3Db.prepare("INSERT INTO tasks (task_id, thread_id, mode, origin, caller_conversation_id, request_hash, prompt, cwd, write_policy, status, created_at, updated_at) VALUES ('tsk_v3_a', 'thr_v3_polluted', 'single', 'user_request', 'conv-A', 'ha', 'p', ?, 'readonly', 'SUCCEEDED', ?, ?)").run(workspaceDir, now, now);
+  v3Db.prepare("INSERT INTO tasks (task_id, thread_id, mode, origin, caller_conversation_id, request_hash, prompt, cwd, write_policy, status, created_at, updated_at) VALUES ('tsk_v3_null', 'thr_v3_polluted', 'single', 'local_admin', NULL, 'hn', 'secret', ?, 'readonly', 'SUCCEEDED', ?, ?)").run(workspaceDir, now + 1, now + 1);
+  v3Db.close();
 
   const hubV4Check = new AgentPodHub({ dataDir: dataDirV3, enableTestMock: true });
   await hubV4Check.start();
   try {
     assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '4');
+    const ticketCols = new Set(hubV4Check.db.prepare("PRAGMA table_info('hook_tickets')").all().map((c) => c.name));
+    assert.equal(ticketCols.has('trusted_workspace_roots_json'), true, 'Physical v3->v4 migration must add trusted_workspace_roots_json column');
     const pollutedRow = hubV4Check.db.prepare("SELECT owner_conversation_id FROM threads WHERE thread_id = 'thr_v3_polluted'").get();
     assert.equal(pollutedRow.owner_conversation_id, null, 'Corrective v3->v4 migration MUST revoke polluted owner_conversation_id back to NULL!');
   } finally {

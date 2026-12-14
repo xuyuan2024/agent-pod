@@ -738,7 +738,7 @@ export class AgentPodHub {
 
     if (forcedInterruptReason || !validReceipt) {
       finalStatus = 'INTERRUPTED';
-      errMsg = forcedInterruptReason || 'Missing or invalid HMAC supervisor receipt on exit; orphan worker fenced.';
+      errMsg = forcedInterruptReason || 'Missing or invalid HMAC supervisor receipt on exit.';
     } else if (validReceipt.cancelled) {
       finalStatus = 'CANCELLED';
       errMsg = 'Cancelled by user or controller';
@@ -1843,16 +1843,33 @@ export class AgentPodHub {
         this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, runTmpDir, sup, error: err });
       });
 
-      sup.on('close', () => {
+      sup.on('close', async () => {
         if (settled) return;
         settled = true;
+        let keepSessionLocked = false;
         try {
-          // Commit session binding & terminal status BEFORE releasing `(thread_id, bot_slug)` lock!
-          this.#finalizeRunFromReceipt({ taskId, runId, attemptId, provider: bot.provider, eventsPath, receiptPath });
+          // Verify/fence worker PGID, commit session binding (or invalidate on incomplete fencing) & terminal status BEFORE releasing locks!
+          const res = await this.#finalizeRunFromReceipt({
+            taskId,
+            runId,
+            attemptId,
+            provider: bot.provider,
+            metaPath,
+            eventsPath,
+            receiptPath,
+          });
+          if (res?.unverifiedAlive) {
+            keepSessionLocked = true;
+          }
         } catch (finErr) {
           this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey: null, turnKey: null, runTmpDir: null, error: finErr });
         } finally {
-          this.#releaseRunLocks({ runId, lockKey, turnKey, runTmpDir });
+          this.#releaseRunLocks({
+            runId,
+            lockKey: keepSessionLocked ? null : lockKey,
+            turnKey,
+            runTmpDir,
+          });
         }
       });
 
@@ -1894,14 +1911,25 @@ export class AgentPodHub {
     }
   }
 
-  #finalizeRunFromReceipt({ taskId, runId, attemptId, provider, eventsPath, receiptPath }) {
-    if (!this.db) return;
+  async #finalizeRunFromReceipt({ taskId, runId, attemptId, provider, metaPath, eventsPath, receiptPath }) {
+    if (!this.db) return { unverifiedAlive: false };
     const current = this.db
-      .prepare('SELECT status FROM task_runs WHERE run_id = ? AND attempt_id = ?')
+      .prepare(`
+        SELECT tr.status, tr.supervisor_pid, tr.worker_pgid, tr.bot_slug, t.thread_id
+        FROM task_runs tr
+        JOIN tasks t ON t.task_id = tr.task_id
+        WHERE tr.run_id = ? AND tr.attempt_id = ?
+      `)
       .get(runId, attemptId);
     if (!current || TERMINAL_RUN_STATES.has(current.status)) {
-      return;
+      return { unverifiedAlive: false };
     }
+
+    const meta = this.#readRunMeta(metaPath, attemptId);
+    const supPid = current.supervisor_pid || meta?.supervisor_pid || null;
+    const supLstart = meta?.supervisor_lstart || null;
+    const pgid = current.worker_pgid || meta?.worker_pgid || null;
+    const workerLstart = meta?.worker_lstart || null;
 
     const verified = this.#verifyAndParseRunArtifacts({
       providerId: provider,
@@ -1911,7 +1939,48 @@ export class AgentPodHub {
       runId,
       attemptId,
     });
-    this.#commitRunTerminalAndParent({ taskId, runId, attemptId, verified });
+
+    const pgBefore = verifyWorkerPgidIdentity(pgid, attemptId, workerLstart);
+    let fenceRes = { fenced: true, unverifiedAlive: false, reason: null };
+    let forcedInterruptReason = null;
+
+    // Fence surviving worker PGID BEFORE committing terminal state or releasing mutex locks!
+    if (!verified.validReceipt || !verified.integrityOk || pgBefore.state !== 'DEAD') {
+      fenceRes = await fenceWorkerProcesses({
+        supervisorPid: supPid,
+        supervisorLstart: supLstart,
+        workerPgid: pgid,
+        workerLstart,
+        attemptId,
+      });
+
+      if (fenceRes.unverifiedAlive) {
+        this.db
+          .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND bot_slug = ? AND status = 'ACTIVE'")
+          .run(Date.now(), current.thread_id, current.bot_slug);
+        forcedInterruptReason = `Supervisor exited abnormally and fencing was incomplete (${fenceRes.reason}); active session invalidated.`;
+      } else if (!verified.validReceipt) {
+        forcedInterruptReason = pgBefore.state !== 'DEAD'
+          ? 'Supervisor exited abnormally without valid receipt; verified orphan worker fenced.'
+          : 'Supervisor exited abnormally without valid receipt; no live worker remaining.';
+      } else if (pgBefore.state !== 'DEAD') {
+        forcedInterruptReason = 'Worker process group remained alive after supervisor exit; orphan worker fenced.';
+      }
+    }
+
+    this.#commitRunTerminalAndParent({
+      taskId,
+      runId,
+      attemptId,
+      verified: forcedInterruptReason
+        ? { ...verified, validReceipt: null, integrityOk: false }
+        : verified,
+      supervisorPid: supPid,
+      workerPgid: pgid,
+      forcedInterruptReason,
+    });
+
+    return { unverifiedAlive: fenceRes.unverifiedAlive };
   }
 
   waitForTask(taskId, maxWaitMs = 45000) {
