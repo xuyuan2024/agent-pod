@@ -107,11 +107,20 @@ export class CodexAdapter {
             timeout: 4000,
           });
 
+          const isPermissionDenied = (res) =>
+            !res.error &&
+            res.signal === null &&
+            typeof res.status === 'number' &&
+            res.status !== 0 &&
+            /operation not permitted|permission denied/i.test(String(res.stderr || ''));
+
           seatbeltReadIsolationVerified =
+            !rReadWork.error &&
+            rReadWork.signal === null &&
             rReadWork.status === 0 &&
             (rReadWork.stdout || '').trim() === 'OK' &&
-            rReadSec.status !== 0 &&
-            rWriteWork.status !== 0;
+            isPermissionDenied(rReadSec) &&
+            isPermissionDenied(rWriteWork);
         } finally {
           rmSync(probeWork, { recursive: true, force: true });
           rmSync(probeSecret, { recursive: true, force: true });

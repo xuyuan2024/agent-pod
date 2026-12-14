@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -157,7 +157,7 @@ export function openStateDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_bot_inbox_unread ON bot_inbox(unread, created_at DESC);
 
-    -- 7. One-time expiring PreToolUse tickets bound to exact action, target resource, and args digest
+    -- 7. One-time expiring PreToolUse tickets bound to action, resource, args digest, and host trusted workspaces
     CREATE TABLE IF NOT EXISTS hook_tickets (
       ticket_id TEXT PRIMARY KEY,
       conversation_id TEXT NOT NULL,
@@ -165,6 +165,7 @@ export function openStateDb(dbPath) {
       expected_action TEXT NOT NULL,
       target_resource_id TEXT,
       args_sha256 TEXT NOT NULL,
+      trusted_workspace_roots_json TEXT NOT NULL DEFAULT '[]',
       origin TEXT NOT NULL DEFAULT 'user_request',
       expires_at INTEGER NOT NULL,
       consumed_at INTEGER,
@@ -184,8 +185,6 @@ function runMigrations(db) {
   const tasksSql = getTableSql(db, 'tasks');
   const needsTasksTableRebuild = !tasksSql.includes("'local_admin'");
 
-  // Disable foreign_keys ONLY outside transaction when rebuilding `tasks` table so ON DELETE CASCADE
-  // child rows (`task_runs`, `delivery_outbox`) are NOT deleted during table swap!
   if (needsTasksTableRebuild) {
     db.exec('PRAGMA foreign_keys = OFF;');
   }
@@ -229,6 +228,7 @@ function runMigrations(db) {
           expected_action TEXT NOT NULL,
           target_resource_id TEXT,
           args_sha256 TEXT NOT NULL,
+          trusted_workspace_roots_json TEXT NOT NULL DEFAULT '[]',
           origin TEXT NOT NULL DEFAULT 'user_request',
           expires_at INTEGER NOT NULL,
           consumed_at INTEGER,
@@ -236,11 +236,13 @@ function runMigrations(db) {
         );
         CREATE INDEX idx_hook_tickets_expires ON hook_tickets(expires_at);
       `);
+    } else if (!ticketCols.has('trusted_workspace_roots_json')) {
+      db.exec("ALTER TABLE hook_tickets ADD COLUMN trusted_workspace_roots_json TEXT NOT NULL DEFAULT '[]';");
     }
 
     if (needsTasksTableRebuild) {
       db.exec(`
-        CREATE TABLE tasks_v3_new (
+        CREATE TABLE tasks_v4_new (
           task_id TEXT PRIMARY KEY,
           thread_id TEXT NOT NULL REFERENCES threads(thread_id),
           mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
@@ -259,7 +261,7 @@ function runMigrations(db) {
           finished_at INTEGER,
           UNIQUE (idempotency_scope, idempotency_key)
         );
-        INSERT INTO tasks_v3_new
+        INSERT INTO tasks_v4_new
           (task_id, thread_id, mode, origin, caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at)
         SELECT
           task_id, thread_id, mode,
@@ -270,13 +272,12 @@ function runMigrations(db) {
           caller_conversation_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, error_message, created_at, updated_at, finished_at
         FROM tasks;
         DROP TABLE tasks;
-        ALTER TABLE tasks_v3_new RENAME TO tasks;
+        ALTER TABLE tasks_v4_new RENAME TO tasks;
         CREATE INDEX idx_tasks_thread ON tasks(thread_id, created_at DESC);
         CREATE INDEX idx_tasks_status ON tasks(status, updated_at DESC);
       `);
     }
 
-    // Deduplicate any legacy multiple ACTIVE provider_sessions before enforcing partial unique index
     db.exec(`
       UPDATE provider_sessions
       SET status = 'ROTATED'
@@ -289,7 +290,6 @@ function runMigrations(db) {
     `);
 
     if (prevVersion < 3) {
-      // P1-08: Recompute historical message trustworthiness strictly from task_runs.status = 'SUCCEEDED'!
       db.exec(`
         UPDATE thread_messages
         SET is_trusted_result = CASE
@@ -301,26 +301,44 @@ function runMigrations(db) {
         END;
       `);
 
-      // Backfill owner_conversation_id on historical threads ONLY where unambiguous single caller_conversation_id exists
-      db.exec(`
-        UPDATE threads
-        SET owner_conversation_id = (
-          SELECT MIN(t.caller_conversation_id)
-          FROM tasks t
-          WHERE t.thread_id = threads.thread_id AND t.caller_conversation_id IS NOT NULL
-          GROUP BY t.thread_id
-          HAVING COUNT(DISTINCT t.caller_conversation_id) = 1
-        )
-        WHERE owner_conversation_id IS NULL;
-      `);
-
-      // Backfill owner_conversation_id on historical bot_inbox entries from linked tasks
       db.exec(`
         UPDATE bot_inbox
         SET owner_conversation_id = (
-          SELECT t.caller_conversation_id FROM tasks t WHERE t.task_id = bot_inbox.task_id
+          SELECT NULLIF(TRIM(t.caller_conversation_id), '') FROM tasks t WHERE t.task_id = bot_inbox.task_id
         )
         WHERE owner_conversation_id IS NULL AND task_id IS NOT NULL;
+      `);
+    }
+
+    if (prevVersion < 4) {
+      // Phase 1.2.1 P0-01 / P1-08 corrective migration (covers BOTH v1->v4 AND already-upgraded v3->v4 DBs!):
+      // 1) Revoke owner_conversation_id on ANY thread containing ANY NULL/blank or foreign-owner task!
+      db.exec(`
+        UPDATE threads
+        SET owner_conversation_id = NULL
+        WHERE EXISTS (
+          SELECT 1 FROM tasks t
+          WHERE t.thread_id = threads.thread_id
+            AND (
+              NULLIF(TRIM(t.caller_conversation_id), '') IS NULL
+              OR (threads.owner_conversation_id IS NOT NULL AND TRIM(t.caller_conversation_id) != threads.owner_conversation_id)
+            )
+        );
+      `);
+
+      // 2) Backfill owner_conversation_id ONLY when ALL tasks on the thread have a non-empty, identical owner!
+      db.exec(`
+        UPDATE threads
+        SET owner_conversation_id = (
+          SELECT MIN(TRIM(t.caller_conversation_id))
+          FROM tasks t
+          WHERE t.thread_id = threads.thread_id
+          GROUP BY t.thread_id
+          HAVING COUNT(*) > 0
+            AND COUNT(*) = COUNT(NULLIF(TRIM(t.caller_conversation_id), ''))
+            AND COUNT(DISTINCT TRIM(t.caller_conversation_id)) = 1
+        )
+        WHERE owner_conversation_id IS NULL;
       `);
     }
 

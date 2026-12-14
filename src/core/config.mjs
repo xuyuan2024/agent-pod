@@ -1,4 +1,4 @@
-import { mkdirSync, chmodSync, existsSync, realpathSync } from 'node:fs';
+import { mkdirSync, chmodSync, existsSync, realpathSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -34,6 +34,7 @@ export function resolveDataPaths(overrideDataDir) {
     dbPath: join(runtimeDir, 'state.sqlite'),
     lockDbPath: join(locksDir, 'hub_singleton.lock.db'),
     socketPath: process.env.AGENT_POD_SOCKET_PATH || join(runtimeDir, 'hub.sock'),
+    trustedWorkspacesPath: join(runtimeDir, 'trusted_workspaces.json'),
     // Role-separated 0600 tokens: prevents MCP server from minting tickets or claiming admin privileges!
     adminTokenPath: join(runtimeDir, 'hub.admin.token'),
     hookTokenPath: join(runtimeDir, 'hub.hook.token'),
@@ -44,7 +45,7 @@ export function resolveDataPaths(overrideDataDir) {
   };
 }
 
-function isSubpathOrEqual(candidateReal, baseReal) {
+export function isSubpathOrEqual(candidateReal, baseReal) {
   return candidateReal === baseReal || candidateReal.startsWith(baseReal + sep);
 }
 
@@ -107,5 +108,67 @@ export function validateSafeWorkspaceCwd(rawCwd, dataPaths) {
     }
   }
 
+  return realCwd;
+}
+
+/**
+ * Loads local-admin-approved additional workspace roots from `0600` trusted_workspaces.json.
+ * MCP / LLM roles have ZERO write access to this list.
+ */
+export function loadAdminTrustedWorkspaces(dataPaths) {
+  if (!dataPaths?.trustedWorkspacesPath || !existsSync(dataPaths.trustedWorkspacesPath)) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(dataPaths.trustedWorkspacesPath, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    const safe = [];
+    for (const entry of parsed) {
+      try {
+        safe.push(validateSafeWorkspaceCwd(entry, dataPaths));
+      } catch {}
+    }
+    return [...new Set(safe)];
+  } catch {
+    return [];
+  }
+}
+
+export function saveAdminTrustedWorkspaces(dataPaths, rawRoots) {
+  const safe = [];
+  for (const entry of rawRoots || []) {
+    safe.push(validateSafeWorkspaceCwd(entry, dataPaths));
+  }
+  const unique = [...new Set(safe)];
+  const tmp = `${dataPaths.trustedWorkspacesPath}.tmp.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(unique, null, 2) + '\n', { mode: 0o600 });
+  renameSync(tmp, dataPaths.trustedWorkspacesPath);
+  try { chmodSync(dataPaths.trustedWorkspacesPath, 0o600); } catch {}
+  return unique;
+}
+
+/**
+ * Enforces BOTH:
+ *   1) requestedRealCwd ∩ protectedRoots = ∅  (validateSafeWorkspaceCwd)
+ *   2) requestedRealCwd ⊆ trustedWorkspaceRoots (from host PreToolUse + admin whitelist)
+ * Fails closed (`UNTRUSTED_WORKSPACE_CWD`) whenever no trusted root authorizes `requestedRealCwd`.
+ */
+export function validateAuthorizedWorkspaceCwd(rawCwd, dataPaths, trustedWorkspaceRoots = []) {
+  const realCwd = validateSafeWorkspaceCwd(rawCwd, dataPaths);
+  const safeTrustedRoots = [];
+  for (const r of trustedWorkspaceRoots || []) {
+    if (typeof r !== 'string' || !r.trim()) continue;
+    try {
+      safeTrustedRoots.push(validateSafeWorkspaceCwd(r, dataPaths));
+    } catch {}
+  }
+  if (safeTrustedRoots.length === 0 || !safeTrustedRoots.some((root) => isSubpathOrEqual(realCwd, root))) {
+    throw Object.assign(
+      new Error(
+        `UNTRUSTED_WORKSPACE_CWD: "${realCwd}" is outside trusted host/admin workspace roots. Add it via "agent-pod.mjs workspaces add <path>" if intended.`
+      ),
+      { code: 'UNTRUSTED_WORKSPACE_CWD' }
+    );
+  }
   return realCwd;
 }

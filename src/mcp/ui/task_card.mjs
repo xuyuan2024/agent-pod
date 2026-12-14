@@ -157,16 +157,19 @@ export function renderTaskCardHtml() {
 
       window.addEventListener('message', (ev) => {
         if (ev.source !== window.parent) return;
-        if (trustedHostOrigin !== null && ev.origin !== trustedHostOrigin) return;
         const msg = ev.data;
         if (!msg || msg.jsonrpc !== '2.0') return;
-        if (msg.id === 1 && msg.result && !initialized) {
-          initialized = true;
-          trustedHostOrigin = ev.origin;
-          if (msg.result.hostContext?.styles?.variables) applyVars(msg.result.hostContext.styles.variables);
-          postToHost({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+        // Strictly ignore ALL business notifications/responses until ui/initialize handshake succeeds!
+        if (!initialized) {
+          if (msg.id === 1 && msg.result) {
+            initialized = true;
+            trustedHostOrigin = ev.origin;
+            if (msg.result.hostContext?.styles?.variables) applyVars(msg.result.hostContext.styles.variables);
+            postToHost({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+          }
           return;
         }
+        if (ev.origin !== trustedHostOrigin) return;
         if (msg.id && pending.has(msg.id)) {
           const cb = pending.get(msg.id);
           pending.delete(msg.id);

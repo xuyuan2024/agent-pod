@@ -61,6 +61,14 @@ export class MockAdapter {
           const { spawn } = require('node:child_process');
           spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
         }
+        if (input.includes('__OVERFLOW_EVENTS_CUMULATIVE__')) {
+          const chunk = 'Y'.repeat(100000);
+          for (let i = 0; i < 95; i++) {
+            process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'c_' + i, type: 'agent_message', text: chunk } }) + '\\n');
+          }
+          process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+          return;
+        }
         if (input.includes('__OVERFLOW_EVENTS__')) {
           const big = 'X'.repeat(600000);
           process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'big', type: 'agent_message', text: big } }) + '\\n');

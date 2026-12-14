@@ -112,6 +112,18 @@ if (!classification.requiresTicket) {
 const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '';
 const toolCallId = typeof payload.toolCall?.id === 'string' ? payload.toolCall.id.trim() : '';
 
+// Extract trusted host-injected workspace roots from Antigravity PreToolUse payload (workspacePaths + cwd).
+// These cannot be forged by MCP/LLM arguments!
+const trustedWorkspaceRoots = [];
+if (Array.isArray(payload.workspacePaths)) {
+  for (const p of payload.workspacePaths) {
+    if (typeof p === 'string' && p.trim()) trustedWorkspaceRoots.push(p.trim());
+  }
+}
+if (typeof payload.cwd === 'string' && payload.cwd.trim()) {
+  trustedWorkspaceRoots.push(payload.cwd.trim());
+}
+
 if (!conversationId || !toolCallId) {
   process.stdout.write(
     JSON.stringify({
@@ -143,6 +155,7 @@ try {
       expected_action: classification.expectedAction,
       target_resource_id: classification.targetResourceId,
       args_sha256: argsSha256,
+      trusted_workspace_roots: [...new Set(trustedWorkspaceRoots)],
     },
     { timeoutMs: 3000 }
   );

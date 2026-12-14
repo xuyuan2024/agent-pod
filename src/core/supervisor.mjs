@@ -1,9 +1,14 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { buildSafeChildEnv } from './adapters/base.mjs';
 import { signSupervisorReceipt } from './crypto.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const WORKER_GATE_SCRIPT = join(__dirname, 'worker_gate.mjs');
 
 const MAX_EVENTS_FILE_BYTES = 8 * 1024 * 1024; // Hard 8 MiB events.jsonl cap
 const MAX_SINGLE_EVENT_LINE_BYTES = 512 * 1024; // Hard 512 KiB single-line cap
@@ -58,7 +63,7 @@ let timedOut = false;
 let eventsOverflow = false;
 let workerPgid = null;
 
-// Register signal handlers BEFORE reading stdin or spawning child!
+// Register signal handlers BEFORE reading stdin or spawning worker gate!
 const handleAbortSignal = async () => {
   if (cancelled) return;
   cancelled = true;
@@ -99,7 +104,7 @@ writeFileSync(eventsPath, '', { mode: 0o600 });
 const supervisorLstart = getProcessLstart(process.pid);
 const startedAt = Date.now();
 
-// Write pre-spawn metaPath FIRST so Hub has verified supervisor_pid & supervisor_lstart even if crash occurs mid-spawn!
+// Write pre-spawn metaPath FIRST so Hub has verified supervisor_pid & supervisor_lstart even before gate spawn!
 writeJsonAtomic(metaPath, {
   task_id: taskId,
   run_id: runId,
@@ -120,14 +125,21 @@ let eventsWriteError = null;
 let stdoutLineCount = 0;
 let stderrTail = '';
 
-let child;
+let gate;
 try {
-  child = spawn(cmd, args, {
-    cwd,
-    env: safeEnv,
-    detached: true,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  // Spawn detached PGID-leader startup barrier (fd 3 = control gate):
+  // Real provider binary CANNOT start until supervisor persists worker_pgid + worker_lstart to meta.json
+  // and explicitly writes the GO command on fd 3!
+  gate = spawn(
+    process.execPath,
+    ['--no-warnings', WORKER_GATE_SCRIPT, `--attempt-id=${attemptId}`],
+    {
+      cwd,
+      env: safeEnv,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+    }
+  );
 } catch (spawnErr) {
   const errReceipt = signSupervisorReceipt(receiptHmacKey, {
     task_id: taskId,
@@ -154,9 +166,10 @@ try {
   process.exit(0);
 }
 
-workerPgid = child.pid || null;
+workerPgid = gate.pid || null;
 const workerLstart = workerPgid ? getProcessLstart(workerPgid) : null;
 
+// Persist complete worker_pgid + worker_lstart atomically BEFORE releasing the startup barrier!
 writeJsonAtomic(metaPath, {
   task_id: taskId,
   run_id: runId,
@@ -170,20 +183,32 @@ writeJsonAtomic(metaPath, {
   started_at: startedAt,
 });
 
-if (cancelled && workerPgid) {
-  await terminateProcessGroup(workerPgid, 500);
+const controlPipe = gate.stdio[3];
+controlPipe.on('error', () => {});
+
+// Optional deterministic test hook: abort before releasing gate to prove provider NEVER starts!
+const abortBeforeGate = process.env.AGENT_POD_TEST_ABORT_BEFORE_GATE === '1';
+
+if (cancelled || abortBeforeGate || !workerPgid || !workerLstart) {
+  // Close control pipe WITHOUT sending GO -> worker_gate exits cleanly without ever spawning provider!
+  controlPipe.end();
+  gate.stdin.end();
+  if (abortBeforeGate) {
+    process.exit(99);
+  }
+} else {
+  controlPipe.end(JSON.stringify({ go: true, cmd, args, cwd }) + '\n');
+  if (typeof stdinPrompt === 'string' && stdinPrompt.length > 0) {
+    gate.stdin.on('error', () => {});
+    gate.stdin.write(stdinPrompt);
+  }
+  gate.stdin.end();
 }
 
 const timeoutTimer = setTimeout(async () => {
   timedOut = true;
   await terminateProcessGroup(workerPgid, 1200);
 }, timeoutMs);
-
-if (typeof stdinPrompt === 'string' && stdinPrompt.length > 0) {
-  child.stdin.on('error', () => {});
-  child.stdin.write(stdinPrompt);
-}
-child.stdin.end();
 
 const stdoutDecoder = new StringDecoder('utf8');
 let stdoutLineBuf = '';
@@ -217,7 +242,7 @@ function handleEventLine(rawLine) {
 }
 
 const stdoutEndPromise = new Promise((resolve) => {
-  child.stdout.on('data', (chunk) => {
+  gate.stdout.on('data', (chunk) => {
     if (eventsOverflow) return;
     stdoutLineBuf += stdoutDecoder.write(chunk);
     let nlIdx;
@@ -237,7 +262,7 @@ const stdoutEndPromise = new Promise((resolve) => {
       void terminateProcessGroup(workerPgid, 400);
     }
   });
-  child.stdout.once('end', () => {
+  gate.stdout.once('end', () => {
     if (!eventsOverflow) {
       stdoutLineBuf += stdoutDecoder.end();
       if (stdoutLineBuf.length > 0) {
@@ -248,21 +273,21 @@ const stdoutEndPromise = new Promise((resolve) => {
     stdoutClosed = true;
     resolve();
   });
-  child.stdout.once('error', () => {
+  gate.stdout.once('error', () => {
     stdoutClosed = true;
     resolve();
   });
 });
 
-child.stderr.on('data', (chunk) => {
+gate.stderr.on('data', (chunk) => {
   stderrTail = (stderrTail + chunk.toString('utf8')).slice(-32768);
 });
 
 const exitResult = await new Promise((resolve) => {
-  child.on('error', (err) => {
+  gate.on('error', (err) => {
     resolve({ code: -1, signal: null, spawnError: String(err?.message || err) });
   });
-  child.on('close', (code, signal) => {
+  gate.on('close', (code, signal) => {
     resolve({ code: code ?? -1, signal: signal || null, spawnError: null });
   });
 });

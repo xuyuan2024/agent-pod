@@ -1,11 +1,14 @@
 import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { HubRpcClient } from './client.mjs';
 import { truncateUtf8ByBytes } from '../core/hub.mjs';
 import { TASK_CARD_URI, renderTaskCardHtml } from './ui/task_card.mjs';
 import { WORKBENCH_URI, renderWorkbenchHtml } from './ui/workbench.mjs';
 
-const MAX_CALL_TOOL_RESULT_BYTES = 700 * 1024;
-const MAX_SERIALIZED_JSONRPC_BYTES = 900 * 1024; // Hard final wire limit strictly below 1 MiB MCP Apps cap!
+export const MAX_CALL_TOOL_RESULT_BYTES = 700 * 1024;
+export const MAX_SERIALIZED_JSONRPC_BYTES = 900 * 1024; // Hard final wire limit (including '\n') strictly below 1 MiB MCP Apps cap!
+const MAX_JSONRPC_ID_BYTES = 128;
+
 const hubClient = new HubRpcClient({ role: 'mcp' });
 
 const TOOLS = [
@@ -38,7 +41,7 @@ const TOOLS = [
         },
         thread_id: { type: 'string', description: 'Optional logical Thread ID to continue.' },
         title: { type: 'string', description: 'Optional short title when creating a new Thread.' },
-        cwd: { type: 'string', description: 'Absolute workspace directory for read-only inspection.' },
+        cwd: { type: 'string', description: 'Absolute workspace directory within trusted host/admin workspaces for read-only inspection.' },
         idempotency_key: { type: 'string', description: 'Optional client idempotency key preventing duplicate runs.' },
         wait_seconds: { type: 'number', description: 'Seconds to wait inline before returning RUNNING (0..90, default 45).' },
         ephemeral: { type: 'boolean', description: 'If true, avoids persisting underlying provider session file.' },
@@ -156,6 +159,15 @@ function stripUiTokensForModel(val) {
   return out;
 }
 
+export function sanitizeJsonRpcId(id) {
+  if (id === null || id === undefined) return { valid: true, id: null };
+  if (typeof id === 'number' && Number.isFinite(id)) return { valid: true, id };
+  if (typeof id === 'string' && Buffer.byteLength(id, 'utf8') <= MAX_JSONRPC_ID_BYTES) {
+    return { valid: true, id };
+  }
+  return { valid: false, id: null };
+}
+
 function buildBoundedToolResult(data, isAppOnly) {
   const modelSafe = isAppOnly ? { ok: true } : stripUiTokensForModel(data);
   let text = JSON.stringify(modelSafe, null, 2);
@@ -195,29 +207,69 @@ function buildBoundedToolResult(data, isAppOnly) {
 }
 
 /**
- * Final wire-level JSON-RPC serializer enforcing a hard < 900 KiB ceiling across ALL responses
- * (including normal results, resources, and error payloads!).
+ * Pure wire-level JSON-RPC serializer guaranteeing:
+ * 1) Total UTF-8 bytes INCLUDING trailing `\n` NEVER exceeds `maxBytes` (default 900 KiB).
+ * 2) JSON-RPC protocol `error` frames retain `error` shape when truncated (never silently turned into `result`).
+ * 3) Degraded fallback frames are re-verified against `maxBytes` with an absolute tiny static fallback.
  */
-function sendJsonRpc(obj) {
-  let serialized = JSON.stringify(obj);
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_SERIALIZED_JSONRPC_BYTES) {
-    const fallbackPayload = {
-      truncated_by_wire_cap: true,
-      task_id: obj?.result?.structuredContent?.task_id || null,
-      status: obj?.result?.structuredContent?.status || null,
-      notice: 'Response exceeded 900 KiB MCP wire safety cap; fetch paginated chunks via pod_task(action="result", run_id=..., offset=...).',
-    };
-    serialized = JSON.stringify({
+export function serializeBoundedJsonRpc(obj, maxBytes = MAX_SERIALIZED_JSONRPC_BYTES) {
+  const safeIdCheck = sanitizeJsonRpcId(obj?.id);
+  const safeId = safeIdCheck.id;
+  const normalized = { ...obj, jsonrpc: '2.0', id: safeId };
+
+  let wire = JSON.stringify(normalized) + '\n';
+  if (Buffer.byteLength(wire, 'utf8') <= maxBytes) {
+    return wire;
+  }
+
+  if (normalized.error && typeof normalized.error === 'object') {
+    const code = typeof normalized.error.code === 'number' ? normalized.error.code : -32603;
+    const msg = truncateUtf8ByBytes(String(normalized.error.message || 'Internal error'), 4096).text;
+    wire = JSON.stringify({ jsonrpc: '2.0', id: safeId, error: { code, message: msg } }) + '\n';
+    if (Buffer.byteLength(wire, 'utf8') <= maxBytes) {
+      return wire;
+    }
+    return JSON.stringify({ jsonrpc: '2.0', id: null, error: { code, message: 'Error truncated' } }) + '\n';
+  }
+
+  const rawTaskId = obj?.result?.structuredContent?.task_id;
+  const rawStatus = obj?.result?.structuredContent?.status;
+  const fallbackPayload = {
+    truncated_by_wire_cap: true,
+    task_id: typeof rawTaskId === 'string' ? truncateUtf8ByBytes(rawTaskId, 64).text : null,
+    status: typeof rawStatus === 'string' ? truncateUtf8ByBytes(rawStatus, 32).text : null,
+    notice: 'Response exceeded 900 KiB MCP wire safety cap; fetch paginated chunks via pod_task(action="result", run_id=..., offset=...).',
+  };
+  wire =
+    JSON.stringify({
       jsonrpc: '2.0',
-      id: obj?.id ?? null,
+      id: safeId,
       result: {
         isError: Boolean(obj?.result?.isError),
-        content: [{ type: 'text', text: JSON.stringify(fallbackPayload, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(fallbackPayload) }],
         structuredContent: fallbackPayload,
       },
-    });
+    }) + '\n';
+  if (Buffer.byteLength(wire, 'utf8') <= maxBytes) {
+    return wire;
   }
-  process.stdout.write(serialized + '\n');
+
+  // Absolute mathematical floor (< 180 bytes)
+  return (
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: null,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: '{"truncated_by_wire_cap":true}' }],
+        structuredContent: { truncated_by_wire_cap: true },
+      },
+    }) + '\n'
+  );
+}
+
+function sendJsonRpc(obj) {
+  process.stdout.write(serializeBoundedJsonRpc(obj));
 }
 
 async function handleToolCall(name, args) {
@@ -276,116 +328,135 @@ async function handleToolCall(name, args) {
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function startStdioServer() {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-rl.on('line', async (line) => {
-  if (!line.trim()) return;
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    return;
-  }
+  rl.on('line', async (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      return;
+    }
 
-  if (msg.method === 'initialize') {
-    sendJsonRpc({
-      jsonrpc: '2.0',
-      id: msg.id,
-      result: {
-        protocolVersion: msg.params?.protocolVersion || '2025-03-26',
-        capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'agent-pod-hub', version: '0.1.2' },
-      },
-    });
-    return;
-  }
+    if (!('id' in msg)) {
+      return;
+    }
 
-  if (!('id' in msg)) {
-    return;
-  }
-
-  if (msg.method === 'tools/list') {
-    sendJsonRpc({ jsonrpc: '2.0', id: msg.id, result: { tools: TOOLS } });
-    return;
-  }
-
-  if (msg.method === 'resources/list') {
-    sendJsonRpc({
-      jsonrpc: '2.0',
-      id: msg.id,
-      result: {
-        resources: [
-          {
-            uri: TASK_CARD_URI,
-            name: 'Agent Pod Task Execution Card',
-            mimeType: 'text/html;profile=mcp-app',
-            _meta: { ui: { prefersBorder: true } },
-          },
-          {
-            uri: WORKBENCH_URI,
-            name: 'Agent Pod Workbench',
-            mimeType: 'text/html;profile=mcp-app',
-            _meta: { ui: { prefersBorder: false } },
-          },
-        ],
-      },
-    });
-    return;
-  }
-
-  if (msg.method === 'resources/read') {
-    const uri = msg.params?.uri;
-    if (uri !== TASK_CARD_URI && uri !== WORKBENCH_URI) {
+    const idCheck = sanitizeJsonRpcId(msg.id);
+    if (!idCheck.valid) {
       sendJsonRpc({
         jsonrpc: '2.0',
-        id: msg.id,
-        error: { code: -32602, message: `Unknown UI resource URI: ${uri}` },
+        id: null,
+        error: { code: -32600, message: 'Invalid JSON-RPC id (must be null, finite number, or string <= 128 UTF-8 bytes)' },
       });
       return;
     }
-    const html = uri === WORKBENCH_URI ? renderWorkbenchHtml() : renderTaskCardHtml();
-    sendJsonRpc({
-      jsonrpc: '2.0',
-      id: msg.id,
-      result: {
-        contents: [{ uri, mimeType: 'text/html;profile=mcp-app', text: html }],
-      },
-    });
-    return;
-  }
 
-  if (msg.method === 'tools/call') {
-    const toolName = String(msg.params?.name || '');
-    const isAppOnly = toolName.startsWith('pod_app_');
-    try {
-      const data = await handleToolCall(toolName, msg.params?.arguments || {});
+    if (msg.method === 'initialize') {
       sendJsonRpc({
         jsonrpc: '2.0',
-        id: msg.id,
-        result: buildBoundedToolResult(data, isAppOnly),
-      });
-    } catch (err) {
-      const errMsg = truncateUtf8ByBytes(String(err?.message || err), 16 * 1024).text;
-      const errPayload = {
-        error: errMsg,
-        code: String(err?.code || 'TOOL_ERROR').slice(0, 80),
-      };
-      sendJsonRpc({
-        jsonrpc: '2.0',
-        id: msg.id,
+        id: idCheck.id,
         result: {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify(errPayload, null, 2) }],
-          structuredContent: errPayload,
+          protocolVersion: msg.params?.protocolVersion || '2025-03-26',
+          capabilities: { tools: {}, resources: {} },
+          serverInfo: { name: 'agent-pod-hub', version: '0.1.3' },
         },
       });
+      return;
     }
-    return;
-  }
 
-  sendJsonRpc({
-    jsonrpc: '2.0',
-    id: msg.id,
-    error: { code: -32601, message: `Method not found: ${msg.method}` },
+    if (msg.method === 'tools/list') {
+      sendJsonRpc({ jsonrpc: '2.0', id: idCheck.id, result: { tools: TOOLS } });
+      return;
+    }
+
+    if (msg.method === 'resources/list') {
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id: idCheck.id,
+        result: {
+          resources: [
+            {
+              uri: TASK_CARD_URI,
+              name: 'Agent Pod Task Execution Card',
+              mimeType: 'text/html;profile=mcp-app',
+              _meta: { ui: { prefersBorder: true } },
+            },
+            {
+              uri: WORKBENCH_URI,
+              name: 'Agent Pod Workbench',
+              mimeType: 'text/html;profile=mcp-app',
+              _meta: { ui: { prefersBorder: false } },
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (msg.method === 'resources/read') {
+      const uri = msg.params?.uri;
+      if (uri !== TASK_CARD_URI && uri !== WORKBENCH_URI) {
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id: idCheck.id,
+          error: { code: -32602, message: `Unknown UI resource URI: ${uri}` },
+        });
+        return;
+      }
+      const html = uri === WORKBENCH_URI ? renderWorkbenchHtml() : renderTaskCardHtml();
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id: idCheck.id,
+        result: {
+          contents: [{ uri, mimeType: 'text/html;profile=mcp-app', text: html }],
+        },
+      });
+      return;
+    }
+
+    if (msg.method === 'tools/call') {
+      const toolName = String(msg.params?.name || '');
+      const isAppOnly = toolName.startsWith('pod_app_');
+      try {
+        const data = await handleToolCall(toolName, msg.params?.arguments || {});
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id: idCheck.id,
+          result: buildBoundedToolResult(data, isAppOnly),
+        });
+      } catch (err) {
+        const errMsg = truncateUtf8ByBytes(String(err?.message || err), 16 * 1024).text;
+        const errPayload = {
+          error: errMsg,
+          code: String(err?.code || 'TOOL_ERROR').slice(0, 80),
+        };
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id: idCheck.id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify(errPayload, null, 2) }],
+            structuredContent: errPayload,
+          },
+        });
+      }
+      return;
+    }
+
+    sendJsonRpc({
+      jsonrpc: '2.0',
+      id: idCheck.id,
+      error: { code: -32601, message: `Method not found: ${msg.method}` },
+    });
   });
-});
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startStdioServer();
+}

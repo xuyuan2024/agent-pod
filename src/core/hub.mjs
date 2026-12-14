@@ -9,7 +9,13 @@ import {
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveDataPaths, validateSafeWorkspaceCwd } from './config.mjs';
+import {
+  resolveDataPaths,
+  validateSafeWorkspaceCwd,
+  validateAuthorizedWorkspaceCwd,
+  loadAdminTrustedWorkspaces,
+  saveAdminTrustedWorkspaces,
+} from './config.mjs';
 import { ExclusiveHubLock } from './lock.mjs';
 import { openStateDb } from './db.mjs';
 import {
@@ -102,41 +108,48 @@ function isVerifiedSupervisorProcess(pid, attemptId, expectedLstart = null) {
 }
 
 /**
- * Fail-closed worker process-group verification:
- * Refuses to signal any PGID unless `expectedWorkerLstart` was recorded by supervisor meta.json.
- * If PGID leader is alive, its `lstart` MUST exist and equal `expectedWorkerLstart`.
- * If PGID leader exited leaving orphan descendants, POSIX prevents PID recycling of `pgid` while the group lives;
- * we additionally verify group membership via `ps -g` and ensure Hub's own PGID is never targeted.
+ * Strict fail-closed worker process-group identity verification (P1-05):
+ * Uses the `worker_gate.mjs` PGID leader carrying `--attempt-id=<attemptId>` and `worker_lstart`.
+ * Returns:
+ *   - 'DEAD': PGID has no living processes
+ *   - 'VERIFIED_ALIVE': PGID leader is alive with exact worker_lstart AND `--attempt-id=<attemptId>`
+ *   - 'UNVERIFIED_ALIVE': PGID has living processes whose continuity with this Attempt cannot be proven
+ *                         (missing lstart, dead leader, or recycled PID/PGID) -> NEVER blindly signal!
  */
-function isVerifiedWorkerPgid(pgid, expectedWorkerLstart = null) {
-  if (!pgid || pgid <= 1 || pgid === process.pid || !expectedWorkerLstart) return false;
-  if (!isPgidAlive(pgid)) return false;
-
-  if (isPidAlive(pgid)) {
-    const actualLstart = getProcessPsField(pgid, 'lstart');
-    if (!actualLstart || actualLstart !== expectedWorkerLstart) {
-      return false;
-    }
-    return true;
+function verifyWorkerPgidIdentity(pgid, attemptId, expectedWorkerLstart = null) {
+  if (!pgid || pgid <= 1 || pgid === process.pid) {
+    return { state: 'DEAD', reason: null };
   }
-
-  try {
-    const groupOut = execFileSync('/bin/ps', ['-g', String(pgid), '-o', 'pid=,pgid='], {
-      encoding: 'utf8',
-      timeout: 1500,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    if (!groupOut) return false;
-    const rows = groupOut
-      .split('\n')
-      .map((l) => l.trim().split(/\s+/).map(Number))
-      .filter((pair) => pair.length === 2 && pair[1] === pgid);
-    if (rows.length === 0) return false;
-    if (rows.some(([memberPid]) => memberPid === process.pid || memberPid <= 1)) return false;
-    return true;
-  } catch {
-    return false;
+  if (!isPgidAlive(pgid)) {
+    return { state: 'DEAD', reason: null };
   }
+  if (!expectedWorkerLstart || !attemptId) {
+    return {
+      state: 'UNVERIFIED_ALIVE',
+      reason: 'Missing expected worker_lstart or attempt_id; refusing to signal unverified PGID',
+    };
+  }
+  if (!isPidAlive(pgid)) {
+    return {
+      state: 'UNVERIFIED_ALIVE',
+      reason: `PGID ${pgid} leader exited while group still exists; continuity with attempt ${attemptId} cannot be proven`,
+    };
+  }
+  const actualLstart = getProcessPsField(pgid, 'lstart');
+  const cmdline = getProcessPsField(pgid, 'command');
+  if (
+    !actualLstart ||
+    actualLstart !== expectedWorkerLstart ||
+    !cmdline ||
+    !cmdline.includes('worker_gate.mjs') ||
+    !cmdline.includes(`--attempt-id=${attemptId}`)
+  ) {
+    return {
+      state: 'UNVERIFIED_ALIVE',
+      reason: `PGID ${pgid} leader identity mismatch (lstart/cmdline does not match attempt ${attemptId})`,
+    };
+  }
+  return { state: 'VERIFIED_ALIVE', reason: null };
 }
 
 async function fenceWorkerProcesses({
@@ -147,7 +160,8 @@ async function fenceWorkerProcesses({
   attemptId = null,
 }) {
   const canKillSup = isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart);
-  const canKillPgid = isVerifiedWorkerPgid(workerPgid, workerLstart);
+  const pgCheck = verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart);
+  const canKillPgid = pgCheck.state === 'VERIFIED_ALIVE';
 
   if (canKillPgid) {
     try { process.kill(-workerPgid, 'SIGTERM'); } catch {}
@@ -155,22 +169,38 @@ async function fenceWorkerProcesses({
   if (canKillSup) {
     try { process.kill(supervisorPid, 'SIGTERM'); } catch {}
   }
-  if (!canKillPgid && !canKillSup) return;
 
-  const deadline = Date.now() + 1500;
-  while (Date.now() < deadline) {
-    const pgAlive = canKillPgid ? isVerifiedWorkerPgid(workerPgid, workerLstart) : false;
-    const supAlive = canKillSup ? isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart) : false;
-    if (!pgAlive && !supAlive) return;
-    await new Promise((r) => setTimeout(r, 75));
+  if (canKillPgid || canKillSup) {
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      const pgNow = canKillPgid ? verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart) : { state: 'DEAD' };
+      const supAlive = canKillSup ? isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart) : false;
+      if (pgNow.state === 'DEAD' && !supAlive) break;
+      await new Promise((r) => setTimeout(r, 75));
+    }
+
+    if (canKillPgid && verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart).state === 'VERIFIED_ALIVE') {
+      try { process.kill(-workerPgid, 'SIGKILL'); } catch {}
+    }
+    if (canKillSup && isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart)) {
+      try { process.kill(supervisorPid, 'SIGKILL'); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 60));
   }
 
-  if (canKillPgid && isVerifiedWorkerPgid(workerPgid, workerLstart)) {
-    try { process.kill(-workerPgid, 'SIGKILL'); } catch {}
+  const finalPg = verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart);
+  const finalSupAlive = isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart);
+  if (finalPg.state === 'UNVERIFIED_ALIVE') {
+    return { fenced: false, unverifiedAlive: true, reason: finalPg.reason };
   }
-  if (canKillSup && isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart)) {
-    try { process.kill(supervisorPid, 'SIGKILL'); } catch {}
+  if (finalPg.state === 'VERIFIED_ALIVE' || finalSupAlive) {
+    return {
+      fenced: false,
+      unverifiedAlive: true,
+      reason: 'Worker or supervisor remained alive after SIGKILL fencing attempt',
+    };
   }
+  return { fenced: true, unverifiedAlive: false, reason: null };
 }
 
 export function truncateUtf8ByBytes(text, maxBytes) {
@@ -505,16 +535,25 @@ export class AgentPodHub {
       const workerLstart = meta?.worker_lstart || null;
 
       const verifiedSupAlive = isVerifiedSupervisorProcess(supPid, run.attempt_id, supLstart);
-      const verifiedPgidAlive = isVerifiedWorkerPgid(pgid, workerLstart);
-      const wasStillRunningAtBoot = verifiedSupAlive || verifiedPgidAlive;
+      const pgBefore = verifyWorkerPgidIdentity(pgid, run.attempt_id, workerLstart);
+      const wasStillRunningAtBoot = verifiedSupAlive || pgBefore.state !== 'DEAD';
 
-      await fenceWorkerProcesses({
+      const fenceRes = await fenceWorkerProcesses({
         supervisorPid: supPid,
         supervisorLstart: supLstart,
         workerPgid: pgid,
         workerLstart,
         attemptId: run.attempt_id,
       });
+
+      if (fenceRes.unverifiedAlive) {
+        const parentTaskRow = this.db.prepare('SELECT thread_id FROM tasks WHERE task_id = ?').get(run.task_id);
+        if (parentTaskRow) {
+          this.db
+            .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND bot_slug = ? AND status = 'ACTIVE'")
+            .run(Date.now(), parentTaskRow.thread_id, run.bot_slug);
+        }
+      }
 
       const verified = this.#verifyAndParseRunArtifacts({
         providerId: run.provider,
@@ -529,14 +568,16 @@ export class AgentPodHub {
         taskId: run.task_id,
         runId: run.run_id,
         attemptId: run.attempt_id,
-        verified: wasStillRunningAtBoot
+        verified: wasStillRunningAtBoot || fenceRes.unverifiedAlive
           ? { ...verified, validReceipt: null, integrityOk: false }
           : verified,
         supervisorPid: supPid,
         workerPgid: pgid,
-        forcedInterruptReason: wasStillRunningAtBoot
-          ? 'Hub restarted while worker was still active; orphan worker fenced.'
-          : null,
+        forcedInterruptReason: fenceRes.unverifiedAlive
+          ? `Fencing incomplete (${fenceRes.reason}); active provider session invalidated.`
+          : wasStillRunningAtBoot
+            ? 'Hub restarted while worker was still active; orphan worker fenced.'
+            : null,
       });
     }
 
@@ -938,6 +979,7 @@ export class AgentPodHub {
     expected_action,
     target_resource_id = null,
     args_sha256,
+    trusted_workspace_roots = [],
   }) {
     if (!conversation_id || typeof conversation_id !== 'string') {
       throw Object.assign(new Error('mintHookTicket requires non-empty conversation_id'), { code: 'INVALID_HOOK_REQUEST' });
@@ -951,6 +993,12 @@ export class AgentPodHub {
     if (!args_sha256 || typeof args_sha256 !== 'string' || args_sha256.length !== 64) {
       throw Object.assign(new Error('mintHookTicket requires 64-char hex args_sha256'), { code: 'INVALID_HOOK_REQUEST' });
     }
+
+    const sanitizedRoots = Array.isArray(trusted_workspace_roots)
+      ? trusted_workspace_roots
+          .filter((r) => typeof r === 'string' && r.trim().length > 0)
+          .slice(0, 32)
+      : [];
 
     const now = Date.now();
     this.db.prepare('DELETE FROM hook_tickets WHERE expires_at < ?').run(now - 3600_000);
@@ -972,8 +1020,8 @@ export class AgentPodHub {
     this.db
       .prepare(`
         INSERT INTO hook_tickets
-          (ticket_id, conversation_id, tool_call_id, expected_action, target_resource_id, args_sha256, origin, expires_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'user_request', ?, ?)
+          (ticket_id, conversation_id, tool_call_id, expected_action, target_resource_id, args_sha256, trusted_workspace_roots_json, origin, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'user_request', ?, ?)
       `)
       .run(
         ticketId,
@@ -982,6 +1030,7 @@ export class AgentPodHub {
         expected_action,
         target_resource_id ? String(target_resource_id) : null,
         args_sha256,
+        JSON.stringify(sanitizedRoots),
         now + ttlMs,
         now
       );
@@ -1053,10 +1102,17 @@ export class AgentPodHub {
       throw Object.assign(new Error('REPLAYED_HOOK_TICKET'), { code: 'REPLAYED_HOOK_TICKET' });
     }
 
+    let trustedWorkspaceRoots = [];
+    try {
+      const parsedRoots = JSON.parse(row.trusted_workspace_roots_json || '[]');
+      if (Array.isArray(parsedRoots)) trustedWorkspaceRoots = parsedRoots;
+    } catch {}
+
     return {
       callerRole: 'mcp_server',
       origin: row.origin,
       conversationId: row.conversation_id,
+      trustedWorkspaceRoots,
       authenticatedByHook: true,
     };
   }
@@ -1146,6 +1202,69 @@ export class AgentPodHub {
     };
   }
 
+  /**
+   * Defense-in-depth mixed-ownership guard (P0-01 / P1-08):
+   * Rejects MCP read or stateful continuation on any Thread that has ANY task owned by NULL or another conversation.
+   */
+  #assertThreadNotMixedOwnership(threadId, ctx) {
+    if (ctx.callerRole === 'local_admin') return;
+    if (!ctx.conversationId) {
+      throw Object.assign(new Error('RESOURCE_OWNERSHIP_DENIED: missing caller conversation'), {
+        code: 'RESOURCE_OWNERSHIP_DENIED',
+      });
+    }
+    const mixedTask = this.db
+      .prepare(`
+        SELECT 1 FROM tasks
+        WHERE thread_id = ?
+          AND (NULLIF(TRIM(caller_conversation_id), '') IS NULL OR TRIM(caller_conversation_id) != ?)
+        LIMIT 1
+      `)
+      .get(threadId, ctx.conversationId);
+    if (mixedTask) {
+      throw Object.assign(
+        new Error(`RESOURCE_OWNERSHIP_DENIED: Thread ${threadId} contains tasks from NULL or another conversation`),
+        { code: 'RESOURCE_OWNERSHIP_DENIED' }
+      );
+    }
+  }
+
+  /**
+   * Resolves & authorizes workspace cwd (P1-01):
+   * - `local_admin` enforces `validateSafeWorkspaceCwd` (never protected roots).
+   * - `mcp_server` enforces BOTH `requestedRealCwd ⊆ (hostWorkspacePaths ∪ adminTrustedWorkspaces)`
+   *   AND `requestedRealCwd ∩ protectedRoots = ∅`!
+   */
+  #resolveAuthorizedCwd(rawCwd, ctx) {
+    if (ctx.callerRole === 'local_admin') {
+      return validateSafeWorkspaceCwd(rawCwd || process.cwd(), this.paths);
+    }
+    const adminTrusted = loadAdminTrustedWorkspaces(this.paths);
+    const allTrusted = [...(ctx.trustedWorkspaceRoots || []), ...adminTrusted];
+    const requested = rawCwd || ctx.trustedWorkspaceRoots?.[0] || '';
+    return validateAuthorizedWorkspaceCwd(requested, this.paths, allTrusted);
+  }
+
+  listTrustedWorkspaces() {
+    return { trusted_workspaces: loadAdminTrustedWorkspaces(this.paths) };
+  }
+
+  addTrustedWorkspace({ path: targetPath }) {
+    const existing = loadAdminTrustedWorkspaces(this.paths);
+    const updated = saveAdminTrustedWorkspaces(this.paths, [...existing, targetPath]);
+    return { trusted_workspaces: updated };
+  }
+
+  removeTrustedWorkspace({ path: targetPath }) {
+    const realTarget = validateSafeWorkspaceCwd(targetPath, this.paths);
+    const existing = loadAdminTrustedWorkspaces(this.paths);
+    const updated = saveAdminTrustedWorkspaces(
+      this.paths,
+      existing.filter((p) => p !== realTarget)
+    );
+    return { trusted_workspaces: updated };
+  }
+
   // --- Public Domain Operations ---
 
   listAgents() {
@@ -1166,10 +1285,22 @@ export class AgentPodHub {
       if (!existing) {
         throw Object.assign(new Error(`Thread not found: ${thread_id}`), { code: 'THREAD_NOT_FOUND' });
       }
-      this.#assertConversationOwnership(existing.owner_conversation_id, ctx, `Thread ${thread_id}`);
+      if (ctx.callerRole === 'local_admin') {
+        if (existing.owner_conversation_id && ctx.conversationId !== existing.owner_conversation_id) {
+          throw Object.assign(
+            new Error(
+              `THREAD_OWNERSHIP_MIX_DENIED: refusing to mix unowned/foreign admin task into conversation-owned Thread ${thread_id}`
+            ),
+            { code: 'THREAD_OWNERSHIP_MIX_DENIED' }
+          );
+        }
+      } else {
+        this.#assertConversationOwnership(existing.owner_conversation_id, ctx, `Thread ${thread_id}`);
+        this.#assertThreadNotMixedOwnership(thread_id, ctx);
+      }
       return existing;
     }
-    const safeDefaultCwd = default_cwd ? validateSafeWorkspaceCwd(default_cwd, this.paths) : null;
+    const safeDefaultCwd = default_cwd ? this.#resolveAuthorizedCwd(default_cwd, ctx) : null;
     const newId = `thr_${randomUUID().slice(0, 12)}`;
     this.db
       .prepare(`
@@ -1216,6 +1347,7 @@ export class AgentPodHub {
       throw Object.assign(new Error(`Thread not found: ${thread_id}`), { code: 'THREAD_NOT_FOUND' });
     }
     this.#assertConversationOwnership(thread.owner_conversation_id, ctx, `Thread ${thread_id}`);
+    this.#assertThreadNotMixedOwnership(thread_id, ctx);
 
     const startOffset = Math.max(0, Number(offset) || 0);
     const maxCount = Math.min(Math.max(1, Number(limit) || 30), 50);
@@ -1306,6 +1438,7 @@ export class AgentPodHub {
       throw Object.assign(new Error(`Task not found: ${parentTaskId}`), { code: 'TASK_NOT_FOUND' });
     }
     this.#assertConversationOwnership(parentTask.caller_conversation_id, ctx, `Task ${parentTaskId}`);
+    this.#assertThreadNotMixedOwnership(parentTask.thread_id, ctx);
 
     const parentRuns = this.db
       .prepare('SELECT bot_slug FROM task_runs WHERE task_id = ? ORDER BY round_num, run_id')
@@ -1366,7 +1499,7 @@ export class AgentPodHub {
       );
     }
 
-    const cwd = validateSafeWorkspaceCwd(params.cwd || process.cwd(), this.paths);
+    const cwd = this.#resolveAuthorizedCwd(params.cwd, ctx);
     const writePolicy = params.write_policy || 'readonly';
     if (writePolicy !== 'readonly') {
       throw Object.assign(new Error('Phase 1 enforces write_policy="readonly" across external tasks'), {
@@ -1828,6 +1961,7 @@ export class AgentPodHub {
       .prepare("SELECT * FROM task_runs WHERE task_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')")
       .all(targetTask.task_id);
 
+    const unverifiedRuns = new Map(); // run_id -> reason
     for (const r of runs) {
       const meta = this.#readRunMeta(r.meta_path, r.attempt_id);
       const supPid = r.supervisor_pid || meta?.supervisor_pid || null;
@@ -1835,7 +1969,7 @@ export class AgentPodHub {
       const pgid = r.worker_pgid || meta?.worker_pgid || null;
       const workerLstart = meta?.worker_lstart || null;
 
-      await fenceWorkerProcesses({
+      const fenceRes = await fenceWorkerProcesses({
         supervisorPid: supPid,
         supervisorLstart: supLstart,
         workerPgid: pgid,
@@ -1843,14 +1977,18 @@ export class AgentPodHub {
         attemptId: r.attempt_id,
       });
 
-      const active = this.activeSupervisors.get(r.run_id);
-      if (active && active.attemptId === r.attempt_id) {
-        this.#releaseRunLocks({
-          runId: r.run_id,
-          lockKey: active.lockKey,
-          turnKey: active.turnKey,
-          runTmpDir: active.runTmpDir,
-        });
+      if (fenceRes.unverifiedAlive) {
+        unverifiedRuns.set(r.run_id, fenceRes.reason || 'Unverified live worker process group');
+      } else {
+        const active = this.activeSupervisors.get(r.run_id);
+        if (active && active.attemptId === r.attempt_id) {
+          this.#releaseRunLocks({
+            runId: r.run_id,
+            lockKey: active.lockKey,
+            turnKey: active.turnKey,
+            runTmpDir: active.runTmpDir,
+          });
+        }
       }
     }
 
@@ -1859,13 +1997,28 @@ export class AgentPodHub {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       for (const r of runs) {
-        this.db
-          .prepare(`
-            UPDATE task_runs
-            SET status = 'CANCELLED', stage = 'cancelled', error_message = 'Cancelled', updated_at = ?, finished_at = ?
-            WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
-          `)
-          .run(now, now, r.run_id, r.attempt_id);
+        const unverifiedReason = unverifiedRuns.get(r.run_id);
+        if (unverifiedReason) {
+          this.db
+            .prepare(`
+              UPDATE task_runs
+              SET status = 'INTERRUPTED', stage = 'interrupted',
+                  error_message = ?, updated_at = ?, finished_at = ?
+              WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
+            `)
+            .run(`Fencing incomplete (${unverifiedReason}); active session invalidated.`, now, now, r.run_id, r.attempt_id);
+          this.db
+            .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND bot_slug = ? AND status = 'ACTIVE'")
+            .run(now, targetTask.thread_id, r.bot_slug);
+        } else {
+          this.db
+            .prepare(`
+              UPDATE task_runs
+              SET status = 'CANCELLED', stage = 'cancelled', error_message = 'Cancelled', updated_at = ?, finished_at = ?
+              WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
+            `)
+            .run(now, now, r.run_id, r.attempt_id);
+        }
       }
       parentStatus = this.#recomputeParentTaskStatusInTx(targetTask.task_id, now);
       this.db.exec('COMMIT;');
@@ -2194,6 +2347,12 @@ export class AgentPodHub {
           return await this.cancelTask(params, adminCtx);
         case 'create_thread':
           return this.createOrGetThread(params, adminCtx);
+        case 'list_trusted_workspaces':
+          return this.listTrustedWorkspaces();
+        case 'add_trusted_workspace':
+          return this.addTrustedWorkspace(params);
+        case 'remove_trusted_workspace':
+          return this.removeTrustedWorkspace(params);
       }
     }
 
