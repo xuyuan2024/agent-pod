@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -163,6 +163,7 @@ export function openStateDb(dbPath) {
       prompt TEXT NOT NULL,
       cwd TEXT NOT NULL,
       write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+      workspace_baseline_json TEXT,
       workspace_changes_json TEXT,
       status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
       error_message TEXT,
@@ -205,6 +206,26 @@ export function openStateDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, round_num);
     CREATE INDEX IF NOT EXISTS idx_task_runs_active_session ON task_runs(provider, provider_session_id, status);
+
+    -- 4b. Persistent workspace quarantine records (Phase 3.2.1 P0-01: survives Hub restarts until verified dead)
+    CREATE TABLE IF NOT EXISTS workspace_quarantines (
+      quarantine_id TEXT PRIMARY KEY,
+      cwd TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      run_id TEXT NOT NULL UNIQUE,
+      attempt_id TEXT NOT NULL,
+      supervisor_pid INTEGER,
+      supervisor_lstart TEXT,
+      worker_pgid INTEGER,
+      worker_lstart TEXT,
+      run_tmp_dir TEXT,
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'RELEASED')),
+      created_at INTEGER NOT NULL,
+      released_at INTEGER,
+      release_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_workspace_quarantines_active ON workspace_quarantines(status, cwd);
 
     -- 5. Transactional notification outbox (auto-wakeup OFF by default)
     CREATE TABLE IF NOT EXISTS delivery_outbox (
@@ -562,6 +583,7 @@ function runMigrations(db, prevVersion) {
           prompt TEXT NOT NULL,
           cwd TEXT NOT NULL,
           write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+          workspace_baseline_json TEXT,
           workspace_changes_json TEXT,
           status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
           error_message TEXT,
@@ -592,8 +614,40 @@ function runMigrations(db, prevVersion) {
       if (!taskCols.has('hop_depth')) db.exec('ALTER TABLE tasks ADD COLUMN hop_depth INTEGER NOT NULL DEFAULT 0;');
       if (!taskCols.has('bot_id')) db.exec('ALTER TABLE tasks ADD COLUMN bot_id TEXT;');
       if (!taskCols.has('group_id')) db.exec('ALTER TABLE tasks ADD COLUMN group_id TEXT;');
+      if (!taskCols.has('workspace_baseline_json')) db.exec('ALTER TABLE tasks ADD COLUMN workspace_baseline_json TEXT;');
       if (!taskCols.has('workspace_changes_json')) db.exec('ALTER TABLE tasks ADD COLUMN workspace_changes_json TEXT;');
     }
+
+    // Phase 3.2.1 (P0-01): Persistent workspace quarantine records surviving Hub restarts
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_quarantines (
+        quarantine_id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        run_id TEXT NOT NULL UNIQUE,
+        attempt_id TEXT NOT NULL,
+        supervisor_pid INTEGER,
+        supervisor_lstart TEXT,
+        worker_pgid INTEGER,
+        worker_lstart TEXT,
+        run_tmp_dir TEXT,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'RELEASED')),
+        created_at INTEGER NOT NULL,
+        released_at INTEGER,
+        release_reason TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_workspace_quarantines_active ON workspace_quarantines(status, cwd);
+    `);
+
+    // Phase 3.2.1 (P2-04): Fail-closed downgrade of any historical 'scoped_write' Bot policy -> 'readonly'
+    db.prepare(`
+      UPDATE bots
+      SET write_policy_max = 'readonly',
+          session_generation = session_generation + 1,
+          updated_at = ?
+      WHERE write_policy_max = 'scoped_write'
+    `).run(Date.now());
 
     // F-01: Drop legacy unique indexes FIRST inside the migration transaction BEFORE updating historical bot_slug/member_key,
     // so pre-rename + post-rename ACTIVE sessions on the same thread NEVER collide with idx_provider_sessions_one_active!

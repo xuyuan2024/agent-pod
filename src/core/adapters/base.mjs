@@ -19,13 +19,18 @@ const ALLOWED_PROVIDER_EXTRA_KEYS = new Set([
   'CODEX_HOME',
   'XDG_DATA_HOME',
   'XDG_CONFIG_HOME',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_NOSYSTEM',
+]);
+
+const ALLOWED_PATH_PREPENDS = new Set([
+  '/Library/Developer/CommandLineTools/usr/bin',
 ]);
 
 const STANDARD_BIN_DIRS = [
   '/opt/homebrew/opt/node@22/bin',
   '/opt/homebrew/bin',
   '/usr/local/bin',
-  '/Library/Developer/CommandLineTools/usr/bin',
   join(homedir(), '.local', 'bin'),
   join(homedir(), '.bun', 'bin'),
   '/usr/bin',
@@ -34,7 +39,7 @@ const STANDARD_BIN_DIRS = [
   '/sbin',
 ];
 
-export function buildSafeChildEnv({ runTmpDir, extraEnv = {} } = {}) {
+export function buildSafeChildEnv({ runTmpDir, extraEnv = {}, pathPrepend = [] } = {}) {
   const clean = {};
   for (const key of ALLOWED_HOST_ENV_KEYS) {
     if (typeof process.env[key] === 'string' && process.env[key].length > 0) {
@@ -42,12 +47,26 @@ export function buildSafeChildEnv({ runTmpDir, extraEnv = {} } = {}) {
     }
   }
   clean.HOME = clean.HOME || homedir();
-  clean.PATH = STANDARD_BIN_DIRS.join(':');
+  const dirs = [...STANDARD_BIN_DIRS];
+  if (Array.isArray(pathPrepend) && pathPrepend.length > 0) {
+    const validated = [];
+    for (const d of pathPrepend) {
+      const s = String(d || '');
+      if (!ALLOWED_PATH_PREPENDS.has(s)) {
+        throw new Error(`Refusing unapproved pathPrepend entry "${s}" for external agent`);
+      }
+      if (!dirs.includes(s)) validated.push(s);
+    }
+    const usrBinIdx = dirs.indexOf('/usr/bin');
+    if (usrBinIdx >= 0) {
+      dirs.splice(usrBinIdx, 0, ...validated);
+    } else {
+      dirs.push(...validated);
+    }
+  }
+  clean.PATH = dirs.join(':');
   clean.TERM = 'dumb';
   clean.NO_COLOR = '1';
-  // Prevent git from failing when $HOME is kernel-denied under macOS Seatbelt
-  clean.GIT_CONFIG_GLOBAL = '/dev/null';
-  clean.GIT_CONFIG_NOSYSTEM = '1';
   if (runTmpDir) {
     clean.TMPDIR = runTmpDir;
   }
@@ -55,7 +74,14 @@ export function buildSafeChildEnv({ runTmpDir, extraEnv = {} } = {}) {
     if (!ALLOWED_PROVIDER_EXTRA_KEYS.has(k)) {
       throw new Error(`Refusing unapproved extraEnv variable "${k}" for external agent`);
     }
-    clean[k] = String(v);
+    const strVal = String(v);
+    if (k === 'GIT_CONFIG_GLOBAL' && strVal !== '/dev/null') {
+      throw new Error(`Refusing non-null GIT_CONFIG_GLOBAL "${strVal}" for external agent`);
+    }
+    if (k === 'GIT_CONFIG_NOSYSTEM' && strVal !== '1') {
+      throw new Error(`Refusing invalid GIT_CONFIG_NOSYSTEM "${strVal}" for external agent`);
+    }
+    clean[k] = strVal;
   }
   return clean;
 }

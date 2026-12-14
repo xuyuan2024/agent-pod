@@ -952,9 +952,10 @@ export class BotManager {
         throw Object.assign(new Error(`Invalid Bot visibility: ${nextVisibility}`), { code: 'INVALID_PARAMS' });
       }
 
+      const currentEffectivePolicyMax = row.write_policy_max === 'workspace_write' ? 'workspace_write' : 'readonly';
       const nextWritePolicyMax = params.write_policy_max !== undefined
         ? String(params.write_policy_max)
-        : (row.write_policy_max || 'readonly');
+        : currentEffectivePolicyMax;
       if (!['readonly', 'workspace_write'].includes(nextWritePolicyMax)) {
         throw Object.assign(
           new Error(`FORBIDDEN_WRITE_POLICY: unsupported write_policy_max "${nextWritePolicyMax}" (allowed: readonly, workspace_write)`),

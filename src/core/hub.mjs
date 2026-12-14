@@ -1,10 +1,10 @@
 import net from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, readFileSync, writeFileSync, unlinkSync, chmodSync, mkdirSync, rmSync,
-  openSync, fstatSync, readSync, closeSync, realpathSync, mkdtempSync, readdirSync,
+  openSync, fstatSync, readSync, closeSync, realpathSync, mkdtempSync, readdirSync, lstatSync,
 } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
@@ -289,10 +289,48 @@ export function truncateUtf8ByBytes(text, maxBytes) {
   return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
 }
 
+function execFileAsync(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, opts, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      } else {
+        resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+      }
+    });
+  });
+}
+
+function parsePorcelainStatusEntries(porcelainText, cwd) {
+  const entries = {};
+  const lines = String(porcelainText || '').split(/\r?\n/).filter((l) => l.length >= 4);
+  for (let i = 0; i < lines.length && i < 500; i += 1) {
+    const line = lines[i];
+    const code = line.slice(0, 2);
+    let rawPath = line.slice(3);
+    const renameIdx = rawPath.indexOf(' -> ');
+    if (renameIdx >= 0) rawPath = rawPath.slice(renameIdx + 4);
+    if (rawPath.startsWith('"') && rawPath.endsWith('"')) {
+      rawPath = rawPath.slice(1, -1);
+    }
+    let sig = 'missing';
+    try {
+      const st = lstatSync(join(cwd, rawPath));
+      sig = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+    } catch {}
+    entries[rawPath] = { code, sig };
+  }
+  return entries;
+}
+
 export class AgentPodHub {
   constructor({
     dataDir,
     enableTestMock = process.env.AGENT_POD_ENABLE_TEST_MOCK === '1',
+    rwTmpRoot = null,
+    gitCaptureOptions = null,
   } = {}) {
     this.paths = resolveDataPaths(dataDir);
     this.lock = new ExclusiveHubLock(this.paths.lockDbPath);
@@ -364,10 +402,12 @@ export class AgentPodHub {
     this.activeProviderSessions = new Map(); // `${provider}:${uuid}` -> runId (ownership-tagged!)
     this.activeThreadBotTurns = new Map(); // `${threadId}::${memberKey}` -> runId (ownership-tagged!)
     this.activeWorkspaceWriteLocks = new Map(); // realCwd -> runId (ownership-tagged, prevents overlapping workspace_write!)
+    this.quarantinedRunTmpDirs = new Set(); // canonical runTmpDir paths pinned by active workspace quarantines
+    this.gitCaptureOptions = gitCaptureOptions || {};
     const realHomeForTmp = realpathSync(homedir());
     const osTmpCandidate = realpathSync(tmpdir());
     const safeTmpParent = isSubpathOrEqual(osTmpCandidate, realHomeForTmp) ? realpathSync('/tmp') : osTmpCandidate;
-    this.rwTmpRoot = join(
+    this.rwTmpRoot = rwTmpRoot || join(
       safeTmpParent,
       `agent-pod-rw-${createHash('sha256').update(this.paths.dataRoot).digest('hex').slice(0, 10)}`
     );
@@ -648,11 +688,44 @@ export class AgentPodHub {
       }
     }
 
+    // Phase 3.2.1 (P0-01): Reconcile persisted ACTIVE workspace quarantines FIRST across Hub restarts!
+    // Never release a quarantined workspace or delete its run_tmp_dir unless process fencing verifies DEAD!
+    const persistedQuarantines = this.db
+      .prepare("SELECT * FROM workspace_quarantines WHERE status = 'ACTIVE'")
+      .all();
+    const quarantinedRunIds = new Set();
+    for (const q of persistedQuarantines) {
+      const qFence = await fenceWorkerProcesses({
+        supervisorPid: q.supervisor_pid || null,
+        supervisorLstart: q.supervisor_lstart || null,
+        workerPgid: q.worker_pgid || null,
+        workerLstart: q.worker_lstart || null,
+        attemptId: q.attempt_id,
+      });
+      if (qFence.unverifiedAlive) {
+        quarantinedRunIds.add(q.run_id);
+        let qCwd = q.cwd;
+        try { qCwd = realpathSync(q.cwd); } catch {}
+        this.activeWorkspaceWriteLocks.set(qCwd, q.run_id);
+        if (q.run_tmp_dir) {
+          this.quarantinedRunTmpDirs.add(q.run_tmp_dir);
+        }
+      } else {
+        const relNow = Date.now();
+        this.db
+          .prepare("UPDATE workspace_quarantines SET status = 'RELEASED', released_at = ?, release_reason = 'verified_dead_on_recovery' WHERE quarantine_id = ?")
+          .run(relNow, q.quarantine_id);
+        if (q.run_tmp_dir) {
+          this.quarantinedRunTmpDirs.delete(q.run_tmp_dir);
+          try { rmSync(q.run_tmp_dir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+
     const residuals = this.db
       .prepare("SELECT * FROM task_runs WHERE status IN ('QUEUED', 'SPAWNING', 'RUNNING', 'RECOVERING')")
       .all();
 
-    const quarantinedRunIds = new Set();
     for (const run of residuals) {
       this.db
         .prepare("UPDATE task_runs SET status = 'RECOVERING', stage = 'recovering', updated_at = ? WHERE run_id = ? AND attempt_id = ?")
@@ -663,6 +736,7 @@ export class AgentPodHub {
       const supLstart = meta?.supervisor_lstart || null;
       const pgid = run.worker_pgid || meta?.worker_pgid || null;
       const workerLstart = meta?.worker_lstart || null;
+      const runTmpDir = meta?.run_tmp_dir || null;
 
       const verifiedSupAlive = isVerifiedSupervisorProcess(supPid, run.attempt_id, supLstart);
       const pgBefore = verifyWorkerPgidIdentity(pgid, run.attempt_id, workerLstart);
@@ -676,17 +750,41 @@ export class AgentPodHub {
         attemptId: run.attempt_id,
       });
 
-      const parentTaskRow = this.db.prepare('SELECT thread_id, write_policy, cwd FROM tasks WHERE task_id = ?').get(run.task_id);
+      const parentTaskRow = this.db
+        .prepare('SELECT thread_id, write_policy, cwd, workspace_baseline_json FROM tasks WHERE task_id = ?')
+        .get(run.task_id);
+      let parsedBaseline = null;
+      if (parentTaskRow?.workspace_baseline_json) {
+        try { parsedBaseline = JSON.parse(parentTaskRow.workspace_baseline_json); } catch {}
+      }
       if (fenceRes.unverifiedAlive) {
         quarantinedRunIds.add(run.run_id);
         if (parentTaskRow) {
-          this.db
-            .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
-            .run(Date.now(), parentTaskRow.thread_id, this.#memberKeyForRun(run));
-          if (parentTaskRow.write_policy === 'workspace_write' && parentTaskRow.cwd) {
-            let lockCwd = parentTaskRow.cwd;
-            try { lockCwd = realpathSync(parentTaskRow.cwd); } catch {}
-            this.activeWorkspaceWriteLocks.set(lockCwd, run.run_id);
+          const qNow = Date.now();
+          this.db.exec('BEGIN IMMEDIATE;');
+          try {
+            this.db
+              .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
+              .run(qNow, parentTaskRow.thread_id, this.#memberKeyForRun(run));
+            if (parentTaskRow.write_policy === 'workspace_write' && parentTaskRow.cwd) {
+              this.#recordWorkspaceQuarantineInTx({
+                cwd: parentTaskRow.cwd,
+                taskId: run.task_id,
+                runId: run.run_id,
+                attemptId: run.attempt_id,
+                supervisorPid: supPid,
+                supervisorLstart: supLstart,
+                workerPgid: pgid,
+                workerLstart,
+                runTmpDir,
+                reason: fenceRes.reason || 'Unverified live worker on Hub startup recovery',
+                now: qNow,
+              });
+            }
+            this.db.exec('COMMIT;');
+          } catch (qErr) {
+            try { this.db.exec('ROLLBACK;'); } catch {}
+            throw qErr;
           }
         }
       }
@@ -705,7 +803,7 @@ export class AgentPodHub {
         parentTaskRow?.write_policy === 'workspace_write' &&
         parentTaskRow.cwd
       )
-        ? this.#captureGitWorkspaceChanges(parentTaskRow.cwd, null)
+        ? await this.#captureGitWorkspaceChangesAsync(parentTaskRow.cwd, parsedBaseline)
         : null;
 
       this.#commitRunTerminalAndParent({
@@ -771,68 +869,287 @@ export class AgentPodHub {
     if (existsSync(this.rwTmpRoot)) {
       try {
         for (const entry of readdirSync(this.rwTmpRoot)) {
-          let keepQuarantined = false;
-          for (const qId of quarantinedRunIds) {
-            if (entry.startsWith(`${qId}_`)) {
-              keepQuarantined = true;
-              break;
+          const fullEntryPath = join(this.rwTmpRoot, entry);
+          let canonEntryPath = fullEntryPath;
+          try { canonEntryPath = realpathSync(fullEntryPath); } catch {}
+          let keepQuarantined = this.quarantinedRunTmpDirs.has(fullEntryPath) || this.quarantinedRunTmpDirs.has(canonEntryPath);
+          if (!keepQuarantined) {
+            for (const qId of quarantinedRunIds) {
+              if (entry.startsWith(`${qId}_`)) {
+                keepQuarantined = true;
+                break;
+              }
             }
           }
           if (!keepQuarantined) {
-            try { rmSync(join(this.rwTmpRoot, entry), { recursive: true, force: true }); } catch {}
+            try { rmSync(fullEntryPath, { recursive: true, force: true }); } catch {}
           }
         }
       } catch {}
     }
   }
 
-  #captureGitWorkspaceChanges(cwd, dirtyBefore = null) {
-    const gitBin = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+  #recordWorkspaceQuarantineInTx({
+    cwd,
+    taskId,
+    runId,
+    attemptId,
+    supervisorPid = null,
+    supervisorLstart = null,
+    workerPgid = null,
+    workerLstart = null,
+    runTmpDir = null,
+    reason = 'Unverified live workspace_write worker',
+    now = Date.now(),
+  }) {
+    let canonCwd = cwd;
+    try { canonCwd = realpathSync(cwd); } catch {}
+    let canonTmp = runTmpDir || null;
+    if (canonTmp) {
+      try { canonTmp = realpathSync(canonTmp); } catch {}
+    }
+    const quarantineId = `quar_${randomUUID().slice(0, 12)}`;
+    this.db
+      .prepare(`
+        INSERT INTO workspace_quarantines
+          (quarantine_id, cwd, task_id, run_id, attempt_id, supervisor_pid, supervisor_lstart, worker_pgid, worker_lstart, run_tmp_dir, reason, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          cwd = excluded.cwd,
+          supervisor_pid = COALESCE(excluded.supervisor_pid, workspace_quarantines.supervisor_pid),
+          supervisor_lstart = COALESCE(excluded.supervisor_lstart, workspace_quarantines.supervisor_lstart),
+          worker_pgid = COALESCE(excluded.worker_pgid, workspace_quarantines.worker_pgid),
+          worker_lstart = COALESCE(excluded.worker_lstart, workspace_quarantines.worker_lstart),
+          run_tmp_dir = COALESCE(excluded.run_tmp_dir, workspace_quarantines.run_tmp_dir),
+          reason = excluded.reason,
+          status = 'ACTIVE',
+          released_at = NULL,
+          release_reason = NULL
+      `)
+      .run(
+        quarantineId,
+        canonCwd,
+        taskId,
+        runId,
+        attemptId,
+        supervisorPid || null,
+        supervisorLstart || null,
+        workerPgid || null,
+        workerLstart || null,
+        canonTmp,
+        String(reason || 'Unverified live worker').slice(0, 400),
+        now
+      );
+    this.activeWorkspaceWriteLocks.set(canonCwd, runId);
+    if (canonTmp) this.quarantinedRunTmpDirs.add(canonTmp);
+  }
+
+  listWorkspaceQuarantines({ status = null } = {}) {
+    const rows = status
+      ? this.db
+          .prepare('SELECT * FROM workspace_quarantines WHERE status = ? ORDER BY created_at DESC LIMIT 50')
+          .all(status)
+      : this.db
+          .prepare("SELECT * FROM workspace_quarantines ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END, created_at DESC LIMIT 50")
+          .all();
+    return { quarantines: rows };
+  }
+
+  async clearWorkspaceQuarantine({ quarantine_id = null, cwd = null, force = false } = {}) {
+    let targets = [];
+    if (quarantine_id) {
+      const row = this.db.prepare("SELECT * FROM workspace_quarantines WHERE quarantine_id = ? AND status = 'ACTIVE'").get(quarantine_id);
+      if (!row) {
+        throw Object.assign(new Error(`Active workspace quarantine not found: ${quarantine_id}`), { code: 'QUARANTINE_NOT_FOUND' });
+      }
+      targets = [row];
+    } else if (cwd) {
+      let canon = cwd;
+      try { canon = realpathSync(cwd); } catch {}
+      targets = this.db
+        .prepare("SELECT * FROM workspace_quarantines WHERE status = 'ACTIVE'")
+        .all()
+        .filter((q) => {
+          let qReal = q.cwd;
+          try { qReal = realpathSync(q.cwd); } catch {}
+          return isSubpathOrEqual(canon, qReal) || isSubpathOrEqual(qReal, canon);
+        });
+    } else {
+      throw Object.assign(new Error('clearWorkspaceQuarantine requires quarantine_id or cwd'), { code: 'INVALID_PARAMS' });
+    }
+
+    const released = [];
+    for (const q of targets) {
+      const fenceRes = await fenceWorkerProcesses({
+        supervisorPid: q.supervisor_pid || null,
+        supervisorLstart: q.supervisor_lstart || null,
+        workerPgid: q.worker_pgid || null,
+        workerLstart: q.worker_lstart || null,
+        attemptId: q.attempt_id,
+      });
+      if (fenceRes.unverifiedAlive && !force) {
+        throw Object.assign(
+          new Error(`WORKSPACE_QUARANTINE_STILL_ACTIVE: worker for ${q.run_id} could not be verified dead (${fenceRes.reason}); pass force=true only after manual OS process verification`),
+          { code: 'WORKSPACE_QUARANTINE_STILL_ACTIVE' }
+        );
+      }
+      const now = Date.now();
+      const releaseReason = fenceRes.unverifiedAlive ? 'admin_force_clear' : 'admin_verified_dead_clear';
+      this.db
+        .prepare("UPDATE workspace_quarantines SET status = 'RELEASED', released_at = ?, release_reason = ? WHERE quarantine_id = ?")
+        .run(now, releaseReason, q.quarantine_id);
+      if (this.activeWorkspaceWriteLocks.get(q.cwd) === q.run_id) {
+        this.activeWorkspaceWriteLocks.delete(q.cwd);
+      }
+      if (q.run_tmp_dir) {
+        this.quarantinedRunTmpDirs.delete(q.run_tmp_dir);
+        if (!fenceRes.unverifiedAlive) {
+          try { rmSync(q.run_tmp_dir, { recursive: true, force: true }); } catch {}
+        }
+      }
+      released.push({ quarantine_id: q.quarantine_id, run_id: q.run_id, release_reason: releaseReason });
+    }
+    return { released };
+  }
+
+  /**
+   * Phase 3.2.1 (P1-03 & P1-04): Bounded, non-blocking, strictly read-only git workspace snapshot.
+   * - Distinguishes `ok`, `not_git`, `timeout`, `overflow`, and `error` (`is_git_repo: null` on failure).
+   * - Uses `.trimEnd()` (never `.trim()`) to preserve meaningful leading porcelain status spaces (`' M file'`).
+   * - Preserves `status_short_truncated` & `diff_stat_truncated` flags and computes `changed_paths_since_baseline`.
+   */
+  async #captureGitWorkspaceChangesAsync(cwd, baseline = null, { baselineOnly = false } = {}) {
+    const opts = this.gitCaptureOptions || {};
+    const gitBin = opts.gitBin || (existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
       ? '/Library/Developer/CommandLineTools/usr/bin/git'
-      : '/usr/bin/git';
+      : '/usr/bin/git');
+    const totalBudgetMs = Math.max(50, Number(opts.totalBudgetMs) || 3000);
+    const statusMaxBuffer = Math.max(256, Number(opts.statusMaxBuffer) || 256 * 1024);
+    const diffMaxBuffer = Math.max(256, Number(opts.diffMaxBuffer) || 256 * 1024);
+    const statusDisplayByteCap = Math.max(64, Number(opts.statusDisplayByteCap) || 3072);
+    const diffDisplayByteCap = Math.max(64, Number(opts.diffDisplayByteCap) || 3072);
+    const deadline = Date.now() + totalBudgetMs;
+
     const gitEnv = {
       PATH: '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin',
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_NOSYSTEM: '1',
       LANG: 'en_US.UTF-8',
     };
-    try {
-      const inside = execFileSync(gitBin, ['--no-optional-locks', 'rev-parse', '--is-inside-work-tree'], {
-        cwd,
-        env: gitEnv,
-        encoding: 'utf8',
-        timeout: 2000,
-        maxBuffer: 16 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      if (inside !== 'true') {
-        return { is_git_repo: false, dirty_before_run: dirtyBefore, status_short: '', diff_stat: '', captured_at: Date.now() };
+
+    const dirtyBeforeVal = baseline && typeof baseline.dirty_before_run === 'boolean'
+      ? baseline.dirty_before_run
+      : null;
+    const baselineStatus = baseline?.capture_status || null;
+
+    const makeResult = (overrides) => ({
+      capture_status: 'error',
+      capture_error: null,
+      is_git_repo: null,
+      dirty_before_run: dirtyBeforeVal,
+      baseline_status: baselineStatus,
+      status_short: '',
+      status_short_truncated: false,
+      diff_stat: '',
+      diff_stat_truncated: false,
+      changed_paths_since_baseline: [],
+      captured_at: Date.now(),
+      note: 'Read-only snapshot at capture time; independent reviewers should inspect workspace directly.',
+      ...overrides,
+    });
+
+    const classifyGitErr = (err) => {
+      if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        return { capture_status: 'overflow', capture_error: 'Git output exceeded capture buffer limit' };
       }
-      const statusShort = execFileSync(gitBin, ['--no-optional-locks', 'status', '--short'], {
+      if (err?.killed || err?.signal === 'SIGTERM' || err?.code === 'ETIMEDOUT') {
+        return { capture_status: 'timeout', capture_error: `Git capture exceeded ${totalBudgetMs}ms budget` };
+      }
+      const stderrStr = String(err?.stderr || err?.message || '').trim();
+      if (/not a git repository/i.test(stderrStr)) {
+        return { capture_status: 'not_git', capture_error: null, is_git_repo: false };
+      }
+      return { capture_status: 'error', capture_error: stderrStr.slice(0, 240) || 'Git command failed' };
+    };
+
+    const runGit = async (args, maxBuffer) => {
+      const rem = deadline - Date.now();
+      if (rem <= 15) {
+        const timeoutErr = new Error('Git capture deadline exceeded');
+        timeoutErr.code = 'ETIMEDOUT';
+        throw timeoutErr;
+      }
+      return await execFileAsync(gitBin, ['--no-optional-locks', ...args], {
         cwd,
         env: gitEnv,
         encoding: 'utf8',
-        timeout: 2000,
-        maxBuffer: 64 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      const diffStat = execFileSync(gitBin, ['--no-optional-locks', 'diff', '--stat'], {
-        cwd,
-        env: gitEnv,
-        encoding: 'utf8',
-        timeout: 2000,
-        maxBuffer: 64 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      return {
+        timeout: rem,
+        maxBuffer,
+      });
+    };
+
+    try {
+      const insideRes = await runGit(['rev-parse', '--is-inside-work-tree'], 16 * 1024);
+      if (insideRes.stdout.trim() !== 'true') {
+        return baselineOnly
+          ? { capture_status: 'not_git', is_git_repo: false, dirty_before_run: null, entries: {}, captured_at: Date.now() }
+          : makeResult({ capture_status: 'not_git', is_git_repo: false });
+      }
+
+      const statusRes = await runGit(['status', '--porcelain=v1', '-uall'], statusMaxBuffer);
+      const rawStatus = statusRes.stdout.trimEnd();
+      const entries = parsePorcelainStatusEntries(rawStatus, cwd);
+
+      if (baselineOnly) {
+        return {
+          capture_status: 'ok',
+          is_git_repo: true,
+          dirty_before_run: Object.keys(entries).length > 0,
+          entries,
+          captured_at: Date.now(),
+        };
+      }
+
+      const diffRes = await runGit(['diff', '--stat'], diffMaxBuffer);
+      const rawDiff = diffRes.stdout.trimEnd();
+      const cappedStatus = truncateUtf8ByBytes(rawStatus, statusDisplayByteCap);
+      const cappedDiff = truncateUtf8ByBytes(rawDiff, diffDisplayByteCap);
+
+      const changedPaths = [];
+      if (baseline?.capture_status === 'ok' && baseline.entries && typeof baseline.entries === 'object') {
+        const allKeys = new Set([...Object.keys(baseline.entries), ...Object.keys(entries)]);
+        for (const p of [...allKeys].sort()) {
+          const prev = baseline.entries[p];
+          const curr = entries[p];
+          if (!prev || !curr || prev.code !== curr.code || prev.sig !== curr.sig) {
+            changedPaths.push(p);
+          }
+        }
+      }
+
+      return makeResult({
+        capture_status: 'ok',
+        capture_error: null,
         is_git_repo: true,
-        dirty_before_run: dirtyBefore,
-        status_short: truncateUtf8ByBytes(statusShort, 3072).text,
-        diff_stat: truncateUtf8ByBytes(diffStat, 3072).text,
-        captured_at: Date.now(),
-      };
-    } catch {
-      return { is_git_repo: false, dirty_before_run: dirtyBefore, status_short: '', diff_stat: '', captured_at: Date.now() };
+        status_short: cappedStatus.text,
+        status_short_truncated: cappedStatus.truncated,
+        diff_stat: cappedDiff.text,
+        diff_stat_truncated: cappedDiff.truncated,
+        changed_paths_since_baseline: changedPaths.slice(0, 100),
+      });
+    } catch (err) {
+      const classified = classifyGitErr(err);
+      if (baselineOnly) {
+        return {
+          capture_status: classified.capture_status,
+          capture_error: classified.capture_error || null,
+          is_git_repo: classified.is_git_repo ?? null,
+          dirty_before_run: null,
+          entries: {},
+          captured_at: Date.now(),
+        };
+      }
+      return makeResult(classified);
     }
   }
 
@@ -4458,10 +4775,9 @@ export class AgentPodHub {
     const newlyReservedLockKeys = [];
     const newlyReservedWriteLockKeys = [];
     let thread;
-    let dirtyBeforeRun = null;
+    let workspaceBaseline = null;
     if (writePolicy === 'workspace_write') {
-      const preSnap = this.#captureGitWorkspaceChanges(cwd, null);
-      dirtyBeforeRun = preSnap.is_git_repo ? Boolean(preSnap.status_short) : null;
+      workspaceBaseline = await this.#captureGitWorkspaceChangesAsync(cwd, null, { baselineOnly: true });
     }
 
     this.db.exec('BEGIN IMMEDIATE;');
@@ -4477,6 +4793,19 @@ export class AgentPodHub {
       }
 
       if (writePolicy === 'workspace_write') {
+        const activeQuarantines = this.db
+          .prepare("SELECT quarantine_id, cwd, run_id, reason FROM workspace_quarantines WHERE status = 'ACTIVE'")
+          .all();
+        for (const q of activeQuarantines) {
+          let qReal = q.cwd;
+          try { qReal = realpathSync(q.cwd); } catch {}
+          if (isSubpathOrEqual(cwd, qReal) || isSubpathOrEqual(qReal, cwd)) {
+            throw Object.assign(
+              new Error(`WORKSPACE_QUARANTINED: workspace "${cwd}" overlaps active quarantine ${q.quarantine_id} on "${qReal}" (${q.reason})`),
+              { code: 'WORKSPACE_QUARANTINED' }
+            );
+          }
+        }
         for (const activeWriteCwd of this.activeWorkspaceWriteLocks.keys()) {
           if (isSubpathOrEqual(cwd, activeWriteCwd) || isSubpathOrEqual(activeWriteCwd, cwd)) {
             throw Object.assign(
@@ -4598,8 +4927,8 @@ export class AgentPodHub {
       this.db
         .prepare(`
           INSERT INTO tasks
-            (task_id, thread_id, mode, origin, caller_conversation_id, parent_task_id, root_task_id, hop_depth, bot_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)
+            (task_id, thread_id, mode, origin, caller_conversation_id, parent_task_id, root_task_id, hop_depth, bot_id, idempotency_scope, idempotency_key, request_hash, prompt, cwd, write_policy, workspace_baseline_json, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)
         `)
         .run(
           taskId,
@@ -4617,6 +4946,7 @@ export class AgentPodHub {
           prompt,
           cwd,
           writePolicy,
+          workspaceBaseline ? JSON.stringify(workspaceBaseline) : null,
           now,
           now
         );
@@ -4723,7 +5053,7 @@ export class AgentPodHub {
     }
 
     for (const rec of runRecords) {
-      this.#launchSupervisorForRun({ taskId, threadId: thread.thread_id, prompt, cwd, writePolicy, ephemeral, timeoutMs, dirtyBeforeRun, rec });
+      this.#launchSupervisorForRun({ taskId, threadId: thread.thread_id, prompt, cwd, writePolicy, ephemeral, timeoutMs, workspaceBaseline, rec });
     }
 
     const waitSec = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
@@ -4739,7 +5069,14 @@ export class AgentPodHub {
     };
   }
 
-  #releaseRunLocks({ runId, lockKey, turnKey, workspaceWriteLockKey = null, runTmpDir }) {
+  #releaseRunLocks({
+    runId,
+    lockKey = null,
+    turnKey = null,
+    workspaceWriteLockKey = null,
+    runTmpDir = null,
+    preserveRunTmpDir = false,
+  }) {
     this.activeSupervisors.delete(runId);
     this.eventCursors.delete(runId);
     if (lockKey && this.activeProviderSessions.get(lockKey) === runId) {
@@ -4751,7 +5088,7 @@ export class AgentPodHub {
     if (workspaceWriteLockKey && this.activeWorkspaceWriteLocks.get(workspaceWriteLockKey) === runId) {
       this.activeWorkspaceWriteLocks.delete(workspaceWriteLockKey);
     }
-    if (runTmpDir) {
+    if (runTmpDir && !preserveRunTmpDir && !this.quarantinedRunTmpDirs.has(runTmpDir)) {
       try { rmSync(runTmpDir, { recursive: true, force: true }); } catch {}
     }
   }
@@ -4767,6 +5104,7 @@ export class AgentPodHub {
     invalidateMemberKey = null,
     invalidateBotSlug = null,
     releaseTurnKeyOnCommit = null,
+    quarantineSpec = null,
   }) {
     if (!this.db) return;
     const targetMemberKey = invalidateMemberKey || (invalidateBotSlug ? String(invalidateBotSlug).toLowerCase() : null);
@@ -4781,6 +5119,9 @@ export class AgentPodHub {
         this.db
           .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
           .run(now, invalidateThreadId, targetMemberKey);
+      }
+      if (quarantineSpec) {
+        this.#recordWorkspaceQuarantineInTx({ ...quarantineSpec, now });
       }
       this.db
         .prepare(`
@@ -4811,11 +5152,11 @@ export class AgentPodHub {
     this.#notifyWaitersIfTerminal(taskId, parentStatus);
   }
 
-  #failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey = null, runTmpDir, sup = null, error }) {
+  #failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey = null, runTmpDir = null, sup = null, error }) {
     if (sup?.pid && isVerifiedSupervisorProcess(sup.pid, attemptId, null)) {
       try { process.kill(sup.pid, 'SIGKILL'); } catch {}
     }
-    this.#releaseRunLocks({ runId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir });
+    this.#releaseRunLocks({ runId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, preserveRunTmpDir: false });
     const errorMessage = `Supervisor startup error: ${String(error?.message || error).slice(0, 400)}`;
     try {
       this.#applyStartupFailureInDb({ taskId, runId, attemptId, errorMessage });
@@ -4826,28 +5167,35 @@ export class AgentPodHub {
     }
   }
 
-  #launchSupervisorForRun({ taskId, threadId, prompt, cwd, writePolicy, ephemeral, timeoutMs, dirtyBeforeRun = null, rec }) {
+  #launchSupervisorForRun({ taskId, threadId, prompt, cwd, writePolicy, ephemeral, timeoutMs, workspaceBaseline = null, rec }) {
     const {
       runId, attemptId, bot, adapter, resumeSessionId, lockKey, turnKey,
       workspaceWriteLockKey = null, metaPath, eventsPath, receiptPath,
     } = rec;
-    let runTmpDir;
-    if (writePolicy === 'workspace_write') {
-      mkdirSync(this.rwTmpRoot, { recursive: true, mode: 0o700 });
-      runTmpDir = realpathSync(mkdtempSync(join(this.rwTmpRoot, `${runId}_`)));
-      try { chmodSync(runTmpDir, 0o700); } catch {}
-    } else {
-      runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
-    }
-
+    let runTmpDir = null;
     let invocation;
     let sup;
     let settled = false;
 
     try {
+      // Phase 3.2.1 (P1-02): Allocate per-run temp directory INSIDE try/catch so FS errors converge cleanly via #failRunOnStartupError!
+      if (writePolicy === 'workspace_write') {
+        mkdirSync(this.rwTmpRoot, { recursive: true, mode: 0o700 });
+        runTmpDir = realpathSync(mkdtempSync(join(this.rwTmpRoot, `${runId}_`)));
+        try { chmodSync(runTmpDir, 0o700); } catch {}
+      } else {
+        runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
+      }
+
+      // Phase 3.2.1 (P2-01): Keep runtime policy synchronized with THIS turn's active write_policy on writable-capable targets!
       const effectivePreamble = resumeSessionId
-        ? ''
+        ? (bot.write_policy_max === 'workspace_write'
+            ? (writePolicy === 'workspace_write'
+                ? '[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under Seatbelt isolation (.git, ~, dataRoot, and network remain kernel-denied).]'
+                : '[RUNTIME TURN POLICY: write_policy="readonly" — OS Seatbelt enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]')
+            : '')
         : ((writePolicy === 'workspace_write' && bot.soul_rw) ? bot.soul_rw : bot.soul);
+
       invocation = adapter.buildInvocation({
         prompt,
         cwd,
@@ -4881,7 +5229,7 @@ export class AgentPodHub {
       sup.on('close', async () => {
         if (settled) return;
         settled = true;
-        // Fail-closed: NEVER release session/turn/workspaceWrite mutex locks unless finalization cleanly confirms no unverified live worker!
+        // Fail-closed: NEVER release session/workspaceWrite locks OR delete runTmpDir unless finalization cleanly confirms no unverified live worker!
         let canReleaseSessionLock = false;
         let canReleaseTurnLock = false;
         try {
@@ -4892,7 +5240,8 @@ export class AgentPodHub {
             provider: bot.provider,
             cwd,
             writePolicy,
-            dirtyBeforeRun,
+            workspaceBaseline,
+            runTmpDir,
             metaPath,
             eventsPath,
             receiptPath,
@@ -4902,10 +5251,13 @@ export class AgentPodHub {
             canReleaseSessionLock = true;
             canReleaseTurnLock = true;
           } else if (res?.sessionInvalidatedInDb) {
-            // Keep lockKey & workspaceWriteLockKey quarantined, but allow a brand-new readonly turn once old session is invalidated in DB!
+            // Keep lockKey, workspaceWriteLockKey & runTmpDir quarantined, while allowing new readonly turns once old session is invalidated!
             canReleaseTurnLock = true;
           }
         } catch (finErr) {
+          if (writePolicy === 'workspace_write' && runTmpDir) {
+            this.quarantinedRunTmpDirs.add(runTmpDir);
+          }
           this.pendingFailedRuns.set(runId, {
             taskId,
             runId,
@@ -4915,6 +5267,16 @@ export class AgentPodHub {
             invalidateThreadId: threadId,
             invalidateMemberKey: bot.member_key,
             releaseTurnKeyOnCommit: turnKey,
+            quarantineSpec: writePolicy === 'workspace_write' && cwd
+              ? {
+                  cwd,
+                  taskId,
+                  runId,
+                  attemptId,
+                  runTmpDir,
+                  reason: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 200)})`,
+                }
+              : null,
             errorMessage: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 260)}); session invalidated & quarantined.`,
           });
         } finally {
@@ -4924,6 +5286,7 @@ export class AgentPodHub {
             turnKey: canReleaseTurnLock ? turnKey : null,
             workspaceWriteLockKey: canReleaseSessionLock ? workspaceWriteLockKey : null,
             runTmpDir,
+            preserveRunTmpDir: !canReleaseSessionLock,
           });
         }
       });
@@ -4947,6 +5310,7 @@ export class AgentPodHub {
         cwd: invocation.cwd,
         stdinPrompt: invocation.stdinPrompt,
         extraEnv: invocation.extraEnv,
+        pathPrepend: invocation.pathPrepend || [],
         runTmpDir,
         metaPath,
         eventsPath,
@@ -4973,7 +5337,8 @@ export class AgentPodHub {
     provider,
     cwd = null,
     writePolicy = 'readonly',
-    dirtyBeforeRun = null,
+    workspaceBaseline = null,
+    runTmpDir = null,
     metaPath,
     eventsPath,
     receiptPath,
@@ -4982,14 +5347,22 @@ export class AgentPodHub {
     if (!this.db) return { unverifiedAlive: false, sessionInvalidatedInDb: false };
     const current = this.db
       .prepare(`
-        SELECT tr.status, tr.supervisor_pid, tr.worker_pgid, tr.bot_id, tr.bot_slug, t.thread_id
+        SELECT tr.status, tr.supervisor_pid, tr.worker_pgid, tr.bot_id, tr.bot_slug, t.thread_id, t.workspace_baseline_json
         FROM task_runs tr
         JOIN tasks t ON t.task_id = tr.task_id
         WHERE tr.run_id = ? AND tr.attempt_id = ?
       `)
       .get(runId, attemptId);
     if (!current || TERMINAL_RUN_STATES.has(current.status)) {
-      return { unverifiedAlive: false, sessionInvalidatedInDb: false };
+      const hasActiveQuarantine = Boolean(
+        this.db.prepare("SELECT 1 FROM workspace_quarantines WHERE run_id = ? AND status = 'ACTIVE'").get(runId)
+      );
+      return { unverifiedAlive: hasActiveQuarantine, sessionInvalidatedInDb: hasActiveQuarantine };
+    }
+
+    let effectiveBaseline = workspaceBaseline;
+    if (!effectiveBaseline && current.workspace_baseline_json) {
+      try { effectiveBaseline = JSON.parse(current.workspace_baseline_json); } catch {}
     }
 
     const meta = this.#readRunMeta(metaPath, attemptId);
@@ -4997,6 +5370,7 @@ export class AgentPodHub {
     const supLstart = meta?.supervisor_lstart || null;
     const pgid = current.worker_pgid || meta?.worker_pgid || null;
     const workerLstart = meta?.worker_lstart || null;
+    const effectiveRunTmpDir = runTmpDir || meta?.run_tmp_dir || null;
 
     const verified = this.#verifyAndParseRunArtifacts({
       providerId: provider,
@@ -5025,13 +5399,34 @@ export class AgentPodHub {
       if (fenceRes.unverifiedAlive) {
         const currentMemberKey = this.#memberKeyForRun(current);
         forcedInterruptReason = `Supervisor exited abnormally and fencing was incomplete (${fenceRes.reason}); active session invalidated.`;
+        const quarantineSpec = (writePolicy === 'workspace_write' && cwd)
+          ? {
+              cwd,
+              taskId,
+              runId,
+              attemptId,
+              supervisorPid: supPid,
+              supervisorLstart: supLstart,
+              workerPgid: pgid,
+              workerLstart,
+              runTmpDir: effectiveRunTmpDir,
+              reason: fenceRes.reason || 'Unverified live worker after supervisor close',
+            }
+          : null;
+        if (quarantineSpec?.runTmpDir) {
+          this.quarantinedRunTmpDirs.add(quarantineSpec.runTmpDir);
+        }
         try {
-          // Atomically invalidate ACTIVE session + commit INTERRUPTED in DB; if SQLite throws, queue retry while keeping BOTH locks quarantined!
+          // Atomically invalidate ACTIVE session + persist workspace quarantine BEFORE committing INTERRUPTED!
+          const qNow = Date.now();
           this.db.exec('BEGIN IMMEDIATE;');
           try {
             this.db
               .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
-              .run(Date.now(), current.thread_id, currentMemberKey);
+              .run(qNow, current.thread_id, currentMemberKey);
+            if (quarantineSpec) {
+              this.#recordWorkspaceQuarantineInTx({ ...quarantineSpec, now: qNow });
+            }
             this.db.exec('COMMIT;');
             sessionInvalidatedInDb = true;
           } catch (txErr) {
@@ -5057,6 +5452,7 @@ export class AgentPodHub {
             invalidateThreadId: current.thread_id,
             invalidateMemberKey: currentMemberKey,
             releaseTurnKeyOnCommit: turnKey,
+            quarantineSpec,
             errorMessage: forcedInterruptReason,
           });
           return { unverifiedAlive: true, sessionInvalidatedInDb: false };
@@ -5072,7 +5468,7 @@ export class AgentPodHub {
     }
 
     const workspaceChanges = (writePolicy === 'workspace_write' && cwd)
-      ? this.#captureGitWorkspaceChanges(cwd, dirtyBeforeRun)
+      ? await this.#captureGitWorkspaceChangesAsync(cwd, effectiveBaseline)
       : null;
 
     this.#commitRunTerminalAndParent({
@@ -5191,7 +5587,19 @@ export class AgentPodHub {
         });
 
         if (fenceRes.unverifiedAlive) {
-          unverifiedRuns.set(r.run_id, fenceRes.reason || 'Unverified live worker process group');
+          const active = this.activeSupervisors.get(r.run_id);
+          const unverifiedTmp = active?.runTmpDir || meta?.run_tmp_dir || null;
+          if (targetTask.write_policy === 'workspace_write' && unverifiedTmp) {
+            this.quarantinedRunTmpDirs.add(unverifiedTmp);
+          }
+          unverifiedRuns.set(r.run_id, {
+            reason: fenceRes.reason || 'Unverified live worker process group',
+            supervisorPid: supPid,
+            supervisorLstart: supLstart,
+            workerPgid: pgid,
+            workerLstart,
+            runTmpDir: unverifiedTmp,
+          });
         } else {
           const active = this.activeSupervisors.get(r.run_id);
           if (active && active.attemptId === r.attempt_id) {
@@ -5201,6 +5609,7 @@ export class AgentPodHub {
               turnKey: active.turnKey,
               workspaceWriteLockKey: active.workspaceWriteLockKey,
               runTmpDir: active.runTmpDir,
+              preserveRunTmpDir: false,
             });
           }
         }
@@ -5208,15 +5617,19 @@ export class AgentPodHub {
     }
 
     const now = Date.now();
+    let cancelBaseline = null;
+    if (targetTask.workspace_baseline_json) {
+      try { cancelBaseline = JSON.parse(targetTask.workspace_baseline_json); } catch {}
+    }
     const cancelChanges = (targetTask.write_policy === 'workspace_write' && targetTask.cwd && unverifiedRuns.size === 0)
-      ? this.#captureGitWorkspaceChanges(targetTask.cwd, null)
+      ? await this.#captureGitWorkspaceChangesAsync(targetTask.cwd, cancelBaseline)
       : null;
     let parentStatus = null;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       for (const r of allFencedRuns) {
-        const unverifiedReason = unverifiedRuns.get(r.run_id);
-        if (unverifiedReason) {
+        const unverifiedInfo = unverifiedRuns.get(r.run_id);
+        if (unverifiedInfo) {
           this.db
             .prepare(`
               UPDATE task_runs
@@ -5224,10 +5637,25 @@ export class AgentPodHub {
                   error_message = ?, updated_at = ?, finished_at = ?
               WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
             `)
-            .run(`Fencing incomplete (${unverifiedReason}); active session invalidated.`, now, now, r.run_id, r.attempt_id);
+            .run(`Fencing incomplete (${unverifiedInfo.reason}); active session invalidated.`, now, now, r.run_id, r.attempt_id);
           this.db
             .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
             .run(now, targetTask.thread_id, this.#memberKeyForRun(r));
+          if (targetTask.write_policy === 'workspace_write' && targetTask.cwd) {
+            this.#recordWorkspaceQuarantineInTx({
+              cwd: targetTask.cwd,
+              taskId: targetTask.task_id,
+              runId: r.run_id,
+              attemptId: r.attempt_id,
+              supervisorPid: unverifiedInfo.supervisorPid,
+              supervisorLstart: unverifiedInfo.supervisorLstart,
+              workerPgid: unverifiedInfo.workerPgid,
+              workerLstart: unverifiedInfo.workerLstart,
+              runTmpDir: unverifiedInfo.runTmpDir,
+              reason: unverifiedInfo.reason,
+              now,
+            });
+          }
         } else {
           this.db
             .prepare(`
@@ -5687,6 +6115,11 @@ export class AgentPodHub {
           return this.groupManager.undoGroupMemory(params, adminCtx);
         case 'group_send':
           return await this.sendGroupMessage(params, adminCtx);
+        // Phase 3.2.1 Admin RPCs (Workspace Quarantine Inspection & Release)
+        case 'list_workspace_quarantines':
+          return this.listWorkspaceQuarantines(params);
+        case 'clear_workspace_quarantine':
+          return await this.clearWorkspaceQuarantine(params);
       }
     }
 

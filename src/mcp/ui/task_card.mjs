@@ -143,12 +143,31 @@ export function renderTaskCardHtml() {
           container.appendChild(card);
         }
 
-        if (snap.workspace_changes && (snap.workspace_changes.status_short || snap.workspace_changes.diff_stat)) {
+        if (snap.workspace_changes) {
+          const wc = snap.workspace_changes;
           const diffEl = document.createElement('div');
           diffEl.className = 'diff-box';
           const parts = ['[Workspace Changes]'];
-          if (snap.workspace_changes.status_short) parts.push(snap.workspace_changes.status_short);
-          if (snap.workspace_changes.diff_stat) parts.push(snap.workspace_changes.diff_stat);
+          if (wc.capture_status && wc.capture_status !== 'ok') {
+            parts.push('采集状态: ' + wc.capture_status + (wc.capture_error ? ' (' + wc.capture_error + ')' : ''));
+          }
+          if (wc.dirty_before_run === true) {
+            parts.push('⚠ 注意: 运行前工作区已有未提交变更（以下可能包含既有修改）');
+          } else if (wc.dirty_before_run === false) {
+            parts.push('运行前基线: 工作区干净');
+          }
+          if (Array.isArray(wc.changed_paths_since_baseline) && wc.changed_paths_since_baseline.length > 0) {
+            parts.push('本轮相对基线变更路径: ' + wc.changed_paths_since_baseline.join(', '));
+          }
+          if (wc.status_short) {
+            parts.push('--- git status ---\\n' + wc.status_short + (wc.status_short_truncated ? '\\n[status 已截断]' : ''));
+          }
+          if (wc.diff_stat) {
+            parts.push('--- git diff --stat ---\\n' + wc.diff_stat + (wc.diff_stat_truncated ? '\\n[diff --stat 已截断]' : ''));
+          }
+          if (!wc.status_short && !wc.diff_stat && wc.capture_status === 'ok') {
+            parts.push('(工作区无未提交变更)');
+          }
           diffEl.textContent = parts.join('\\n');
           container.appendChild(diffEl);
         }

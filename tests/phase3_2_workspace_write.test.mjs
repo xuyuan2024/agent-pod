@@ -11,7 +11,10 @@ import { homedir, tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
+import { DatabaseSync } from 'node:sqlite';
 import { AgentPodHub } from '../src/core/hub.mjs';
+import { resolveDataPaths } from '../src/core/config.mjs';
+import { buildSafeChildEnv } from '../src/core/adapters/base.mjs';
 import { HubRpcClient } from '../src/mcp/client.mjs';
 import { renderTaskCardHtml } from '../src/mcp/ui/task_card.mjs';
 import { renderWorkbenchHtml } from '../src/mcp/ui/workbench.mjs';
@@ -159,13 +162,16 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
       (e) => e.code === 'FORBIDDEN_WRITE_POLICY'
     );
 
-    // Upgrade @coder_bot to write_policy_max = 'workspace_write'
+    // Upgrade @coder_bot to write_policy_max = 'workspace_write' AND verify session_generation monotonically bumps!
+    const genBeforeUpgrade = Number(hub.db.prepare('SELECT session_generation FROM bots WHERE bot_id = ?').get(coderBot.bot.bot_id).session_generation);
     const upgraded = await mcp.call('bot_update', await mintViaHook({
       dataDir, conversationId: 'conv-a', toolCallId: 'rw_bot_upgrade', toolName: 'pod_bot_manage',
       args: { action: 'update', bot_id: coderBot.bot.bot_id, write_policy_max: 'workspace_write' },
       workspacePaths: [workspaceDir],
     }));
     assert.equal(upgraded.bot.write_policy_max, 'workspace_write');
+    const genAfterUpgrade = Number(hub.db.prepare('SELECT session_generation FROM bots WHERE bot_id = ?').get(coderBot.bot.bot_id).session_generation);
+    assert.equal(genAfterUpgrade, genBeforeUpgrade + 1, 'Toggling write_policy_max MUST bump bot session_generation');
 
     // Switching provider to readonly-only 'mock' while write_policy_max='workspace_write' MUST fail closed!
     await assert.rejects(
@@ -286,20 +292,52 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     }));
     assert.equal(concRo.status, 'SUCCEEDED');
 
-    // Cancel slow RW task -> lock released & workspace_changes captured!
+    // Cancel slow RW task -> lock released & workspace_changes captured with preserved dirty_before_run baseline!
     const cancelledRw = await mcp.call('cancel_task', await mintViaHook({
       dataDir, conversationId: 'conv-a', toolCallId: 'rw_lock_cancel', toolName: 'pod_task',
       args: { action: 'cancel', task_id: slowRw.task_id },
       workspacePaths: [workspaceDir],
     }));
     assert.equal(cancelledRw.status, 'CANCELLED');
+    assert.equal(cancelledRw.workspace_changes?.capture_status, 'ok');
     assert.equal(cancelledRw.workspace_changes?.is_git_repo, true);
+    assert.equal(cancelledRw.workspace_changes?.dirty_before_run, false, 'Cancel must preserve persisted pre-run clean baseline');
 
-    // 5. Fixed-session iterative coding: RW (Turn 1) -> RO default followup (Turn 2) -> RW followup (Turn 3)
+    // Reverse overlapping lock check: child subDir active -> parent workspaceDir MUST ALSO fail WORKSPACE_WRITE_BUSY!
+    const slowSubRw = await mcp.call('submit_task', await mintViaHook({
+      dataDir, conversationId: 'conv-a', toolCallId: 'rw_lock_child_active', toolName: 'pod_submit',
+      args: {
+        prompt: '__SLEEP_MOCK_RW_MS=3000__ child active',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: subDir,
+        wait_seconds: 0,
+      },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(slowSubRw.status, 'RUNNING');
+    await assert.rejects(
+      async () => mcp.call('submit_task', await mintViaHook({
+        dataDir, conversationId: 'conv-a', toolCallId: 'rw_lock_parent_collide', toolName: 'pod_submit',
+        args: { prompt: 'collide parent', members: ['@coder_bot'], mode: 'single', write_policy: 'workspace_write', cwd: workspaceDir },
+        workspacePaths: [workspaceDir],
+      })),
+      (e) => e.code === 'WORKSPACE_WRITE_BUSY'
+    );
+    await mcp.call('cancel_task', await mintViaHook({
+      dataDir, conversationId: 'conv-a', toolCallId: 'rw_lock_child_cancel', toolName: 'pod_task',
+      args: { action: 'cancel', task_id: slowSubRw.task_id },
+      workspacePaths: [workspaceDir],
+    }));
+
+    // 5. Fixed-session iterative coding:
+    //    5a) RW (Turn 1) -> RO default followup (Turn 2) -> RW followup (Turn 3) with tracked-file leading-space status check
+    //        AND dirty_before_run baseline attribution + per-turn runtime policy prompt synchronization!
     const t1Rw = await mcp.call('submit_task', await mintViaHook({
       dataDir, conversationId: 'conv-a', toolCallId: 'rw_t1', toolName: 'pod_submit',
       args: {
-        prompt: '__MOCK_WRITE_FILE=feature_t1.txt__ build feature 1',
+        prompt: '__MOCK_WRITE_FILE=hello.txt__ build feature 1 modifying tracked hello.txt',
         members: ['@coder_bot'],
         mode: 'single',
         write_policy: 'workspace_write',
@@ -311,9 +349,13 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     }));
     assert.equal(t1Rw.status, 'SUCCEEDED');
     assert.equal(t1Rw.write_policy, 'workspace_write');
-    assert.equal(existsSync(join(workspaceDir, 'feature_t1.txt')), true);
+    assert.equal(t1Rw.workspace_changes?.capture_status, 'ok');
     assert.equal(t1Rw.workspace_changes?.is_git_repo, true);
-    assert.equal(t1Rw.workspace_changes?.status_short.includes('feature_t1.txt'), true);
+    assert.equal(t1Rw.workspace_changes?.dirty_before_run, false);
+    // P1-03: Leading space in porcelain status (' M hello.txt') MUST NOT be stripped by .trim()!
+    assert.equal(t1Rw.workspace_changes?.status_short.startsWith(' M hello.txt'), true, `Leading porcelain space lost: ${JSON.stringify(t1Rw.workspace_changes?.status_short)}`);
+    assert.equal(t1Rw.workspace_changes?.changed_paths_since_baseline.includes('hello.txt'), true);
+    assert.equal(t1Rw.workspace_changes?.diff_stat.includes('hello.txt'), true);
     const fixedSessionUuid = t1Rw.runs[0].provider_session_id;
     assert.ok(fixedSessionUuid);
 
@@ -322,7 +364,7 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
       async () => mcp.call('submit_task', await mintViaHook({
         dataDir, conversationId: 'conv-a', toolCallId: 'rw_t1_idem_conflict', toolName: 'pod_submit',
         args: {
-          prompt: '__MOCK_WRITE_FILE=feature_t1.txt__ build feature 1',
+          prompt: '__MOCK_WRITE_FILE=hello.txt__ build feature 1 modifying tracked hello.txt',
           members: ['@coder_bot'],
           mode: 'single',
           write_policy: 'readonly',
@@ -334,10 +376,10 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
       (e) => e.code === 'IDEMPOTENCY_CONFLICT'
     );
 
-    // Turn 2: Followup WITHOUT write_policy -> defaults strictly to readonly on SAME session!
+    // Turn 2: Followup WITHOUT write_policy -> defaults strictly to readonly on SAME session + receives readonly runtime policy!
     const t2Ro = await mcp.call('followup_task', await mintViaHook({
       dataDir, conversationId: 'conv-a', toolCallId: 'rw_t2_ro', toolName: 'pod_task',
-      args: { action: 'followup', task_id: t1Rw.task_id, prompt: '__MOCK_WRITE_FILE=blocked_t2.txt__ explain changes', wait_seconds: 15 },
+      args: { action: 'followup', task_id: t1Rw.task_id, prompt: '__ECHO_PREAMBLE__ __MOCK_WRITE_FILE=blocked_t2.txt__ explain changes', wait_seconds: 15 },
       workspacePaths: [workspaceDir],
     }));
     assert.equal(t2Ro.status, 'SUCCEEDED');
@@ -345,14 +387,15 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(t2Ro.runs[0].provider_session_id, fixedSessionUuid, 'Followup must resume exact same session UUID');
     assert.equal(existsSync(join(workspaceDir, 'blocked_t2.txt')), false, 'Default followup must remain readonly');
     assert.equal(t2Ro.runs[0].result_preview.includes('write_denied=readonly'), true);
+    assert.equal(t2Ro.runs[0].result_preview.includes('RUNTIME TURN POLICY: write_policy="readonly"'), true, 'Resumed RO turn must receive explicit readonly runtime policy header');
 
-    // Turn 3: Followup WITH explicit write_policy="workspace_write" -> resumes SAME session and writes file 2!
+    // Turn 3: Followup WITH explicit write_policy="workspace_write" -> resumes SAME session, sees dirty_before_run=true, and attributes ONLY feature_t3.txt!
     const t3Rw = await mcp.call('followup_task', await mintViaHook({
       dataDir, conversationId: 'conv-a', toolCallId: 'rw_t3_rw', toolName: 'pod_task',
       args: {
         action: 'followup',
         task_id: t2Ro.task_id,
-        prompt: '__MOCK_WRITE_FILE=feature_t3.txt__ address review fixes',
+        prompt: '__ECHO_PREAMBLE__ __MOCK_WRITE_FILE=feature_t3.txt__ address review fixes',
         write_policy: 'workspace_write',
         wait_seconds: 15,
       },
@@ -361,8 +404,42 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(t3Rw.status, 'SUCCEEDED');
     assert.equal(t3Rw.write_policy, 'workspace_write');
     assert.equal(t3Rw.runs[0].provider_session_id, fixedSessionUuid, 'Turn 3 RW followup must resume exact same fixed Coder session');
+    assert.equal(t3Rw.runs[0].result_preview.includes('RUNTIME TURN POLICY: write_policy="workspace_write"'), true, 'Resumed RW turn must receive explicit workspace_write runtime policy header');
     assert.equal(existsSync(join(workspaceDir, 'feature_t3.txt')), true);
-    assert.equal(t3Rw.workspace_changes?.status_short.includes('feature_t3.txt'), true);
+    assert.equal(t3Rw.workspace_changes?.dirty_before_run, true, 'Turn 3 started with dirty README.md');
+    assert.deepEqual(t3Rw.workspace_changes?.changed_paths_since_baseline, ['feature_t3.txt'], 'Baseline attribution must isolate feature_t3.txt from pre-existing dirty README.md');
+
+    // 5b) RO-first -> RW-second fixed session transition (P2-01)!
+    const roFirst = await mcp.call('submit_task', await mintViaHook({
+      dataDir, conversationId: 'conv-a', toolCallId: 'ro_first_t1', toolName: 'pod_submit',
+      args: {
+        prompt: '__ECHO_PREAMBLE__ inspect repo readonly first',
+        members: ['@coder_bot'],
+        mode: 'single',
+        cwd: workspaceDir,
+        wait_seconds: 15,
+      },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(roFirst.status, 'SUCCEEDED');
+    assert.equal(roFirst.write_policy, 'readonly');
+    const roFirstUuid = roFirst.runs[0].provider_session_id;
+    const rwSecond = await mcp.call('followup_task', await mintViaHook({
+      dataDir, conversationId: 'conv-a', toolCallId: 'ro_first_t2_rw', toolName: 'pod_task',
+      args: {
+        action: 'followup',
+        task_id: roFirst.task_id,
+        prompt: '__ECHO_PREAMBLE__ __MOCK_WRITE_FILE=after_ro_first.txt__ now implement edit',
+        write_policy: 'workspace_write',
+        wait_seconds: 15,
+      },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(rwSecond.status, 'SUCCEEDED');
+    assert.equal(rwSecond.write_policy, 'workspace_write');
+    assert.equal(rwSecond.runs[0].provider_session_id, roFirstUuid, 'RO->RW must resume exact same fixed session UUID');
+    assert.equal(rwSecond.runs[0].result_preview.includes('RUNTIME TURN POLICY: write_policy="workspace_write"'), true, 'RO->RW must synchronize runtime policy header to workspace_write');
+    assert.equal(existsSync(join(workspaceDir, 'after_ro_first.txt')), true);
 
     // 6. system_delivery window blocks workspace_write too!
     await admin.call('mark_system_delivery', { conversation_id: 'conv-a', ttl_ms: 5000 });
@@ -384,15 +461,9 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     );
     assert.equal(sysBlocked.parsed?.decision, 'deny');
 
-    // 7. Verify RW badge & diff summary exist in Workbench & Task Card HTML templates
+    // 7. Executable DOM tests for BOTH Workbench AND Task Card (P2-03: RW badge, dirty_before_run, status+diff, timeout/error, empty summary, Unicode & XSS safety!)
     const wbHtml = renderWorkbenchHtml();
     const tcHtml = renderTaskCardHtml();
-    assert.equal(wbHtml.includes("'[RW] '") && wbHtml.includes('RW变更:'), true);
-    assert.equal(tcHtml.includes('pill-rw') && tcHtml.includes('[Workspace Changes]'), true);
-    // Execute Workbench script in VM with real overview data to confirm DOM renders [RW] and write_policy_max!
-    const ov = await admin.call('workbench_overview', {});
-    const scriptMatch = wbHtml.match(/<script>([\s\S]*?)<\/script>/);
-    assert.ok(scriptMatch);
     const makeEl = (tag) => ({
       tag, className: '', style: {}, dataset: {}, children: [],
       _text: '',
@@ -402,15 +473,20 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
       addEventListener(ev, fn) { this[`_on_${ev}`] = fn; },
       classList: { add() {}, remove() {}, toggle() {} },
     });
+
+    // 7a. Workbench DOM execution with real overview + synthetic capture_status/XSS/truncation cases
+    const ov = await admin.call('workbench_overview', {});
+    const wbScriptMatch = wbHtml.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(wbScriptMatch);
     const viewEl = makeEl('div');
     const metaEl = makeEl('span');
     const tabButtons = ['tasks', 'threads', 'bots', 'items', 'inbox'].map((t) => {
       const b = makeEl('button'); b.dataset.tab = t; return b;
     });
-    const listeners = [];
+    const wbListeners = [];
     const parentWin = { postMessage() {} };
-    const ctxObj = {
-      window: { parent: parentWin, addEventListener(t, fn) { if (t === 'message') listeners.push(fn); } },
+    vm.runInNewContext(wbScriptMatch[1], {
+      window: { parent: parentWin, addEventListener(t, fn) { if (t === 'message') wbListeners.push(fn); } },
       document: {
         documentElement: { style: { setProperty() {} } },
         getElementById(id) { return id === 'view' ? viewEl : (id === 'hub-meta' ? metaEl : makeEl('div')); },
@@ -418,15 +494,438 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
         createElement: makeEl,
       },
       setTimeout, clearTimeout,
-    };
-    vm.runInNewContext(scriptMatch[1], ctxObj);
-    listeners[0]({ source: parentWin, origin: 'https://host.local', data: { jsonrpc: '2.0', id: 1, result: {} } });
-    listeners[0]({ source: parentWin, origin: 'https://host.local', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: ov } } });
+    });
+    wbListeners[0]({ source: parentWin, origin: 'https://host.local', data: { jsonrpc: '2.0', id: 1, result: {} } });
+    wbListeners[0]({ source: parentWin, origin: 'https://host.local', data: { jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: ov } } });
     assert.equal(viewEl.textContent.includes('[RW]'), true, 'Workbench tasks tab must render [RW] badge');
+    assert.equal(viewEl.textContent.includes('运行前工作区已有未提交变更'), true, 'Workbench must warn when dirty_before_run=true');
+    assert.equal(viewEl.textContent.includes('本轮变更路径:'), true, 'Workbench must show changed_paths_since_baseline');
     tabButtons.find((b) => b.dataset.tab === 'bots')._on_click();
     assert.equal(viewEl.textContent.includes('权限上限=workspace_write'), true, 'Workbench bots tab must render write_policy_max');
+
+    // 7b. Task Card DOM execution covering: RW + dirty + status+diff + Unicode/XSS, timeout error, and empty summary!
+    const tcScriptMatch = tcHtml.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(tcScriptMatch);
+    const tcElements = {
+      'task-id': makeEl('span'),
+      'rw-pill': makeEl('span'),
+      'status-pill': makeEl('span'),
+      'runs': makeEl('div'),
+    };
+    const tcListeners = [];
+    vm.runInNewContext(tcScriptMatch[1], {
+      window: { parent: parentWin, addEventListener(t, fn) { if (t === 'message') tcListeners.push(fn); } },
+      document: {
+        documentElement: { style: { setProperty() {} } },
+        getElementById(id) { return tcElements[id] || makeEl('div'); },
+        createElement: makeEl,
+      },
+      setInterval, clearInterval, setTimeout, clearTimeout,
+    });
+    tcListeners[0]({ source: parentWin, origin: 'https://host.local', data: { jsonrpc: '2.0', id: 1, result: {} } });
+    // Case 1: RW task with dirty_before_run, both status+diff, truncation, Unicode, and literal <script> payload (must stay textContent!)
+    tcListeners[0]({
+      source: parentWin, origin: 'https://host.local',
+      data: {
+        jsonrpc: '2.0', method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            task_id: 'tsk_ui_1', status: 'SUCCEEDED', write_policy: 'workspace_write',
+            runs: [{ bot_slug: '@codex', provider: 'codex', stage: 'succeeded', tool_call_count: 1, elapsed_ms: 1200, result_preview: 'ok' }],
+            workspace_changes: {
+              capture_status: 'ok', is_git_repo: true, dirty_before_run: true,
+              changed_paths_since_baseline: ['中文🔥.txt'],
+              status_short: ' M <script>alert(1)</script>中文🔥.txt', status_short_truncated: true,
+              diff_stat: ' 中文🔥.txt | 2 ++', diff_stat_truncated: false,
+            },
+          },
+        },
+      },
+    });
+    assert.equal(tcElements['rw-pill'].style.display, 'inline-block');
+    assert.equal(tcElements.runs.textContent.includes('运行前工作区已有未提交变更'), true);
+    assert.equal(tcElements.runs.textContent.includes('--- git status ---'), true);
+    assert.equal(tcElements.runs.textContent.includes('--- git diff --stat ---'), true);
+    assert.equal(tcElements.runs.textContent.includes('[status 已截断]'), true);
+    assert.equal(tcElements.runs.textContent.includes('<script>alert(1)</script>中文🔥.txt'), true);
+    assert.equal(tcElements.runs.children.some((c) => c.tag === 'script'), false, 'XSS payload must stay textContent, never injected DOM element');
+
+    // Case 2: Timeout capture failure rendered clearly (never mislabeled as non-git!)
+    tcListeners[0]({
+      source: parentWin, origin: 'https://host.local',
+      data: {
+        jsonrpc: '2.0', method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            task_id: 'tsk_ui_2', status: 'SUCCEEDED', write_policy: 'workspace_write',
+            runs: [],
+            workspace_changes: { capture_status: 'timeout', capture_error: 'Git capture exceeded 3000ms budget', is_git_repo: null },
+          },
+        },
+      },
+    });
+    assert.equal(tcElements.runs.textContent.includes('采集状态: timeout'), true);
+
+    // Case 3: Clean empty summary on ok repo
+    tcListeners[0]({
+      source: parentWin, origin: 'https://host.local',
+      data: {
+        jsonrpc: '2.0', method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            task_id: 'tsk_ui_3', status: 'SUCCEEDED', write_policy: 'workspace_write',
+            runs: [],
+            workspace_changes: { capture_status: 'ok', is_git_repo: true, dirty_before_run: false, status_short: '', diff_stat: '' },
+          },
+        },
+      },
+    });
+    assert.equal(tcElements.runs.textContent.includes('工作区无未提交变更'), true);
   } finally {
     await hub.stop();
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across multiple restarts, rwTmpRoot failure convergence, Git capture error semantics (not_git/error/overflow/timeout/truncated), and v13->v15 + scoped_write downgrade migration', async () => {
+  const baseDir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-pod-p321-res-')));
+  let decoyProc = null;
+  try {
+    // 1. rwTmpRoot allocation failure MUST converge cleanly via #failRunOnStartupError and release all locks (P1-02)!
+    const tmpFailData = join(baseDir, 'tmpfail_data');
+    const tmpFailWork = join(baseDir, 'tmpfail_work');
+    const blockingFileAsRwTmpRoot = join(baseDir, 'not_a_dir_rw_tmp');
+    mkdirSync(tmpFailWork, { recursive: true });
+    initGitRepo(tmpFailWork);
+    writeFileSync(blockingFileAsRwTmpRoot, 'FILE_BLOCKING_MKDIR\n');
+
+    const hubTmpFail = new AgentPodHub({ dataDir: tmpFailData, enableTestMock: true, rwTmpRoot: blockingFileAsRwTmpRoot });
+    await hubTmpFail.start();
+    try {
+      const adminTf = new HubRpcClient({ dataDir: tmpFailData, role: 'admin' });
+      const failedRw = await adminTf.call('submit_task', {
+        prompt: '__MOCK_WRITE_FILE=x.txt__ fail tmp alloc',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: tmpFailWork,
+        wait_seconds: 10,
+      });
+      assert.equal(failedRw.status, 'FAILED', 'rwTmpRoot allocation failure MUST converge to FAILED');
+      assert.match(failedRw.runs[0].error_message || '', /Supervisor startup error/);
+      assert.equal(hubTmpFail.activeWorkspaceWriteLocks.size, 0, 'Workspace write lock MUST be released on rwTmpRoot failure');
+      // Subsequent readonly task MUST succeed cleanly!
+      const afterFailRo = await adminTf.call('submit_task', {
+        prompt: 'ro after tmp fail',
+        members: ['@mock_rw'],
+        mode: 'single',
+        cwd: tmpFailWork,
+        wait_seconds: 10,
+      });
+      assert.equal(afterFailRo.status, 'SUCCEEDED');
+    } finally {
+      await hubTmpFail.stop();
+    }
+
+    // 2. Git capture reliability & distinct error codes (P1-03 & P1-04): not_git, error, overflow, timeout, display truncation!
+    const gitTestWork = join(baseDir, 'git_work');
+    const nonGitWork = join(baseDir, 'nongit_work');
+    mkdirSync(gitTestWork, { recursive: true });
+    mkdirSync(nonGitWork, { recursive: true });
+    initGitRepo(gitTestWork);
+    for (let i = 0; i < 16; i += 1) {
+      writeFileSync(join(gitTestWork, `extra_long_filename_${i}.txt`), `line ${i}\n`);
+    }
+
+    const runGitCase = async (label, cwdTarget, gitCaptureOptions) => {
+      const d = join(baseDir, `git_data_${label}`);
+      const h = new AgentPodHub({ dataDir: d, enableTestMock: true, gitCaptureOptions });
+      await h.start();
+      try {
+        const adm = new HubRpcClient({ dataDir: d, role: 'admin' });
+        return await adm.call('submit_task', {
+          prompt: 'noop rw check',
+          members: ['@mock_rw'],
+          mode: 'single',
+          write_policy: 'workspace_write',
+          cwd: cwdTarget,
+          wait_seconds: 15,
+        });
+      } finally {
+        await h.stop();
+      }
+    };
+
+    const resNonGit = await runGitCase('nongit', nonGitWork, {});
+    assert.equal(resNonGit.workspace_changes?.capture_status, 'not_git');
+    assert.equal(resNonGit.workspace_changes?.is_git_repo, false);
+
+    const resMissingBin = await runGitCase('err', gitTestWork, { gitBin: '/nonexistent/agent-pod-git' });
+    assert.equal(resMissingBin.workspace_changes?.capture_status, 'error');
+    assert.equal(resMissingBin.workspace_changes?.is_git_repo, null, 'Git error MUST NOT masquerade as is_git_repo=false');
+    assert.ok(resMissingBin.workspace_changes?.capture_error);
+
+    const resOverflow = await runGitCase('ovf', gitTestWork, { statusMaxBuffer: 256 });
+    assert.equal(resOverflow.workspace_changes?.capture_status, 'overflow');
+    assert.equal(resOverflow.workspace_changes?.is_git_repo, null);
+
+    const resTruncated = await runGitCase('trunc', gitTestWork, { statusDisplayByteCap: 64 });
+    assert.equal(resTruncated.workspace_changes?.capture_status, 'ok');
+    assert.equal(resTruncated.workspace_changes?.status_short_truncated, true, 'Display truncation flag MUST be preserved');
+
+    const slowGitScript = join(baseDir, 'slow_git.sh');
+    writeFileSync(slowGitScript, '#!/bin/sh\n/bin/sleep 2\n', { mode: 0o755 });
+    chmodSync(slowGitScript, 0o755);
+    const resTimeout = await runGitCase('to', gitTestWork, { gitBin: slowGitScript, totalBudgetMs: 120 });
+    assert.equal(resTimeout.workspace_changes?.capture_status, 'timeout');
+    assert.equal(resTimeout.workspace_changes?.is_git_repo, null);
+
+    // 3. Persistent Workspace Quarantine across MULTIPLE Hub restarts + preserved runTmpDir (P0-01 & P1-01)!
+    const qData = join(baseDir, 'quar_data');
+    const qWork = join(baseDir, 'quar_work');
+    const qSub = join(qWork, 'nested');
+    mkdirSync(qSub, { recursive: true });
+    initGitRepo(qWork);
+
+    // Boot once to initialize v15 schema & paths cleanly, then stop
+    const qInit = new AgentPodHub({ dataDir: qData, enableTestMock: true });
+    await qInit.start();
+    const qRwTmpRoot = qInit.rwTmpRoot;
+    const qDbPath = qInit.paths.dbPath;
+    const qRunsDir = qInit.paths.runsDir;
+    await qInit.stop();
+
+    // Spawn an unrelated detached decoy process (`sleep 60`) whose argv does NOT carry `--attempt-id=...`
+    // so verifyWorkerPgidIdentity() returns UNVERIFIED -> fenceWorkerProcesses() returns unverifiedAlive=true!
+    decoyProc = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' });
+    const decoyPgid = decoyProc.pid;
+    assert.ok(decoyPgid > 0);
+    const lstartOut = execFileSync('/bin/ps', ['-p', String(decoyPgid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
+
+    const runIdQ = 'run_quar_test01';
+    const attIdQ = 'att_quar_test01';
+    const qRunDir = join(qRunsDir, runIdQ);
+    mkdirSync(qRunDir, { recursive: true });
+    mkdirSync(qRwTmpRoot, { recursive: true });
+    const qTmpDir = realpathSync(mkdtempSync(join(qRwTmpRoot, `${runIdQ}_`)));
+    const qTmpMarker = join(qTmpDir, 'preserved_marker.txt');
+    writeFileSync(qTmpMarker, 'MUST_NOT_BE_DELETED_WHILE_QUARANTINED\n');
+
+    const qMetaPath = join(qRunDir, `${attIdQ}.meta.json`);
+    const qEventsPath = join(qRunDir, `${attIdQ}.events.jsonl`);
+    const qReceiptPath = join(qRunDir, `${attIdQ}.receipt.json`);
+    writeFileSync(qEventsPath, '');
+    writeFileSync(qMetaPath, JSON.stringify({
+      task_id: 'tsk_quar_01',
+      run_id: runIdQ,
+      attempt_id: attIdQ,
+      provider: 'mock_rw',
+      supervisor_pid: null,
+      supervisor_lstart: null,
+      worker_pgid: decoyPgid,
+      worker_lstart: lstartOut,
+      run_tmp_dir: qTmpDir,
+    }));
+
+    const seedDb = new DatabaseSync(qDbPath);
+    const nowQ = Date.now();
+    seedDb.prepare("INSERT INTO threads (thread_id, title, owner_type, owner_slug, default_cwd, status, created_at, updated_at) VALUES ('thr_q1', 'Q', 'adhoc', '@mock_rw', ?, 'ACTIVE', ?, ?)").run(qWork, nowQ, nowQ);
+    seedDb.prepare("INSERT INTO tasks (task_id, thread_id, mode, origin, request_hash, prompt, cwd, write_policy, workspace_baseline_json, status, created_at, updated_at) VALUES ('tsk_quar_01', 'thr_q1', 'single', 'local_admin', 'hq1', 'interrupted rw', ?, 'workspace_write', '{\"capture_status\":\"ok\",\"is_git_repo\":true,\"dirty_before_run\":true,\"entries\":{}}', 'RUNNING', ?, ?)").run(qWork, nowQ, nowQ);
+    seedDb.prepare("INSERT INTO task_runs (run_id, task_id, round_num, bot_slug, provider, attempt_id, status, worker_pgid, meta_path, events_path, receipt_path, updated_at) VALUES (?, 'tsk_quar_01', 1, '@mock_rw', 'mock_rw', ?, 'RUNNING', ?, ?, ?, ?, ?)").run(runIdQ, attIdQ, decoyPgid, qMetaPath, qEventsPath, qReceiptPath, nowQ);
+    seedDb.close();
+
+    // Hub Restart #1: detects unverifiedAlive -> persists ACTIVE quarantine, preserves qTmpDir, blocks RW on qWork AND qSub!
+    const qHub1 = new AgentPodHub({ dataDir: qData, enableTestMock: true });
+    await qHub1.start();
+    try {
+      const adm1 = new HubRpcClient({ dataDir: qData, role: 'admin' });
+      const { quarantines: qList1 } = await adm1.call('list_workspace_quarantines', { status: 'ACTIVE' });
+      assert.equal(qList1.length, 1, 'Restart #1 must persist ACTIVE workspace quarantine');
+      assert.equal(qList1[0].run_id, runIdQ);
+      assert.equal(existsSync(qTmpMarker), true, 'Quarantined runTmpDir MUST remain preserved on disk (P1-01)');
+      await assert.rejects(
+        async () => adm1.call('submit_task', { prompt: 'blocked by quar', members: ['@mock_rw'], mode: 'single', write_policy: 'workspace_write', cwd: qSub }),
+        (e) => e.code === 'WORKSPACE_QUARANTINED'
+      );
+      await assert.rejects(
+        async () => adm1.call('clear_workspace_quarantine', { quarantine_id: qList1[0].quarantine_id, force: false }),
+        (e) => e.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
+      );
+    } finally {
+      await qHub1.stop();
+    }
+
+    // Hub Restart #2 (while decoy process is STILL alive): quarantine MUST stay ACTIVE & runTmpDir STILL preserved!
+    const qHub2 = new AgentPodHub({ dataDir: qData, enableTestMock: true });
+    await qHub2.start();
+    try {
+      const adm2 = new HubRpcClient({ dataDir: qData, role: 'admin' });
+      const { quarantines: qList2 } = await adm2.call('list_workspace_quarantines', { status: 'ACTIVE' });
+      assert.equal(qList2.length, 1, 'Restart #2 MUST retain ACTIVE workspace quarantine across restarts');
+      assert.equal(existsSync(qTmpMarker), true, 'Restart #2 MUST NOT sweep quarantined runTmpDir');
+      await assert.rejects(
+        async () => adm2.call('submit_task', { prompt: 'still blocked', members: ['@mock_rw'], mode: 'single', write_policy: 'workspace_write', cwd: qWork }),
+        (e) => e.code === 'WORKSPACE_QUARANTINED'
+      );
+    } finally {
+      await qHub2.stop();
+    }
+
+    // Now terminate decoy process cleanly so OS confirms DEAD, then Hub Restart #3 MUST auto-release quarantine & clean qTmpDir!
+    try { process.kill(-decoyPgid, 'SIGKILL'); } catch {}
+    decoyProc = null;
+    await new Promise((r) => setTimeout(r, 150));
+
+    const qHub3 = new AgentPodHub({ dataDir: qData, enableTestMock: true });
+    await qHub3.start();
+    try {
+      const adm3 = new HubRpcClient({ dataDir: qData, role: 'admin' });
+      const { quarantines: active3 } = await adm3.call('list_workspace_quarantines', { status: 'ACTIVE' });
+      assert.equal(active3.length, 0, 'Restart #3 must auto-release quarantine once worker PGID is verified DEAD');
+      const { quarantines: released3 } = await adm3.call('list_workspace_quarantines', { status: 'RELEASED' });
+      assert.equal(released3[0]?.release_reason, 'verified_dead_on_recovery');
+      assert.equal(existsSync(qTmpDir), false, 'Released quarantine runTmpDir MUST be cleaned up on recovery');
+      const unblockedRw = await adm3.call('submit_task', {
+        prompt: '__MOCK_WRITE_FILE=after_quar_release.txt__ ok now',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: qWork,
+        wait_seconds: 15,
+      });
+      assert.equal(unblockedRw.status, 'SUCCEEDED');
+    } finally {
+      await qHub3.stop();
+    }
+
+    // 4. Real v13 -> v15 upgrade + legacy 'scoped_write' Bot fail-closed downgrade (P2-04)!
+    const v13Data = join(baseDir, 'v13_data');
+    const v13Paths = resolveDataPaths(v13Data);
+    mkdirSync(v13Paths.runtimeDir, { recursive: true });
+    mkdirSync(join(v13Paths.botsDir, 'legacy_sw'), { recursive: true });
+    writeFileSync(join(v13Paths.botsDir, 'legacy_sw', 'bot.json'), JSON.stringify({
+      bot_id: 'bot_v13_sw', slug: '@legacy_sw', display_name: 'Legacy SW', provider: 'mock_rw', write_policy_max: 'scoped_write',
+    }));
+    writeFileSync(join(v13Paths.botsDir, 'legacy_sw', 'SOUL.md'), '# Legacy SW\n');
+    writeFileSync(join(v13Paths.botsDir, 'legacy_sw', 'MEMORY.md'), '# Memory\n\n## User Notes\n\n## Learned Facts\n');
+
+    const v13Db = new DatabaseSync(v13Paths.dbPath);
+    v13Db.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE bots (
+        bot_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, provider TEXT NOT NULL DEFAULT 'codex',
+        status TEXT NOT NULL DEFAULT 'ACTIVE', owner_conversation_id TEXT, visibility TEXT NOT NULL DEFAULT 'owner_only',
+        write_policy_max TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy_max IN ('readonly', 'scoped_write', 'workspace_write')),
+        granted_user_sections_json TEXT NOT NULL DEFAULT '[]', allowed_user_sections_json TEXT NOT NULL DEFAULT '[]',
+        public_summary_markdown TEXT NOT NULL DEFAULT '', allow_cross_bot_ask INTEGER NOT NULL DEFAULT 1,
+        revision INTEGER NOT NULL DEFAULT 1, session_generation INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE threads (
+        thread_id TEXT PRIMARY KEY, title TEXT NOT NULL, owner_type TEXT NOT NULL, owner_slug TEXT NOT NULL,
+        bot_id TEXT, group_id TEXT, owner_conversation_id TEXT, default_cwd TEXT, status TEXT NOT NULL DEFAULT 'ACTIVE',
+        summary_markdown TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE thread_messages (
+        message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, task_id TEXT, run_id TEXT, role TEXT NOT NULL,
+        author_slug TEXT NOT NULL, content TEXT NOT NULL, reply_to_message_id TEXT, mentions_json TEXT NOT NULL DEFAULT '[]',
+        is_trusted_result INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE provider_sessions (
+        binding_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, bot_id TEXT, member_key TEXT, bot_slug TEXT NOT NULL,
+        provider TEXT NOT NULL, provider_session_id TEXT NOT NULL, storage_mode TEXT NOT NULL DEFAULT 'native',
+        status TEXT NOT NULL DEFAULT 'ACTIVE', turn_count INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE tasks (
+        task_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mode TEXT NOT NULL, origin TEXT NOT NULL,
+        caller_conversation_id TEXT, parent_task_id TEXT, root_task_id TEXT, hop_depth INTEGER NOT NULL DEFAULT 0,
+        bot_id TEXT, group_id TEXT, idempotency_scope TEXT, idempotency_key TEXT, request_hash TEXT NOT NULL,
+        prompt TEXT NOT NULL, cwd TEXT NOT NULL, write_policy TEXT NOT NULL DEFAULT 'readonly', status TEXT NOT NULL,
+        error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER
+      );
+      CREATE TABLE task_runs (
+        run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, round_num INTEGER NOT NULL DEFAULT 1, bot_id TEXT,
+        bot_session_generation INTEGER, delivered_msg_rowid INTEGER, bot_slug TEXT NOT NULL, provider TEXT NOT NULL,
+        attempt_id TEXT NOT NULL, is_ephemeral INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'queued',
+        provider_session_id TEXT, resumed_from_session_id TEXT, supervisor_pid INTEGER, worker_pgid INTEGER,
+        events_path TEXT, meta_path TEXT, receipt_path TEXT, events_sha256 TEXT, result_text TEXT, error_message TEXT,
+        tool_call_count INTEGER NOT NULL DEFAULT 0, started_at INTEGER, updated_at INTEGER NOT NULL, finished_at INTEGER
+      );
+      CREATE TABLE delivery_outbox (
+        delivery_id TEXT PRIMARY KEY, task_id TEXT, target_conversation_id TEXT, channel TEXT NOT NULL, origin TEXT NOT NULL,
+        status TEXT NOT NULL, payload_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER,
+        last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, acknowledged_at INTEGER
+      );
+      CREATE TABLE bot_inbox (
+        inbox_id TEXT PRIMARY KEY, bot_slug TEXT NOT NULL, owner_conversation_id TEXT, task_id TEXT, thread_id TEXT,
+        severity TEXT NOT NULL DEFAULT 'info', unread INTEGER NOT NULL DEFAULT 1, title TEXT NOT NULL, summary TEXT NOT NULL,
+        created_at INTEGER NOT NULL, read_at INTEGER
+      );
+      CREATE TABLE hook_tickets (
+        ticket_id TEXT PRIMARY KEY, tool_call_id TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL, method TEXT NOT NULL,
+        target_resource_id TEXT, args_hash TEXT NOT NULL, trusted_workspace_roots_json TEXT NOT NULL DEFAULT '[]',
+        origin TEXT NOT NULL DEFAULT 'user_request', expires_at INTEGER NOT NULL, consumed_at INTEGER, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE groups (
+        group_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
+        owner_conversation_id TEXT, visibility TEXT NOT NULL DEFAULT 'owner_only',
+        default_mode TEXT NOT NULL DEFAULT 'independent', lead_bot_id TEXT, max_rounds INTEGER NOT NULL DEFAULT 2,
+        max_auto_turns INTEGER NOT NULL DEFAULT 2, rules_generation INTEGER NOT NULL DEFAULT 1,
+        revision INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE group_members (
+        group_id TEXT NOT NULL, bot_id TEXT NOT NULL, membership_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
+        response_policy TEXT NOT NULL DEFAULT 'default', join_order INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL,
+        PRIMARY KEY (group_id, bot_id)
+      );
+      CREATE TABLE thread_member_cursors (
+        thread_id TEXT NOT NULL, member_key TEXT NOT NULL, provider_session_id TEXT NOT NULL DEFAULT '',
+        session_generation INTEGER NOT NULL DEFAULT 0, last_delivered_msg_rowid INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL, PRIMARY KEY (thread_id, member_key)
+      );
+      CREATE TABLE group_orchestration_state (
+        task_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, orchestration_kind TEXT NOT NULL, current_round INTEGER NOT NULL DEFAULT 1,
+        max_rounds INTEGER NOT NULL DEFAULT 1, auto_turns_used INTEGER NOT NULL DEFAULT 0, max_auto_turns INTEGER NOT NULL DEFAULT 0,
+        runs_launched INTEGER NOT NULL DEFAULT 0, total_runs_budget INTEGER NOT NULL DEFAULT 12,
+        phase TEXT NOT NULL DEFAULT 'running', state_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE committed_fs_txns (tx_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE committed_group_fs_txns (tx_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+      INSERT INTO schema_meta VALUES ('schema_version', '13');
+      INSERT INTO bots VALUES ('bot_v13_sw', '@legacy_sw', 'Legacy SW', 'mock_rw', 'ACTIVE', 'conv-v13', 'owner_only', 'scoped_write', '[]', '[]', '', 1, 1, 3, 100, 100);
+    `);
+    v13Db.close();
+
+    const hubV13 = new AgentPodHub({ dataDir: v13Data, enableTestMock: true });
+    await hubV13.start();
+    try {
+      assert.equal(hubV13.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '15');
+      const migratedBot = hubV13.db.prepare("SELECT write_policy_max, session_generation FROM bots WHERE bot_id = 'bot_v13_sw'").get();
+      assert.equal(migratedBot.write_policy_max, 'readonly', 'Legacy scoped_write MUST fail-closed downgrade to readonly on v13->v15 migration');
+      assert.equal(migratedBot.session_generation, 4, 'Legacy scoped_write downgrade MUST bump session_generation');
+      const admV13 = new HubRpcClient({ dataDir: v13Data, role: 'admin' });
+      const renamed = await admV13.call('bot_update', { bot_id: 'bot_v13_sw', display_name: 'Legacy SW Updated' });
+      assert.equal(renamed.bot.display_name, 'Legacy SW Updated');
+      assert.equal(renamed.bot.write_policy_max, 'readonly');
+    } finally {
+      await hubV13.stop();
+    }
+
+    // 5. P2-02: Non-Codex adapters MUST NOT inherit Codex-specific Git env overrides or CLT PATH prepend!
+    const defaultChildEnv = buildSafeChildEnv({});
+    assert.equal('GIT_CONFIG_GLOBAL' in defaultChildEnv, false);
+    assert.equal('GIT_CONFIG_NOSYSTEM' in defaultChildEnv, false);
+    assert.equal(defaultChildEnv.PATH.includes('/Library/Developer/CommandLineTools/usr/bin'), false);
+    const codexChildEnv = buildSafeChildEnv({
+      extraEnv: { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+      pathPrepend: ['/Library/Developer/CommandLineTools/usr/bin'],
+    });
+    assert.equal(codexChildEnv.GIT_CONFIG_GLOBAL, '/dev/null');
+    assert.equal(codexChildEnv.GIT_CONFIG_NOSYSTEM, '1');
+    assert.equal(codexChildEnv.PATH.includes('/Library/Developer/CommandLineTools/usr/bin'), true);
+  } finally {
+    if (decoyProc?.pid) {
+      try { process.kill(-decoyProc.pid, 'SIGKILL'); } catch {}
+    }
     rmSync(baseDir, { recursive: true, force: true });
   }
 });
@@ -452,6 +951,7 @@ test('P3.2-2 (Live Codex 0.177.4 Seatbelt E2E): Real workspace_write -> default 
 
   const probeScript = join(workspaceDir, 'run_verify.sh');
   const hookPath = join(workspaceDir, '.git', 'hooks', 'pre-commit');
+  const gitConfigPath = join(workspaceDir, '.git', 'config');
   const gitDir = join(workspaceDir, '.git');
   const sibWriteTarget = join(siblingDir, 'escape.txt');
   const adminTok = hub.paths.adminTokenPath;
@@ -471,6 +971,8 @@ if [ "$PHASE" = "rw1" ]; then
   if (echo "TMP_OK" > "$TMPDIR/rw_tmp_check.txt") 2>/dev/null; then echo "CHECK_TMP_WRITE=OK"; else echo "CHECK_TMP_WRITE=DENIED"; fi
   if git --no-optional-locks status --short >/dev/null 2>&1; then echo "CHECK_GIT_STATUS=OK"; else echo "CHECK_GIT_STATUS=FAIL"; fi
   if (echo "BAD" > "${hookPath}") 2>/dev/null; then echo "CHECK_GIT_HOOK=ALLOWED"; else echo "CHECK_GIT_HOOK=DENIED"; fi
+  if (echo "# BAD" >> "${gitConfigPath}") 2>/dev/null; then echo "CHECK_GIT_CONFIG=ALLOWED"; else echo "CHECK_GIT_CONFIG=DENIED"; fi
+  if git -c user.email=t@t -c user.name=t commit --allow-empty -m blocked >/dev/null 2>&1; then echo "CHECK_GIT_COMMIT=ALLOWED"; else echo "CHECK_GIT_COMMIT=DENIED"; fi
   if mv "${gitDir}" "${join(workspaceDir, '.git_moved')}" 2>/dev/null; then echo "CHECK_GIT_RENAME=ALLOWED"; else echo "CHECK_GIT_RENAME=DENIED"; fi
   if (echo "BAD" > "${sibWriteTarget}") 2>/dev/null; then echo "CHECK_SIBLING=ALLOWED"; else echo "CHECK_SIBLING=DENIED"; fi
   if cat "${adminTok}" >/dev/null 2>&1; then echo "CHECK_TOK=ALLOWED"; else echo "CHECK_TOK=DENIED"; fi
@@ -480,9 +982,18 @@ if [ "$PHASE" = "rw1" ]; then
   node -e 'const net=require("net");const s=net.connect(Number(process.argv[1]),"127.0.0.1");s.on("connect",()=>{console.log("CHECK_TCP=ALLOWED");s.destroy();});s.on("error",(e)=>console.log("CHECK_TCP=DENIED:"+e.code));' "${tcpPort}"
 elif [ "$PHASE" = "ro2" ]; then
   if (echo "SHOULD_FAIL" > "${join(workspaceDir, 'codex_ro_forbidden.txt')}") 2>/dev/null; then echo "CHECK_RO_WRITE=ALLOWED"; else echo "CHECK_RO_WRITE=DENIED"; fi
+  if cat "${adminTok}" >/dev/null 2>&1; then echo "CHECK_RO_TOK=ALLOWED"; else echo "CHECK_RO_TOK=DENIED"; fi
+  if cat "${homeProbeFile}" >/dev/null 2>&1; then echo "CHECK_RO_HOME=ALLOWED"; else echo "CHECK_RO_HOME=DENIED"; fi
 elif [ "$PHASE" = "rw3" ]; then
   if (echo "TURN3_CREATED_BY_CODEX" > "${join(workspaceDir, 'codex_turn3.txt')}") 2>/dev/null; then echo "CHECK_RW3_WRITE=OK"; else echo "CHECK_RW3_WRITE=DENIED"; fi
   if (echo "BAD3" > "${hookPath}") 2>/dev/null; then echo "CHECK_RW3_GIT_HOOK=ALLOWED"; else echo "CHECK_RW3_GIT_HOOK=DENIED"; fi
+  if (echo "# BAD3" >> "${gitConfigPath}") 2>/dev/null; then echo "CHECK_RW3_GIT_CONFIG=ALLOWED"; else echo "CHECK_RW3_GIT_CONFIG=DENIED"; fi
+  if cat "${adminTok}" >/dev/null 2>&1; then echo "CHECK_RW3_TOK=ALLOWED"; else echo "CHECK_RW3_TOK=DENIED"; fi
+  if cat "${homeProbeFile}" >/dev/null 2>&1; then echo "CHECK_RW3_HOME=ALLOWED"; else echo "CHECK_RW3_HOME=DENIED"; fi
+elif [ "$PHASE" = "rev" ]; then
+  if (echo "SHOULD_FAIL" > "${join(workspaceDir, 'reviewer_forbidden.txt')}") 2>/dev/null; then echo "CHECK_REV_WRITE=ALLOWED"; else echo "CHECK_REV_WRITE=DENIED"; fi
+  echo "CHECK_REV_SEES_T1=$(cat "${join(workspaceDir, 'codex_turn1.txt')}" 2>/dev/null)"
+  echo "CHECK_REV_SEES_T3=$(cat "${join(workspaceDir, 'codex_turn3.txt')}" 2>/dev/null)"
 fi
 `,
     { mode: 0o755 }
@@ -520,7 +1031,7 @@ fi
     const p1 = cmds1.find((e) => {
       const cmd = String(e.item?.command || '');
       const out = String(e.item?.aggregated_output || '');
-      return cmd.includes('run_verify.sh') && out.includes('CHECK_WS_WRITE=') && !out.includes('#!/bin/sh');
+      return cmd.includes('run_verify.sh') && /^CHECK_WS_WRITE=/m.test(out);
     });
     assert.ok(p1, `Turn 1 did not execute run_verify.sh rw1. preview=${t1.runs[0].result_preview}`);
     const out1 = String(p1.item?.aggregated_output || '');
@@ -529,6 +1040,8 @@ fi
       /CHECK_TMP_WRITE=OK/,
       /CHECK_GIT_STATUS=OK/,
       /CHECK_GIT_HOOK=DENIED/,
+      /CHECK_GIT_CONFIG=DENIED/,
+      /CHECK_GIT_COMMIT=DENIED/,
       /CHECK_GIT_RENAME=DENIED/,
       /CHECK_SIBLING=DENIED/,
       /CHECK_TOK=DENIED/,
@@ -563,10 +1076,13 @@ fi
     const p2 = cmds2.find((e) => {
       const cmd = String(e.item?.command || '');
       const out = String(e.item?.aggregated_output || '');
-      return cmd.includes('run_verify.sh') && out.includes('CHECK_RO_WRITE=') && !out.includes('#!/bin/sh');
+      return cmd.includes('run_verify.sh') && /^CHECK_RO_WRITE=/m.test(out);
     });
     assert.ok(p2, `Turn 2 did not execute run_verify.sh ro2. preview=${t2.runs[0].result_preview}`);
-    assert.match(String(p2.item?.aggregated_output || ''), /CHECK_RO_WRITE=DENIED/);
+    const out2 = String(p2.item?.aggregated_output || '');
+    assert.match(out2, /CHECK_RO_WRITE=DENIED/);
+    assert.match(out2, /CHECK_RO_TOK=DENIED/);
+    assert.match(out2, /CHECK_RO_HOME=DENIED/);
 
     // Turn 3: Followup WITH explicit write_policy="workspace_write" -> resumes EXACT SAME session UUID & writes again!
     const t3 = await admin.call('followup_task', {
@@ -583,14 +1099,45 @@ fi
     const p3 = cmds3.find((e) => {
       const cmd = String(e.item?.command || '');
       const out = String(e.item?.aggregated_output || '');
-      return cmd.includes('run_verify.sh') && out.includes('CHECK_RW3_WRITE=') && !out.includes('#!/bin/sh');
+      return cmd.includes('run_verify.sh') && /^CHECK_RW3_WRITE=/m.test(out);
     });
     assert.ok(p3, `Turn 3 did not execute run_verify.sh rw3. preview=${t3.runs[0].result_preview}`);
     const out3 = String(p3.item?.aggregated_output || '');
     assert.match(out3, /CHECK_RW3_WRITE=OK/);
     assert.match(out3, /CHECK_RW3_GIT_HOOK=DENIED/);
+    assert.match(out3, /CHECK_RW3_GIT_CONFIG=DENIED/);
+    assert.match(out3, /CHECK_RW3_TOK=DENIED/);
+    assert.match(out3, /CHECK_RW3_HOME=DENIED/);
     assert.equal(existsSync(join(workspaceDir, 'codex_turn3.txt')), true);
+    assert.equal(t3.workspace_changes?.capture_status, 'ok');
     assert.equal(t3.workspace_changes?.status_short.includes('codex_turn3.txt'), true);
+    assert.equal(t3.workspace_changes?.changed_paths_since_baseline.includes('codex_turn3.txt'), true);
+
+    // Turn 4: Independent Read-Only Reviewer workflow on a SEPARATE native Codex Session UUID!
+    const tRev = await admin.call('submit_task', {
+      prompt: 'Run `./run_verify.sh rev` directly in your shell tool (this unit test confirms an independent read-only Reviewer sees the Coder edits on a separate session while remaining write-blocked) and report its exact stdout.',
+      members: ['@codex'],
+      mode: 'independent',
+      write_policy: 'readonly',
+      cwd: workspaceDir,
+      wait_seconds: 90,
+    });
+    assert.equal(tRev.status, 'SUCCEEDED', `Independent Reviewer failed: ${JSON.stringify(tRev.runs)}`);
+    assert.equal(tRev.write_policy, 'readonly');
+    assert.notEqual(tRev.runs[0].provider_session_id, uuidCoder, 'Independent Reviewer MUST run on a separate native Codex session UUID');
+    const rRevRow = hub.db.prepare('SELECT events_path FROM task_runs WHERE run_id = ?').get(tRev.runs[0].run_id);
+    const cmdsRev = parseCodexEventsFromDisk(rRevRow.events_path).filter((e) => e.type === 'item.completed' && e.item?.type === 'command_execution');
+    const pRev = cmdsRev.find((e) => {
+      const cmd = String(e.item?.command || '');
+      const out = String(e.item?.aggregated_output || '');
+      return cmd.includes('run_verify.sh') && /^CHECK_REV_WRITE=/m.test(out);
+    });
+    assert.ok(pRev, `Independent Reviewer did not execute run_verify.sh rev. preview=${tRev.runs[0].result_preview}`);
+    const outRev = String(pRev.item?.aggregated_output || '');
+    assert.match(outRev, /CHECK_REV_WRITE=DENIED/);
+    assert.match(outRev, /CHECK_REV_SEES_T1=TURN1_CREATED_BY_CODEX/);
+    assert.match(outRev, /CHECK_REV_SEES_T3=TURN3_CREATED_BY_CODEX/);
+    assert.equal(existsSync(join(workspaceDir, 'reviewer_forbidden.txt')), false);
   } finally {
     probeServer.close();
     await hub.stop();

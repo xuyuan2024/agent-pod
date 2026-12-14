@@ -90,6 +90,7 @@ const {
   cwd,
   stdinPrompt,
   extraEnv,
+  pathPrepend,
   runTmpDir,
   metaPath,
   eventsPath,
@@ -115,10 +116,11 @@ writeJsonAtomic(metaPath, {
   supervisor_lstart: supervisorLstart,
   worker_pgid: null,
   worker_lstart: null,
+  run_tmp_dir: runTmpDir || null,
   started_at: startedAt,
 });
 
-const safeEnv = buildSafeChildEnv({ runTmpDir, extraEnv });
+const safeEnv = buildSafeChildEnv({ runTmpDir, extraEnv, pathPrepend });
 const eventsHasher = createHash('sha256');
 let eventsBytes = 0;
 let eventsWriteError = null;
@@ -180,6 +182,7 @@ writeJsonAtomic(metaPath, {
   supervisor_lstart: supervisorLstart,
   worker_pgid: workerPgid,
   worker_lstart: workerLstart,
+  run_tmp_dir: runTmpDir || null,
   started_at: startedAt,
 });
 

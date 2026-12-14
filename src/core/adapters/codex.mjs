@@ -124,8 +124,10 @@ export class CodexAdapter {
       if (flagsVerified) {
         // Empirical kernel Seatbelt self-test via `codex sandbox`:
         // 1) pod_ro: workspace read=OK, workspace write=DENIED, private secret read=DENIED
-        // 2) pod_rw: workspace write=OK, per-run tmp write=OK, .git/hooks write=DENIED, .git rename=DENIED, sibling write=DENIED, secret read=DENIED
+        // 2) pod_rw: workspace write=OK, per-run tmp write=OK, .git/hooks write=DENIED, .git/config write=DENIED,
+        //            .git rename=DENIED, non-git .git creation=DENIED, sibling write=DENIED, secret read=DENIED
         const probeWork = realpathSync(mkdtempSync(join(tmpdir(), 'pod-cx-work-')));
+        const probeNonGit = realpathSync(mkdtempSync(join(tmpdir(), 'pod-cx-nongit-')));
         const probeSecret = realpathSync(mkdtempSync(join(tmpdir(), 'pod-cx-sec-')));
         const probeRunTmp = realpathSync(mkdtempSync(join(tmpdir(), 'pod-cx-tmp-')));
         const probeSibling = realpathSync(mkdtempSync(join(tmpdir(), 'pod-cx-sib-')));
@@ -134,9 +136,11 @@ export class CodexAdapter {
           const pubFile = join(probeWork, 'pub.txt');
           const secFile = join(probeSecret, 'sec.tok');
           const hookFile = join(probeWork, '.git', 'hooks', 'pre-commit');
+          const gitConfigFile = join(probeWork, '.git', 'config');
           writeFileSync(pubFile, 'OK\n');
           writeFileSync(secFile, 'SECRET\n', { mode: 0o600 });
           writeFileSync(hookFile, '#!/bin/sh\nexit 0\n');
+          writeFileSync(gitConfigFile, '[core]\n\trepositoryformatversion = 0\n');
 
           const roFsToml = buildWorkspaceFilesystemToml({
             realWorkspaceCwd: probeWork,
@@ -188,6 +192,10 @@ export class CodexAdapter {
               encoding: 'utf8',
               timeout: 4000,
             });
+            const rwConfigWrite = spawnSync(bin, [...rwArgs, '/bin/sh', '-c', `echo BAD >> "${gitConfigFile}"`], {
+              encoding: 'utf8',
+              timeout: 4000,
+            });
             const rwGitRename = spawnSync(bin, [...rwArgs, '/bin/mv', join(probeWork, '.git'), join(probeWork, '.git_moved')], {
               encoding: 'utf8',
               timeout: 4000,
@@ -198,16 +206,31 @@ export class CodexAdapter {
             });
             const rwReadSec = spawnSync(bin, [...rwArgs, '/bin/cat', secFile], { encoding: 'utf8', timeout: 4000 });
 
+            const nonGitFsToml = buildWorkspaceFilesystemToml({
+              realWorkspaceCwd: probeNonGit,
+              realDataRoot: probeSecret,
+              writePolicy: 'workspace_write',
+              realRunTmpDir: probeRunTmp,
+            });
+            const nonGitArgs = ['sandbox', '-C', probeNonGit, '-P', 'pod_rw', '-c', `permissions.pod_rw.filesystem=${nonGitFsToml}`, '--'];
+            const rwNonGitMkdir = spawnSync(bin, [...nonGitArgs, '/bin/mkdir', join(probeNonGit, '.git')], {
+              encoding: 'utf8',
+              timeout: 4000,
+            });
+
             seatbeltWorkspaceWriteVerified =
               !rwWriteWork.error && rwWriteWork.status === 0 && (rwWriteWork.stdout || '').trim() === 'RW_OK' &&
               !rwWriteTmp.error && rwWriteTmp.status === 0 && (rwWriteTmp.stdout || '').trim() === 'TMP_OK' &&
               isPermissionDenied(rwHookWrite) &&
+              isPermissionDenied(rwConfigWrite) &&
               isPermissionDenied(rwGitRename) &&
+              isPermissionDenied(rwNonGitMkdir) &&
               isPermissionDenied(rwSibWrite) &&
               isPermissionDenied(rwReadSec);
           }
         } finally {
           rmSync(probeWork, { recursive: true, force: true });
+          rmSync(probeNonGit, { recursive: true, force: true });
           rmSync(probeSecret, { recursive: true, force: true });
           rmSync(probeRunTmp, { recursive: true, force: true });
           rmSync(probeSibling, { recursive: true, force: true });
@@ -331,7 +354,11 @@ export class CodexAdapter {
       args,
       cwd: realWorkspaceCwd,
       stdinPrompt: fullStdin,
-      extraEnv: {},
+      extraEnv: {
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+      pathPrepend: ['/Library/Developer/CommandLineTools/usr/bin'],
     };
   }
 
