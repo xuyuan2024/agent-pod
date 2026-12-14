@@ -157,7 +157,7 @@ export function renderTaskCardHtml() {
             parts.push('运行前基线: 工作区干净');
           }
           if (Array.isArray(wc.changed_paths_since_baseline) && wc.changed_paths_since_baseline.length > 0) {
-            parts.push('本轮相对基线变更路径: ' + wc.changed_paths_since_baseline.join(', '));
+            parts.push('本轮相对基线变更路径: ' + wc.changed_paths_since_baseline.join(', ') + (wc.changed_paths_truncated ? ' [归因已截断]' : ''));
           }
           if (wc.status_short) {
             parts.push('--- git status ---\\n' + wc.status_short + (wc.status_short_truncated ? '\\n[status 已截断]' : ''));

@@ -4,8 +4,9 @@ import { spawn, execFileSync, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, readFileSync, writeFileSync, unlinkSync, chmodSync, mkdirSync, rmSync,
-  openSync, fstatSync, readSync, closeSync, realpathSync, mkdtempSync, readdirSync, lstatSync,
+  openSync, fstatSync, readSync, closeSync, realpathSync, mkdtempSync, readdirSync,
 } from 'node:fs';
+import { lstat as lstatAsync, open as openAsync, readlink as readlinkAsync } from 'node:fs/promises';
 import { join, dirname, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -303,26 +304,83 @@ function execFileAsync(bin, args, opts = {}) {
   });
 }
 
-function parsePorcelainStatusEntries(porcelainText, cwd) {
-  const entries = {};
-  const lines = String(porcelainText || '').split(/\r?\n/).filter((l) => l.length >= 4);
-  for (let i = 0; i < lines.length && i < 500; i += 1) {
-    const line = lines[i];
-    const code = line.slice(0, 2);
-    let rawPath = line.slice(3);
-    const renameIdx = rawPath.indexOf(' -> ');
-    if (renameIdx >= 0) rawPath = rawPath.slice(renameIdx + 4);
-    if (rawPath.startsWith('"') && rawPath.endsWith('"')) {
-      rawPath = rawPath.slice(1, -1);
+function parsePorcelainZStatus(rawStdout) {
+  const tokens = String(rawStdout || '').split('\0');
+  const parsed = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const rec = tokens[i];
+    if (!rec || rec.length < 4) continue;
+    const code = rec.slice(0, 2);
+    const path = rec.slice(3);
+    let origPath = null;
+    // In `git status --porcelain=v1 -z`, ONLY rename ('R') or copy ('C') carries a second NUL-delimited origPath!
+    if (code[0] === 'R' || code[0] === 'C' || code[1] === 'R' || code[1] === 'C') {
+      origPath = tokens[i + 1] ?? null;
+      i += 1;
     }
-    let sig = 'missing';
-    try {
-      const st = lstatSync(join(cwd, rawPath));
-      sig = `${st.size}:${Math.trunc(st.mtimeMs)}`;
-    } catch {}
-    entries[rawPath] = { code, sig };
+    parsed.push({ code, path, origPath });
   }
-  return entries;
+  return parsed;
+}
+
+async function computeAsyncFileSignature(fullPath) {
+  try {
+    const st = await lstatAsync(fullPath, { bigint: true });
+    if (st.isSymbolicLink()) {
+      const target = await readlinkAsync(fullPath).catch(() => '');
+      return `symlink:${target}`;
+    }
+    if (!st.isFile()) {
+      return st.isDirectory() ? 'dir' : 'other';
+    }
+    const sizeNum = Number(st.size);
+    const fh = await openAsync(fullPath, 'r');
+    try {
+      const hasher = createHash('sha256');
+      if (sizeNum <= 256 * 1024) {
+        const buf = Buffer.allocUnsafe(sizeNum);
+        let offset = 0;
+        while (offset < sizeNum) {
+          const { bytesRead } = await fh.read(buf, offset, sizeNum - offset, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        hasher.update(buf.subarray(0, offset));
+        return `file:${sizeNum}:${hasher.digest('hex')}`;
+      }
+      const head = Buffer.allocUnsafe(4096);
+      const tail = Buffer.allocUnsafe(4096);
+      const r1 = await fh.read(head, 0, 4096, 0);
+      const r2 = await fh.read(tail, 0, 4096, Math.max(0, sizeNum - 4096));
+      hasher.update(head.subarray(0, r1.bytesRead));
+      hasher.update(tail.subarray(0, r2.bytesRead));
+      return `large:${sizeNum}:${st.mtimeNs}:${hasher.digest('hex')}`;
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  } catch {
+    return 'missing';
+  }
+}
+
+async function buildAsyncPorcelainEntries(parsedList, cwd, maxEntries = 500) {
+  const total = parsedList.length;
+  const truncated = total > maxEntries;
+  const slice = truncated ? parsedList.slice(0, maxEntries) : parsedList;
+  const entries = {};
+  const batchSize = 16;
+  for (let i = 0; i < slice.length; i += batchSize) {
+    const batch = slice.slice(i, i + batchSize);
+    const sigs = await Promise.all(batch.map((item) => computeAsyncFileSignature(join(cwd, item.path))));
+    for (let j = 0; j < batch.length; j += 1) {
+      entries[batch[j].path] = {
+        code: batch[j].code,
+        origPath: batch[j].origPath,
+        sig: sigs[j],
+      };
+    }
+  }
+  return { entries, total, truncated };
 }
 
 export class AgentPodHub {
@@ -403,6 +461,7 @@ export class AgentPodHub {
     this.activeThreadBotTurns = new Map(); // `${threadId}::${memberKey}` -> runId (ownership-tagged!)
     this.activeWorkspaceWriteLocks = new Map(); // realCwd -> runId (ownership-tagged, prevents overlapping workspace_write!)
     this.quarantinedRunTmpDirs = new Set(); // canonical runTmpDir paths pinned by active workspace quarantines
+    this.runFinalizerChains = new Map(); // run_id -> Promise serialization chain preventing cancel vs close races (P1-R01)
     this.gitCaptureOptions = gitCaptureOptions || {};
     const realHomeForTmp = realpathSync(homedir());
     const osTmpCandidate = realpathSync(tmpdir());
@@ -688,20 +747,27 @@ export class AgentPodHub {
       }
     }
 
-    // Phase 3.2.1 (P0-01): Reconcile persisted ACTIVE workspace quarantines FIRST across Hub restarts!
-    // Never release a quarantined workspace or delete its run_tmp_dir unless process fencing verifies DEAD!
+    // Phase 3.2.1/3.2.2 (P0-01 & P0-R01): Reconcile persisted ACTIVE workspace quarantines FIRST across Hub restarts!
+    // Never release a quarantined workspace or delete its run_tmp_dir unless process identity is KNOWN AND verified DEAD!
     const persistedQuarantines = this.db
       .prepare("SELECT * FROM workspace_quarantines WHERE status = 'ACTIVE'")
       .all();
     const quarantinedRunIds = new Set();
     for (const q of persistedQuarantines) {
-      const qFence = await fenceWorkerProcesses({
-        supervisorPid: q.supervisor_pid || null,
-        supervisorLstart: q.supervisor_lstart || null,
-        workerPgid: q.worker_pgid || null,
-        workerLstart: q.worker_lstart || null,
-        attemptId: q.attempt_id,
-      });
+      const hasProcessIdentity = Boolean((q.supervisor_pid && q.supervisor_pid > 1) || (q.worker_pgid && q.worker_pgid > 1));
+      const qFence = hasProcessIdentity
+        ? await fenceWorkerProcesses({
+            supervisorPid: q.supervisor_pid || null,
+            supervisorLstart: q.supervisor_lstart || null,
+            workerPgid: q.worker_pgid || null,
+            workerLstart: q.worker_lstart || null,
+            attemptId: q.attempt_id,
+          })
+        : {
+            fenced: false,
+            unverifiedAlive: true,
+            reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN (manual admin verification required)',
+          };
       if (qFence.unverifiedAlive) {
         quarantinedRunIds.add(q.run_id);
         let qCwd = q.cwd;
@@ -980,13 +1046,20 @@ export class AgentPodHub {
 
     const released = [];
     for (const q of targets) {
-      const fenceRes = await fenceWorkerProcesses({
-        supervisorPid: q.supervisor_pid || null,
-        supervisorLstart: q.supervisor_lstart || null,
-        workerPgid: q.worker_pgid || null,
-        workerLstart: q.worker_lstart || null,
-        attemptId: q.attempt_id,
-      });
+      const hasProcessIdentity = Boolean((q.supervisor_pid && q.supervisor_pid > 1) || (q.worker_pgid && q.worker_pgid > 1));
+      const fenceRes = hasProcessIdentity
+        ? await fenceWorkerProcesses({
+            supervisorPid: q.supervisor_pid || null,
+            supervisorLstart: q.supervisor_lstart || null,
+            workerPgid: q.worker_pgid || null,
+            workerLstart: q.worker_lstart || null,
+            attemptId: q.attempt_id,
+          })
+        : {
+            fenced: false,
+            unverifiedAlive: true,
+            reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN',
+          };
       if (fenceRes.unverifiedAlive && !force) {
         throw Object.assign(
           new Error(`WORKSPACE_QUARANTINE_STILL_ACTIVE: worker for ${q.run_id} could not be verified dead (${fenceRes.reason}); pass force=true only after manual OS process verification`),
@@ -1012,11 +1085,28 @@ export class AgentPodHub {
     return { released };
   }
 
+  async #withRunFinalizerLock(runId, fn) {
+    const prev = this.runFinalizerChains.get(runId) || Promise.resolve();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const tail = prev.then(() => gate);
+    this.runFinalizerChains.set(runId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.runFinalizerChains.get(runId) === tail) {
+        this.runFinalizerChains.delete(runId);
+      }
+    }
+  }
+
   /**
-   * Phase 3.2.1 (P1-03 & P1-04): Bounded, non-blocking, strictly read-only git workspace snapshot.
-   * - Distinguishes `ok`, `not_git`, `timeout`, `overflow`, and `error` (`is_git_repo: null` on failure).
-   * - Uses `.trimEnd()` (never `.trim()`) to preserve meaningful leading porcelain status spaces (`' M file'`).
-   * - Preserves `status_short_truncated` & `diff_stat_truncated` flags and computes `changed_paths_since_baseline`.
+   * Phase 3.2.2 (P1-03, P1-04 & P1-R02): Fully async, bounded, unambiguous read-only git workspace snapshot.
+   * - Uses `git status --porcelain=v1 -z -uall` (NUL-delimited: zero quoting or `' -> '` ambiguity).
+   * - Uses async content-digest signatures (`fs/promises` + SHA-256, zero `lstatSync`) catching same-size edits.
+   * - Explicitly reports baseline/current/attribution truncation (`attribution_complete`, `changed_paths_truncated`, etc.).
    */
   async #captureGitWorkspaceChangesAsync(cwd, baseline = null, { baselineOnly = false } = {}) {
     const opts = this.gitCaptureOptions || {};
@@ -1028,6 +1118,8 @@ export class AgentPodHub {
     const diffMaxBuffer = Math.max(256, Number(opts.diffMaxBuffer) || 256 * 1024);
     const statusDisplayByteCap = Math.max(64, Number(opts.statusDisplayByteCap) || 3072);
     const diffDisplayByteCap = Math.max(64, Number(opts.diffDisplayByteCap) || 3072);
+    const maxTrackedEntries = Math.max(1, Number(opts.maxTrackedEntries) || 500);
+    const maxChangedPaths = Math.max(1, Number(opts.maxChangedPaths) || 100);
     const deadline = Date.now() + totalBudgetMs;
 
     const gitEnv = {
@@ -1041,6 +1133,9 @@ export class AgentPodHub {
       ? baseline.dirty_before_run
       : null;
     const baselineStatus = baseline?.capture_status || null;
+    const baselineAvailable = Boolean(baseline && baseline.capture_status === 'ok' && baseline.entries && typeof baseline.entries === 'object');
+    const baselineTruncated = Boolean(baseline?.entries_truncated);
+    const baselineTotalEntries = typeof baseline?.total_entries === 'number' ? baseline.total_entries : null;
 
     const makeResult = (overrides) => ({
       capture_status: 'error',
@@ -1048,11 +1143,19 @@ export class AgentPodHub {
       is_git_repo: null,
       dirty_before_run: dirtyBeforeVal,
       baseline_status: baselineStatus,
+      baseline_available: baselineAvailable,
+      baseline_entries_truncated: baselineTruncated,
+      baseline_total_entries: baselineTotalEntries,
+      current_entries_truncated: false,
+      current_total_entries: 0,
       status_short: '',
       status_short_truncated: false,
       diff_stat: '',
       diff_stat_truncated: false,
       changed_paths_since_baseline: [],
+      changed_paths_total: 0,
+      changed_paths_truncated: false,
+      attribution_complete: false,
       captured_at: Date.now(),
       note: 'Read-only snapshot at capture time; independent reviewers should inspect workspace directly.',
       ...overrides,
@@ -1092,23 +1195,42 @@ export class AgentPodHub {
       const insideRes = await runGit(['rev-parse', '--is-inside-work-tree'], 16 * 1024);
       if (insideRes.stdout.trim() !== 'true') {
         return baselineOnly
-          ? { capture_status: 'not_git', is_git_repo: false, dirty_before_run: null, entries: {}, captured_at: Date.now() }
+          ? {
+              capture_status: 'not_git',
+              is_git_repo: false,
+              dirty_before_run: null,
+              entries: {},
+              total_entries: 0,
+              entries_truncated: false,
+              captured_at: Date.now(),
+            }
           : makeResult({ capture_status: 'not_git', is_git_repo: false });
       }
 
-      const statusRes = await runGit(['status', '--porcelain=v1', '-uall'], statusMaxBuffer);
-      const rawStatus = statusRes.stdout.trimEnd();
-      const entries = parsePorcelainStatusEntries(rawStatus, cwd);
+      const statusRes = await runGit(['status', '--porcelain=v1', '-z', '-uall'], statusMaxBuffer);
+      const parsedStatus = parsePorcelainZStatus(statusRes.stdout);
+      const { entries, total: currentTotal, truncated: currentTruncated } = await buildAsyncPorcelainEntries(
+        parsedStatus,
+        cwd,
+        maxTrackedEntries
+      );
 
       if (baselineOnly) {
         return {
           capture_status: 'ok',
           is_git_repo: true,
-          dirty_before_run: Object.keys(entries).length > 0,
+          dirty_before_run: currentTotal > 0,
           entries,
+          total_entries: currentTotal,
+          entries_truncated: currentTruncated,
           captured_at: Date.now(),
         };
       }
+
+      const renderedStatusLines = parsedStatus.map((e) =>
+        `${e.code} ${e.origPath ? `${e.origPath} -> ${e.path}` : e.path}`
+      );
+      const rawStatus = renderedStatusLines.join('\n');
 
       const diffRes = await runGit(['diff', '--stat'], diffMaxBuffer);
       const rawDiff = diffRes.stdout.trimEnd();
@@ -1116,26 +1238,36 @@ export class AgentPodHub {
       const cappedDiff = truncateUtf8ByBytes(rawDiff, diffDisplayByteCap);
 
       const changedPaths = [];
-      if (baseline?.capture_status === 'ok' && baseline.entries && typeof baseline.entries === 'object') {
+      if (baselineAvailable) {
         const allKeys = new Set([...Object.keys(baseline.entries), ...Object.keys(entries)]);
         for (const p of [...allKeys].sort()) {
           const prev = baseline.entries[p];
           const curr = entries[p];
-          if (!prev || !curr || prev.code !== curr.code || prev.sig !== curr.sig) {
+          if (!prev || !curr || prev.code !== curr.code || prev.sig !== curr.sig || (prev.origPath || null) !== (curr.origPath || null)) {
             changedPaths.push(p);
           }
         }
       }
+      const changedTotal = changedPaths.length;
+      const changedTruncated = changedTotal > maxChangedPaths;
+      const attributionComplete = Boolean(
+        baselineAvailable && !baselineTruncated && !currentTruncated && !changedTruncated
+      );
 
       return makeResult({
         capture_status: 'ok',
         capture_error: null,
         is_git_repo: true,
+        current_entries_truncated: currentTruncated,
+        current_total_entries: currentTotal,
         status_short: cappedStatus.text,
         status_short_truncated: cappedStatus.truncated,
         diff_stat: cappedDiff.text,
         diff_stat_truncated: cappedDiff.truncated,
-        changed_paths_since_baseline: changedPaths.slice(0, 100),
+        changed_paths_since_baseline: changedTruncated ? changedPaths.slice(0, maxChangedPaths) : changedPaths,
+        changed_paths_total: changedTotal,
+        changed_paths_truncated: changedTruncated,
+        attribution_complete: attributionComplete,
       });
     } catch (err) {
       const classified = classifyGitErr(err);
@@ -1146,6 +1278,8 @@ export class AgentPodHub {
           is_git_repo: classified.is_git_repo ?? null,
           dirty_before_run: null,
           entries: {},
+          total_entries: 0,
+          entries_truncated: false,
           captured_at: Date.now(),
         };
       }
@@ -1508,7 +1642,7 @@ export class AgentPodHub {
         nextWaveSpecs = adv.launchSpecs;
       }
 
-      if (workspaceChanges) {
+      if (runUpd.changes === 1 && workspaceChanges) {
         this.db
           .prepare('UPDATE tasks SET workspace_changes_json = ?, updated_at = ? WHERE task_id = ?')
           .run(JSON.stringify(workspaceChanges), now, taskId);
@@ -2359,6 +2493,7 @@ export class AgentPodHub {
       taskErrorMessage = 'Cancelled by user or controller';
     } else if (counts.SUCCEEDED === runs.length && runs.length > 0 && requiredStagesComplete) {
       nextStatus = 'SUCCEEDED';
+      taskErrorMessage = null;
     } else if (counts.SUCCEEDED > 0) {
       nextStatus = 'PARTIAL';
       if (incompleteReason) taskErrorMessage = incompleteReason;
@@ -4775,10 +4910,6 @@ export class AgentPodHub {
     const newlyReservedLockKeys = [];
     const newlyReservedWriteLockKeys = [];
     let thread;
-    let workspaceBaseline = null;
-    if (writePolicy === 'workspace_write') {
-      workspaceBaseline = await this.#captureGitWorkspaceChangesAsync(cwd, null, { baselineOnly: true });
-    }
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -4946,7 +5077,7 @@ export class AgentPodHub {
           prompt,
           cwd,
           writePolicy,
-          workspaceBaseline ? JSON.stringify(workspaceBaseline) : null,
+          null,
           now,
           now
         );
@@ -5050,6 +5181,37 @@ export class AgentPodHub {
         }
       }
       throw err;
+    }
+
+    // Phase 3.2.2 (P1-R02): Capture pre-run Git baseline ONLY AFTER exclusive workspaceWriteLock is acquired!
+    let workspaceBaseline = null;
+    if (writePolicy === 'workspace_write') {
+      try {
+        workspaceBaseline = await this.#captureGitWorkspaceChangesAsync(cwd, null, { baselineOnly: true });
+        this.db
+          .prepare('UPDATE tasks SET workspace_baseline_json = ?, updated_at = ? WHERE task_id = ?')
+          .run(JSON.stringify(workspaceBaseline), Date.now(), taskId);
+      } catch (baseErr) {
+        for (const rec of runRecords) {
+          this.#failRunOnStartupError({
+            taskId,
+            runId: rec.runId,
+            attemptId: rec.attemptId,
+            lockKey: rec.lockKey,
+            turnKey: rec.turnKey,
+            workspaceWriteLockKey: rec.workspaceWriteLockKey || null,
+            runTmpDir: null,
+            sup: null,
+            error: baseErr,
+          });
+        }
+        return {
+          deduplicated: false,
+          ...this.getTaskSnapshot({ task_id: taskId }, ctx, {
+            includeUiReadToken: ctx.authenticatedByHook,
+          }),
+        };
+      }
     }
 
     for (const rec of runRecords) {
@@ -5187,9 +5349,14 @@ export class AgentPodHub {
         runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
       }
 
-      // Phase 3.2.1 (P2-01): Keep runtime policy synchronized with THIS turn's active write_policy on writable-capable targets!
+      // Phase 3.2.2 (P2-01): Keep runtime policy synchronized with THIS turn's active write_policy on writable-capable
+      // non-Group threads ONLY (read-only Group chat threads never receive policy boilerplate even for RW-capable Bots!).
+      const threadRowForPreamble = threadId
+        ? this.db.prepare('SELECT owner_type, group_id FROM threads WHERE thread_id = ?').get(threadId)
+        : null;
+      const isGroupThread = Boolean(threadRowForPreamble?.group_id || threadRowForPreamble?.owner_type === 'group');
       const effectivePreamble = resumeSessionId
-        ? (bot.write_policy_max === 'workspace_write'
+        ? (!isGroupThread && bot.write_policy_max === 'workspace_write'
             ? (writePolicy === 'workspace_write'
                 ? '[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under Seatbelt isolation (.git, ~, dataRoot, and network remain kernel-denied).]'
                 : '[RUNTIME TURN POLICY: write_policy="readonly" — OS Seatbelt enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]')
@@ -5226,69 +5393,84 @@ export class AgentPodHub {
         this.#failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, sup, error: err });
       });
 
-      sup.on('close', async () => {
+      sup.on('close', () => {
         if (settled) return;
         settled = true;
-        // Fail-closed: NEVER release session/workspaceWrite locks OR delete runTmpDir unless finalization cleanly confirms no unverified live worker!
-        let canReleaseSessionLock = false;
-        let canReleaseTurnLock = false;
-        try {
-          const res = await this.#finalizeRunFromReceipt({
-            taskId,
-            runId,
-            attemptId,
-            provider: bot.provider,
-            cwd,
-            writePolicy,
-            workspaceBaseline,
-            runTmpDir,
-            metaPath,
-            eventsPath,
-            receiptPath,
-            turnKey,
-          });
-          if (!res?.unverifiedAlive) {
-            canReleaseSessionLock = true;
-            canReleaseTurnLock = true;
-          } else if (res?.sessionInvalidatedInDb) {
-            // Keep lockKey, workspaceWriteLockKey & runTmpDir quarantined, while allowing new readonly turns once old session is invalidated!
-            canReleaseTurnLock = true;
+        // Phase 3.2.2 (P1-R01 & P0-R01): Serialize close vs cancel via per-run finalizer lock AND preserve full process identity on error retry!
+        void this.#withRunFinalizerLock(runId, async () => {
+          let canReleaseSessionLock = false;
+          let canReleaseTurnLock = false;
+          try {
+            const res = await this.#finalizeRunFromReceipt({
+              taskId,
+              runId,
+              attemptId,
+              provider: bot.provider,
+              cwd,
+              writePolicy,
+              workspaceBaseline,
+              runTmpDir,
+              metaPath,
+              eventsPath,
+              receiptPath,
+              turnKey,
+            });
+            if (!res?.unverifiedAlive) {
+              canReleaseSessionLock = true;
+              canReleaseTurnLock = true;
+            } else if (res?.sessionInvalidatedInDb) {
+              // Keep lockKey, workspaceWriteLockKey & runTmpDir quarantined, while allowing new readonly turns once old session is invalidated!
+              canReleaseTurnLock = true;
+            }
+          } catch (finErr) {
+            if (writePolicy === 'workspace_write' && runTmpDir) {
+              this.quarantinedRunTmpDirs.add(runTmpDir);
+            }
+            const errMeta = this.#readRunMeta(metaPath, attemptId);
+            let dbPidRow = null;
+            try {
+              dbPidRow = this.db?.prepare('SELECT supervisor_pid, worker_pgid FROM task_runs WHERE run_id = ? AND attempt_id = ?').get(runId, attemptId);
+            } catch {}
+            const capturedSupPid = sup?.pid || dbPidRow?.supervisor_pid || errMeta?.supervisor_pid || null;
+            const capturedSupLstart = errMeta?.supervisor_lstart || null;
+            const capturedWorkerPgid = dbPidRow?.worker_pgid || errMeta?.worker_pgid || null;
+            const capturedWorkerLstart = errMeta?.worker_lstart || null;
+            this.pendingFailedRuns.set(runId, {
+              taskId,
+              runId,
+              attemptId,
+              targetStatus: 'INTERRUPTED',
+              requireSessionInvalidation: true,
+              invalidateThreadId: threadId,
+              invalidateMemberKey: bot.member_key,
+              releaseTurnKeyOnCommit: turnKey,
+              quarantineSpec: writePolicy === 'workspace_write' && cwd
+                ? {
+                    cwd,
+                    taskId,
+                    runId,
+                    attemptId,
+                    supervisorPid: capturedSupPid,
+                    supervisorLstart: capturedSupLstart,
+                    workerPgid: capturedWorkerPgid,
+                    workerLstart: capturedWorkerLstart,
+                    runTmpDir,
+                    reason: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 200)})`,
+                  }
+                : null,
+              errorMessage: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 260)}); session invalidated & quarantined.`,
+            });
+          } finally {
+            this.#releaseRunLocks({
+              runId,
+              lockKey: canReleaseSessionLock ? lockKey : null,
+              turnKey: canReleaseTurnLock ? turnKey : null,
+              workspaceWriteLockKey: canReleaseSessionLock ? workspaceWriteLockKey : null,
+              runTmpDir,
+              preserveRunTmpDir: !canReleaseSessionLock,
+            });
           }
-        } catch (finErr) {
-          if (writePolicy === 'workspace_write' && runTmpDir) {
-            this.quarantinedRunTmpDirs.add(runTmpDir);
-          }
-          this.pendingFailedRuns.set(runId, {
-            taskId,
-            runId,
-            attemptId,
-            targetStatus: 'INTERRUPTED',
-            requireSessionInvalidation: true,
-            invalidateThreadId: threadId,
-            invalidateMemberKey: bot.member_key,
-            releaseTurnKeyOnCommit: turnKey,
-            quarantineSpec: writePolicy === 'workspace_write' && cwd
-              ? {
-                  cwd,
-                  taskId,
-                  runId,
-                  attemptId,
-                  runTmpDir,
-                  reason: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 200)})`,
-                }
-              : null,
-            errorMessage: `Finalization DB error (${String(finErr?.message || finErr).slice(0, 260)}); session invalidated & quarantined.`,
-          });
-        } finally {
-          this.#releaseRunLocks({
-            runId,
-            lockKey: canReleaseSessionLock ? lockKey : null,
-            turnKey: canReleaseTurnLock ? turnKey : null,
-            workspaceWriteLockKey: canReleaseSessionLock ? workspaceWriteLockKey : null,
-            runTmpDir,
-            preserveRunTmpDir: !canReleaseSessionLock,
-          });
-        }
+        });
       });
 
       const startedAt = Date.now();
@@ -5557,124 +5739,151 @@ export class AgentPodHub {
       throw err;
     }
 
-    const fencedRunIds = new Set();
-    const unverifiedRuns = new Map(); // run_id -> reason
-    const allFencedRuns = [];
+    const processedRunIds = new Set();
+    let parentStatus = null;
 
-    // Fence active runs and re-check once after async waits so no run spawned just before commit is ever missed!
+    // Phase 3.2.2 (P1-R01): Serialize each run's cancel vs async close through `#withRunFinalizerLock`,
+    // committing terminal status & workspace_changes BEFORE releasing locks/tmpDir so ONLY ONE finalizer owns each run!
     for (let pass = 0; pass < 3; pass++) {
       const activeRuns = this.db
         .prepare("SELECT * FROM task_runs WHERE task_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')")
         .all(targetTask.task_id)
-        .filter((r) => !fencedRunIds.has(r.run_id));
+        .filter((r) => !processedRunIds.has(r.run_id));
       if (activeRuns.length === 0) break;
 
       for (const r of activeRuns) {
-        fencedRunIds.add(r.run_id);
-        allFencedRuns.push(r);
-        const meta = this.#readRunMeta(r.meta_path, r.attempt_id);
-        const supPid = r.supervisor_pid || meta?.supervisor_pid || null;
-        const supLstart = meta?.supervisor_lstart || null;
-        const pgid = r.worker_pgid || meta?.worker_pgid || null;
-        const workerLstart = meta?.worker_lstart || null;
-
-        const fenceRes = await fenceWorkerProcesses({
-          supervisorPid: supPid,
-          supervisorLstart: supLstart,
-          workerPgid: pgid,
-          workerLstart,
-          attemptId: r.attempt_id,
-        });
-
-        if (fenceRes.unverifiedAlive) {
-          const active = this.activeSupervisors.get(r.run_id);
-          const unverifiedTmp = active?.runTmpDir || meta?.run_tmp_dir || null;
-          if (targetTask.write_policy === 'workspace_write' && unverifiedTmp) {
-            this.quarantinedRunTmpDirs.add(unverifiedTmp);
+        processedRunIds.add(r.run_id);
+        await this.#withRunFinalizerLock(r.run_id, async () => {
+          const freshRun = this.db
+            .prepare('SELECT * FROM task_runs WHERE run_id = ? AND attempt_id = ?')
+            .get(r.run_id, r.attempt_id);
+          if (!freshRun || TERMINAL_RUN_STATES.has(freshRun.status)) {
+            return;
           }
-          unverifiedRuns.set(r.run_id, {
-            reason: fenceRes.reason || 'Unverified live worker process group',
+
+          const meta = this.#readRunMeta(freshRun.meta_path, freshRun.attempt_id);
+          const supPid = freshRun.supervisor_pid || meta?.supervisor_pid || null;
+          const supLstart = meta?.supervisor_lstart || null;
+          const pgid = freshRun.worker_pgid || meta?.worker_pgid || null;
+          const workerLstart = meta?.worker_lstart || null;
+
+          const fenceRes = await fenceWorkerProcesses({
             supervisorPid: supPid,
             supervisorLstart: supLstart,
             workerPgid: pgid,
             workerLstart,
-            runTmpDir: unverifiedTmp,
+            attemptId: freshRun.attempt_id,
           });
-        } else {
-          const active = this.activeSupervisors.get(r.run_id);
-          if (active && active.attemptId === r.attempt_id) {
+
+          const active = this.activeSupervisors.get(freshRun.run_id);
+          const runTmpDir = active?.runTmpDir || meta?.run_tmp_dir || null;
+          const freshTaskRow = this.db
+            .prepare('SELECT write_policy, cwd, thread_id, workspace_baseline_json FROM tasks WHERE task_id = ?')
+            .get(targetTask.task_id);
+          let cancelBaseline = null;
+          if (freshTaskRow?.workspace_baseline_json) {
+            try { cancelBaseline = JSON.parse(freshTaskRow.workspace_baseline_json); } catch {}
+          }
+
+          let cancelChanges = null;
+          if (!fenceRes.unverifiedAlive && freshTaskRow?.write_policy === 'workspace_write' && freshTaskRow.cwd) {
+            cancelChanges = await this.#captureGitWorkspaceChangesAsync(freshTaskRow.cwd, cancelBaseline);
+          } else if (fenceRes.unverifiedAlive && freshTaskRow?.write_policy === 'workspace_write' && runTmpDir) {
+            this.quarantinedRunTmpDirs.add(runTmpDir);
+          }
+
+          const now = Date.now();
+          let committedThisRun = false;
+          this.db.exec('BEGIN IMMEDIATE;');
+          try {
+            if (fenceRes.unverifiedAlive) {
+              const reason = fenceRes.reason || 'Unverified live worker process group';
+              const upd = this.db
+                .prepare(`
+                  UPDATE task_runs
+                  SET status = 'INTERRUPTED', stage = 'interrupted',
+                      error_message = ?, updated_at = ?, finished_at = ?
+                  WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
+                `)
+                .run(`Fencing incomplete (${reason}); active session invalidated.`, now, now, freshRun.run_id, freshRun.attempt_id);
+              committedThisRun = upd.changes === 1;
+              if (committedThisRun) {
+                this.db
+                  .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
+                  .run(now, freshTaskRow.thread_id, this.#memberKeyForRun(freshRun));
+                if (freshTaskRow.write_policy === 'workspace_write' && freshTaskRow.cwd) {
+                  this.#recordWorkspaceQuarantineInTx({
+                    cwd: freshTaskRow.cwd,
+                    taskId: targetTask.task_id,
+                    runId: freshRun.run_id,
+                    attemptId: freshRun.attempt_id,
+                    supervisorPid: supPid,
+                    supervisorLstart: supLstart,
+                    workerPgid: pgid,
+                    workerLstart,
+                    runTmpDir,
+                    reason,
+                    now,
+                  });
+                }
+              }
+            } else {
+              const upd = this.db
+                .prepare(`
+                  UPDATE task_runs
+                  SET status = 'CANCELLED', stage = 'cancelled', error_message = 'Cancelled', updated_at = ?, finished_at = ?
+                  WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
+                `)
+                .run(now, now, freshRun.run_id, freshRun.attempt_id);
+              committedThisRun = upd.changes === 1;
+              if (committedThisRun && cancelChanges) {
+                this.db
+                  .prepare('UPDATE tasks SET workspace_changes_json = ?, updated_at = ? WHERE task_id = ?')
+                  .run(JSON.stringify(cancelChanges), now, targetTask.task_id);
+              }
+            }
+            this.db
+              .prepare("UPDATE group_orchestration_state SET phase = 'cancelled', updated_at = ? WHERE task_id = ? AND phase = 'running'")
+              .run(now, targetTask.task_id);
+            parentStatus = this.#recomputeParentTaskStatusInTx(targetTask.task_id, now);
+            this.db.exec('COMMIT;');
+          } catch (err) {
+            try { this.db.exec('ROLLBACK;'); } catch {}
+            throw err;
+          }
+
+          // Release locks & runTmpDir strictly AFTER terminal DB commit (and NEVER on unverifiedAlive)!
+          if (committedThisRun && !fenceRes.unverifiedAlive && active && active.attemptId === freshRun.attempt_id) {
             this.#releaseRunLocks({
-              runId: r.run_id,
+              runId: freshRun.run_id,
               lockKey: active.lockKey,
               turnKey: active.turnKey,
               workspaceWriteLockKey: active.workspaceWriteLockKey,
               runTmpDir: active.runTmpDir,
               preserveRunTmpDir: false,
             });
+          } else if (committedThisRun && fenceRes.unverifiedAlive && active && active.attemptId === freshRun.attempt_id) {
+            this.#releaseRunLocks({
+              runId: freshRun.run_id,
+              lockKey: null,
+              turnKey: active.turnKey,
+              workspaceWriteLockKey: null,
+              runTmpDir: active.runTmpDir,
+              preserveRunTmpDir: true,
+            });
           }
-        }
+        });
       }
     }
 
-    const now = Date.now();
-    let cancelBaseline = null;
-    if (targetTask.workspace_baseline_json) {
-      try { cancelBaseline = JSON.parse(targetTask.workspace_baseline_json); } catch {}
-    }
-    const cancelChanges = (targetTask.write_policy === 'workspace_write' && targetTask.cwd && unverifiedRuns.size === 0)
-      ? await this.#captureGitWorkspaceChangesAsync(targetTask.cwd, cancelBaseline)
-      : null;
-    let parentStatus = null;
+    // Ensure orchestration phase & parent status settle cleanly even if all runs finished just before cancel pass
+    const settleNow = Date.now();
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      for (const r of allFencedRuns) {
-        const unverifiedInfo = unverifiedRuns.get(r.run_id);
-        if (unverifiedInfo) {
-          this.db
-            .prepare(`
-              UPDATE task_runs
-              SET status = 'INTERRUPTED', stage = 'interrupted',
-                  error_message = ?, updated_at = ?, finished_at = ?
-              WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
-            `)
-            .run(`Fencing incomplete (${unverifiedInfo.reason}); active session invalidated.`, now, now, r.run_id, r.attempt_id);
-          this.db
-            .prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE thread_id = ? AND member_key = ? AND status = 'ACTIVE'")
-            .run(now, targetTask.thread_id, this.#memberKeyForRun(r));
-          if (targetTask.write_policy === 'workspace_write' && targetTask.cwd) {
-            this.#recordWorkspaceQuarantineInTx({
-              cwd: targetTask.cwd,
-              taskId: targetTask.task_id,
-              runId: r.run_id,
-              attemptId: r.attempt_id,
-              supervisorPid: unverifiedInfo.supervisorPid,
-              supervisorLstart: unverifiedInfo.supervisorLstart,
-              workerPgid: unverifiedInfo.workerPgid,
-              workerLstart: unverifiedInfo.workerLstart,
-              runTmpDir: unverifiedInfo.runTmpDir,
-              reason: unverifiedInfo.reason,
-              now,
-            });
-          }
-        } else {
-          this.db
-            .prepare(`
-              UPDATE task_runs
-              SET status = 'CANCELLED', stage = 'cancelled', error_message = 'Cancelled', updated_at = ?, finished_at = ?
-              WHERE run_id = ? AND attempt_id = ? AND status IN ('QUEUED', 'SPAWNING', 'RUNNING')
-            `)
-            .run(now, now, r.run_id, r.attempt_id);
-        }
-      }
-      if (cancelChanges) {
-        this.db
-          .prepare('UPDATE tasks SET workspace_changes_json = ?, updated_at = ? WHERE task_id = ?')
-          .run(JSON.stringify(cancelChanges), now, targetTask.task_id);
-      }
       this.db
         .prepare("UPDATE group_orchestration_state SET phase = 'cancelled', updated_at = ? WHERE task_id = ? AND phase = 'running'")
-        .run(now, targetTask.task_id);
-      parentStatus = this.#recomputeParentTaskStatusInTx(targetTask.task_id, now);
+        .run(settleNow, targetTask.task_id);
+      parentStatus = this.#recomputeParentTaskStatusInTx(targetTask.task_id, settleNow);
       this.db.exec('COMMIT;');
     } catch (err) {
       try { this.db.exec('ROLLBACK;'); } catch {}

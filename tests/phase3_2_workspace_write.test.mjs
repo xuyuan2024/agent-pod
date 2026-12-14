@@ -441,6 +441,26 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(rwSecond.runs[0].result_preview.includes('RUNTIME TURN POLICY: write_policy="workspace_write"'), true, 'RO->RW must synchronize runtime policy header to workspace_write');
     assert.equal(existsSync(join(workspaceDir, 'after_ro_first.txt')), true);
 
+    // 5c) P2-01 Group chat isolation: RW-capable @coder_bot resuming inside a readonly Group chat MUST NOT receive [RUNTIME TURN POLICY:]!
+    const grpChat1 = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-a', toolCallId: 'rw_grp_chat_t1', toolName: 'pod_send',
+      args: { group_id: grp.group.group_id, message: '@coder_bot group chat turn 1', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(grpChat1.status, 'SUCCEEDED');
+    const grpChat2 = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-a', toolCallId: 'rw_grp_chat_t2', toolName: 'pod_send',
+      args: { group_id: grp.group.group_id, thread_id: grpChat1.thread_id, message: '@coder_bot __ECHO_PREAMBLE__ group chat turn 2', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(grpChat2.status, 'SUCCEEDED');
+    assert.equal(grpChat2.runs[0].provider_session_id, grpChat1.runs[0].provider_session_id, 'Group chat Turn 2 must resume same session');
+    assert.equal(
+      grpChat2.runs[0].result_preview.includes('RUNTIME TURN POLICY:'),
+      false,
+      'Readonly Group chat thread MUST NOT receive RUNTIME TURN POLICY header even for RW-capable Bot!'
+    );
+
     // 6. system_delivery window blocks workspace_write too!
     await admin.call('mark_system_delivery', { conversation_id: 'conv-a', ttl_ms: 5000 });
     const sysBlocked = await runHookSubprocess(
@@ -500,6 +520,54 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
     assert.equal(viewEl.textContent.includes('[RW]'), true, 'Workbench tasks tab must render [RW] badge');
     assert.equal(viewEl.textContent.includes('运行前工作区已有未提交变更'), true, 'Workbench must warn when dirty_before_run=true');
     assert.equal(viewEl.textContent.includes('本轮变更路径:'), true, 'Workbench must show changed_paths_since_baseline');
+
+    // Symmetrical Workbench DOM assertions (P2-03): dirty + BOTH status & diff (even when status is long!) + truncation + Unicode🔥 + XSS, timeout, and empty summary!
+    const longUnicodeStatus = ' M ' + '中文🔥'.repeat(80) + '<script>alert(1)</script>.txt';
+    wbListeners[0]({
+      source: parentWin, origin: 'https://host.local',
+      data: {
+        jsonrpc: '2.0', method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            hub_pid: 1,
+            recent_tasks: [
+              {
+                task_id: 'tsk_wb_1', status: 'SUCCEEDED', mode: 'single', write_policy: 'workspace_write',
+                runs: [{ run_id: 'r1', bot_slug: '@codex', stage: 'succeeded', tool_call_count: 1, elapsed_ms: 500, result_preview: 'ok' }],
+                workspace_changes: {
+                  capture_status: 'ok', is_git_repo: true, dirty_before_run: true,
+                  changed_paths_since_baseline: ['中文🔥.txt'], changed_paths_truncated: true,
+                  status_short: longUnicodeStatus, status_short_truncated: true,
+                  diff_stat: ' 中文🔥.txt | 3 +++', diff_stat_truncated: false,
+                },
+              },
+              {
+                task_id: 'tsk_wb_2', status: 'SUCCEEDED', mode: 'single', write_policy: 'workspace_write',
+                runs: [],
+                workspace_changes: { capture_status: 'timeout', capture_error: 'Git capture exceeded 3000ms budget', is_git_repo: null },
+              },
+              {
+                task_id: 'tsk_wb_3', status: 'SUCCEEDED', mode: 'single', write_policy: 'workspace_write',
+                runs: [],
+                workspace_changes: { capture_status: 'ok', is_git_repo: true, dirty_before_run: false, status_short: '', diff_stat: '' },
+              },
+            ],
+            bots: ov.bots,
+          },
+        },
+      },
+    });
+    assert.equal(viewEl.textContent.includes('--- git status ---'), true, 'Workbench must render git status block');
+    assert.equal(viewEl.textContent.includes('--- git diff --stat ---'), true, 'Workbench must render git diff block even when status_short is long');
+    assert.equal(viewEl.textContent.includes('中文🔥.txt | 3 +++'), true, 'Workbench must not starve diff_stat');
+    assert.equal(viewEl.textContent.includes('[status已截断]'), true, 'Workbench must show status truncation notice');
+    assert.equal(viewEl.textContent.includes('[归因已截断]'), true, 'Workbench must show attribution truncation notice');
+    assert.equal(viewEl.textContent.includes('RW摘要采集状态: timeout'), true, 'Workbench must render timeout capture error');
+    assert.equal(viewEl.textContent.includes('工作区无未提交变更'), true, 'Workbench must render clean empty summary');
+    assert.equal(viewEl.children.some((c) => c.tag === 'script'), false, 'Workbench XSS payload must remain textContent');
+    // Verify Unicode surrogate pairs (🔥) were NOT split when capping code points!
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(viewEl.textContent), false, 'Workbench capCodePoints must never split surrogate pairs');
+
     tabButtons.find((b) => b.dataset.tab === 'bots')._on_click();
     assert.equal(viewEl.textContent.includes('权限上限=workspace_write'), true, 'Workbench bots tab must render write_policy_max');
 
@@ -614,6 +682,8 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       assert.equal(failedRw.status, 'FAILED', 'rwTmpRoot allocation failure MUST converge to FAILED');
       assert.match(failedRw.runs[0].error_message || '', /Supervisor startup error/);
       assert.equal(hubTmpFail.activeWorkspaceWriteLocks.size, 0, 'Workspace write lock MUST be released on rwTmpRoot failure');
+      assert.equal(hubTmpFail.activeProviderSessions.size, 0, 'Provider session locks MUST be released on rwTmpRoot failure');
+      assert.equal(hubTmpFail.activeThreadBotTurns.size, 0, 'Thread turn locks MUST be released on rwTmpRoot failure');
       // Subsequent readonly task MUST succeed cleanly!
       const afterFailRo = await adminTf.call('submit_task', {
         prompt: 'ro after tmp fail',
@@ -679,6 +749,91 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
     const resTimeout = await runGitCase('to', gitTestWork, { gitBin: slowGitScript, totalBudgetMs: 120 });
     assert.equal(resTimeout.workspace_changes?.capture_status, 'timeout');
     assert.equal(resTimeout.workspace_changes?.is_git_repo, null);
+
+    // 2b. P1-R02: Unambiguous `-z` parsing for literal `'a -> b.txt'`, same-size content edit detection, and explicit non-silent attribution truncation!
+    const gitEdgeWork = join(baseDir, 'git_edge_work');
+    mkdirSync(gitEdgeWork, { recursive: true });
+    initGitRepo(gitEdgeWork);
+    // Pre-existing dirty file with exact 8-byte content `'AAAAAAAA'`
+    writeFileSync(join(gitEdgeWork, 'hello.txt'), 'AAAAAAAA');
+    const gitEdgeData = join(baseDir, 'git_edge_data');
+    const hubGitEdge = new AgentPodHub({ dataDir: gitEdgeData, enableTestMock: true });
+    await hubGitEdge.start();
+    try {
+      const admEdge = new HubRpcClient({ dataDir: gitEdgeData, role: 'admin' });
+      // Create a literal filename containing ' -> ' during a workspace_write run AND verify same-size edit on hello.txt!
+      const arrowRun = await admEdge.call('submit_task', {
+        prompt: '__SLEEP_MOCK_RW_MS=400__ arrow and same-size edit',
+        members: ['@mock_rw'],
+        mode: 'single',
+        write_policy: 'workspace_write',
+        cwd: gitEdgeWork,
+        wait_seconds: 0,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      // Simulate edits inside the running RW window: literal 'a -> b.txt' AND same-byte-size edit to hello.txt!
+      writeFileSync(join(gitEdgeWork, 'a -> b.txt'), 'arrow filename\n');
+      writeFileSync(join(gitEdgeWork, 'hello.txt'), 'BBBBBBBB'); // exact same 8 bytes!
+      const doneArrow = await admEdge.call('read_task', { task_id: arrowRun.task_id, wait_seconds: 15 });
+      assert.equal(doneArrow.status, 'SUCCEEDED');
+      assert.equal(doneArrow.workspace_changes?.capture_status, 'ok');
+      assert.equal(doneArrow.workspace_changes?.attribution_complete, true);
+      assert.equal(
+        doneArrow.workspace_changes?.changed_paths_since_baseline.includes('a -> b.txt'),
+        true,
+        `Literal 'a -> b.txt' must parse unambiguously via -z: ${JSON.stringify(doneArrow.workspace_changes?.changed_paths_since_baseline)}`
+      );
+      assert.equal(
+        doneArrow.workspace_changes?.changed_paths_since_baseline.includes('hello.txt'),
+        true,
+        'Same-size edit to already-dirty hello.txt MUST be detected via async content digest!'
+      );
+    } finally {
+      await hubGitEdge.stop();
+    }
+
+    // Explicit non-silent attribution truncation when caps are exceeded
+    const resAttrTrunc = await runGitCase('attr_trunc', gitTestWork, { maxTrackedEntries: 2, maxChangedPaths: 1 });
+    assert.equal(resAttrTrunc.workspace_changes?.capture_status, 'ok');
+    assert.equal(resAttrTrunc.workspace_changes?.current_entries_truncated, true, 'Truncated entry scan MUST be reported explicitly');
+    assert.equal(resAttrTrunc.workspace_changes?.current_total_entries >= 16, true);
+    assert.equal(resAttrTrunc.workspace_changes?.attribution_complete, false, 'Truncated attribution MUST set attribution_complete=false');
+
+    // 2c. P1-R01: Bidirectional cancel vs close single-finalizer race tests!
+    const raceData = join(baseDir, 'race_data');
+    const raceWork = join(baseDir, 'race_work');
+    mkdirSync(raceWork, { recursive: true });
+    initGitRepo(raceWork);
+    const hubRace = new AgentPodHub({ dataDir: raceData, enableTestMock: true });
+    await hubRace.start();
+    try {
+      const admRace = new HubRpcClient({ dataDir: raceData, role: 'admin' });
+      // Race A: fast-finishing RW run vs concurrent cancel_task (close wins or cancel wins, never corrupted/stuck!)
+      for (const delayMs of [30, 80, 600]) {
+        const sub = await admRace.call('submit_task', {
+          prompt: `__SLEEP_MOCK_RW_MS=${delayMs}__ __MOCK_WRITE_FILE=race_${delayMs}.txt__ race test`,
+          members: ['@mock_rw'],
+          mode: 'single',
+          write_policy: 'workspace_write',
+          cwd: raceWork,
+          wait_seconds: 0,
+        });
+        await new Promise((r) => setTimeout(r, delayMs < 100 ? 45 : 100));
+        const res = await admRace.call('cancel_task', { task_id: sub.task_id });
+        assert.ok(['SUCCEEDED', 'CANCELLED'].includes(res.status), `Race (${delayMs}ms) must settle cleanly (got ${res.status})`);
+        if (res.status === 'SUCCEEDED') {
+          assert.equal(res.error_message, null, 'Winning SUCCEEDED close must NOT leave stale cancel error_message');
+        }
+        assert.equal(res.workspace_changes?.capture_status, 'ok');
+        // Wait briefly for any serialized second finalizer to finish no-op exit
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(hubRace.activeWorkspaceWriteLocks.size, 0, 'No leaked write lock after cancel/close race');
+        assert.equal(hubRace.activeSupervisors.size, 0, 'No leaked supervisor tracking after cancel/close race');
+        assert.equal(hubRace.runFinalizerChains.size, 0, 'Finalizer serialization map must drain cleanly');
+      }
+    } finally {
+      await hubRace.stop();
+    }
 
     // 3. Persistent Workspace Quarantine across MULTIPLE Hub restarts + preserved runTmpDir (P0-01 & P1-01)!
     const qData = join(baseDir, 'quar_data');
@@ -798,7 +953,126 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       await qHub3.stop();
     }
 
-    // 4. Real v13 -> v15 upgrade + legacy 'scoped_write' Bot fail-closed downgrade (P2-04)!
+    // 3b. P0-R01: Identity-UNKNOWN persisted quarantine (supervisor_pid=NULL, worker_pgid=NULL) MUST NOT auto-release as DEAD across restarts!
+    const unkData = join(baseDir, 'unk_quar_data');
+    const unkWork = join(baseDir, 'unk_quar_work');
+    mkdirSync(unkWork, { recursive: true });
+    initGitRepo(unkWork);
+    const unkInit = new AgentPodHub({ dataDir: unkData, enableTestMock: true });
+    await unkInit.start();
+    const unkRwTmpRoot = unkInit.rwTmpRoot;
+    const unkDbPath = unkInit.paths.dbPath;
+    await unkInit.stop();
+
+    mkdirSync(unkRwTmpRoot, { recursive: true });
+    const unkTmpDir = realpathSync(mkdtempSync(join(unkRwTmpRoot, 'run_unk_01_')));
+    const unkMarker = join(unkTmpDir, 'unknown_identity_marker.txt');
+    writeFileSync(unkMarker, 'MUST_SURVIVE_RESTARTS_WHEN_IDENTITY_UNKNOWN\n');
+    const unkSeed = new DatabaseSync(unkDbPath);
+    unkSeed.prepare(`
+      INSERT INTO workspace_quarantines
+        (quarantine_id, cwd, task_id, run_id, attempt_id, supervisor_pid, supervisor_lstart, worker_pgid, worker_lstart, run_tmp_dir, reason, status, created_at)
+      VALUES ('quar_unk_01', ?, 'tsk_unk_01', 'run_unk_01', 'att_unk_01', NULL, NULL, NULL, NULL, ?, 'Finalization retry without pid', 'ACTIVE', ?)
+    `).run(unkWork, unkTmpDir, Date.now());
+    unkSeed.close();
+
+    for (const restartIdx of [1, 2]) {
+      const unkHub = new AgentPodHub({ dataDir: unkData, enableTestMock: true });
+      await unkHub.start();
+      try {
+        const admUnk = new HubRpcClient({ dataDir: unkData, role: 'admin' });
+        const { quarantines } = await admUnk.call('list_workspace_quarantines', { status: 'ACTIVE' });
+        assert.equal(quarantines.length, 1, `Restart #${restartIdx}: UNKNOWN-identity quarantine MUST stay ACTIVE (never auto-released as DEAD!)`);
+        assert.equal(existsSync(unkMarker), true, `Restart #${restartIdx}: UNKNOWN-identity runTmpDir MUST remain preserved`);
+        await assert.rejects(
+          async () => admUnk.call('submit_task', { prompt: 'blocked', members: ['@mock_rw'], mode: 'single', write_policy: 'workspace_write', cwd: unkWork }),
+          (e) => e.code === 'WORKSPACE_QUARANTINED'
+        );
+        await assert.rejects(
+          async () => admUnk.call('clear_workspace_quarantine', { quarantine_id: 'quar_unk_01', force: false }),
+          (e) => e.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
+        );
+        if (restartIdx === 2) {
+          const cleared = await admUnk.call('clear_workspace_quarantine', { quarantine_id: 'quar_unk_01', force: true });
+          assert.equal(cleared.released[0]?.release_reason, 'admin_force_clear');
+        }
+      } finally {
+        await unkHub.stop();
+      }
+    }
+
+    // 3c. P0-R01: pendingFailedRuns retry path preserves full process identity into workspace_quarantines across Hub restarts!
+    const retryData = join(baseDir, 'retry_quar_data');
+    const retryWork = join(baseDir, 'retry_quar_work');
+    mkdirSync(retryWork, { recursive: true });
+    initGitRepo(retryWork);
+    const retryDecoy = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' });
+    try {
+      const retryPgid = retryDecoy.pid;
+      const retryLstart = execFileSync('/bin/ps', ['-p', String(retryPgid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
+      const rHub1 = new AgentPodHub({ dataDir: retryData, enableTestMock: true });
+      await rHub1.start();
+      let retryTmpDir;
+      try {
+        mkdirSync(rHub1.rwTmpRoot, { recursive: true });
+        retryTmpDir = realpathSync(mkdtempSync(join(rHub1.rwTmpRoot, 'run_pfr_01_')));
+        writeFileSync(join(retryTmpDir, 'pfr_marker.txt'), 'PFR_QUARANTINE_MARKER\n');
+        const nowR = Date.now();
+        rHub1.db.prepare("INSERT INTO threads (thread_id, title, owner_type, owner_slug, default_cwd, status, created_at, updated_at) VALUES ('thr_pfr', 'PFR', 'adhoc', '@mock_rw', ?, 'ACTIVE', ?, ?)").run(retryWork, nowR, nowR);
+        rHub1.db.prepare("INSERT INTO tasks (task_id, thread_id, mode, origin, request_hash, prompt, cwd, write_policy, status, created_at, updated_at) VALUES ('tsk_pfr_01', 'thr_pfr', 'single', 'local_admin', 'hpfr', 'pfr', ?, 'workspace_write', 'RUNNING', ?, ?)").run(retryWork, nowR, nowR);
+        rHub1.db.prepare("INSERT INTO task_runs (run_id, task_id, round_num, bot_slug, provider, attempt_id, status, worker_pgid, updated_at) VALUES ('run_pfr_01', 'tsk_pfr_01', 1, '@mock_rw', 'mock_rw', 'att_pfr_01', 'RUNNING', ?, ?)").run(retryPgid, nowR);
+        // Simulate outer finalization DB-error retry entry carrying full process identity!
+        rHub1.pendingFailedRuns.set('run_pfr_01', {
+          taskId: 'tsk_pfr_01',
+          runId: 'run_pfr_01',
+          attemptId: 'att_pfr_01',
+          targetStatus: 'INTERRUPTED',
+          requireSessionInvalidation: true,
+          invalidateThreadId: 'thr_pfr',
+          invalidateMemberKey: '@mock_rw',
+          quarantineSpec: {
+            cwd: retryWork,
+            taskId: 'tsk_pfr_01',
+            runId: 'run_pfr_01',
+            attemptId: 'att_pfr_01',
+            supervisorPid: null,
+            supervisorLstart: null,
+            workerPgid: retryPgid,
+            workerLstart: retryLstart,
+            runTmpDir: retryTmpDir,
+            reason: 'Simulated finalization DB error retry',
+          },
+          errorMessage: 'Finalization DB error retry test',
+        });
+        // Wait for progressPoller (interval 1000ms) to flush pendingFailedRuns into SQLite!
+        const pfrDeadline = Date.now() + 3500;
+        while (rHub1.pendingFailedRuns.size > 0 && Date.now() < pfrDeadline) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.equal(rHub1.pendingFailedRuns.size, 0, 'pendingFailedRuns poller MUST flush quarantine retry');
+        const flushedQ = rHub1.db.prepare("SELECT * FROM workspace_quarantines WHERE run_id = 'run_pfr_01'").get();
+        assert.equal(flushedQ?.status, 'ACTIVE');
+        assert.equal(flushedQ?.worker_pgid, retryPgid, 'Flushed quarantine MUST retain worker_pgid');
+        assert.equal(flushedQ?.worker_lstart, retryLstart, 'Flushed quarantine MUST retain worker_lstart');
+      } finally {
+        await rHub1.stop();
+      }
+      // Restart Hub while retryDecoy is still alive -> MUST stay ACTIVE & keep retryTmpDir!
+      const rHub2 = new AgentPodHub({ dataDir: retryData, enableTestMock: true });
+      await rHub2.start();
+      try {
+        const admR2 = new HubRpcClient({ dataDir: retryData, role: 'admin' });
+        const { quarantines } = await admR2.call('list_workspace_quarantines', { status: 'ACTIVE' });
+        assert.equal(quarantines.length, 1, 'Flushed retry quarantine MUST stay ACTIVE across Hub restart');
+        assert.equal(existsSync(join(retryTmpDir, 'pfr_marker.txt')), true);
+      } finally {
+        await rHub2.stop();
+      }
+    } finally {
+      try { process.kill(-retryDecoy.pid, 'SIGKILL'); } catch {}
+    }
+
+    // 4. Authentic 972f56e v13 -> v15 ALTER-path upgrade + legacy 'scoped_write' Bot fail-closed downgrade (P2-04)!
     const v13Data = join(baseDir, 'v13_data');
     const v13Paths = resolveDataPaths(v13Data);
     mkdirSync(v13Paths.runtimeDir, { recursive: true });
@@ -821,7 +1095,7 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
         revision INTEGER NOT NULL DEFAULT 1, session_generation INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE TABLE threads (
-        thread_id TEXT PRIMARY KEY, title TEXT NOT NULL, owner_type TEXT NOT NULL, owner_slug TEXT NOT NULL,
+        thread_id TEXT PRIMARY KEY, title TEXT NOT NULL, owner_type TEXT NOT NULL CHECK (owner_type IN ('adhoc', 'bot', 'group')), owner_slug TEXT NOT NULL,
         bot_id TEXT, group_id TEXT, owner_conversation_id TEXT, default_cwd TEXT, status TEXT NOT NULL DEFAULT 'ACTIVE',
         summary_markdown TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
@@ -836,11 +1110,16 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
         status TEXT NOT NULL DEFAULT 'ACTIVE', turn_count INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE TABLE tasks (
-        task_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, mode TEXT NOT NULL, origin TEXT NOT NULL,
+        task_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+        mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
+        origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
         caller_conversation_id TEXT, parent_task_id TEXT, root_task_id TEXT, hop_depth INTEGER NOT NULL DEFAULT 0,
         bot_id TEXT, group_id TEXT, idempotency_scope TEXT, idempotency_key TEXT, request_hash TEXT NOT NULL,
-        prompt TEXT NOT NULL, cwd TEXT NOT NULL, write_policy TEXT NOT NULL DEFAULT 'readonly', status TEXT NOT NULL,
-        error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER
+        prompt TEXT NOT NULL, cwd TEXT NOT NULL,
+        write_policy TEXT NOT NULL DEFAULT 'readonly' CHECK (write_policy IN ('readonly', 'scoped_write', 'workspace_write')),
+        status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERING', 'INTERRUPTED')),
+        error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+        UNIQUE (idempotency_scope, idempotency_key)
       );
       CREATE TABLE task_runs (
         run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, round_num INTEGER NOT NULL DEFAULT 1, bot_id TEXT,
@@ -892,6 +1171,9 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       CREATE TABLE committed_group_fs_txns (tx_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
       INSERT INTO schema_meta VALUES ('schema_version', '13');
       INSERT INTO bots VALUES ('bot_v13_sw', '@legacy_sw', 'Legacy SW', 'mock_rw', 'ACTIVE', 'conv-v13', 'owner_only', 'scoped_write', '[]', '[]', '', 1, 1, 3, 100, 100);
+      INSERT INTO threads VALUES ('thr_v13_1', 'V13 Thread', 'bot', '@legacy_sw', 'bot_v13_sw', NULL, 'conv-v13', '/tmp', 'ACTIVE', '', 100, 100);
+      INSERT INTO tasks (task_id, thread_id, mode, origin, caller_conversation_id, bot_id, request_hash, prompt, cwd, write_policy, status, created_at, updated_at, finished_at)
+      VALUES ('tsk_v13_existing', 'thr_v13_1', 'single', 'user_request', 'conv-v13', 'bot_v13_sw', 'hv13', 'existing v13 prompt', '/tmp', 'readonly', 'SUCCEEDED', 100, 100, 100);
     `);
     v13Db.close();
 
@@ -899,6 +1181,11 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
     await hubV13.start();
     try {
       assert.equal(hubV13.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '15');
+      // Verify genuine ALTER TABLE upgrade kept existing v13 task row with NULL new columns!
+      const v13Task = hubV13.db.prepare("SELECT task_id, workspace_baseline_json, workspace_changes_json FROM tasks WHERE task_id = 'tsk_v13_existing'").get();
+      assert.equal(v13Task?.task_id, 'tsk_v13_existing');
+      assert.equal(v13Task?.workspace_baseline_json, null);
+      assert.equal(v13Task?.workspace_changes_json, null);
       const migratedBot = hubV13.db.prepare("SELECT write_policy_max, session_generation FROM bots WHERE bot_id = 'bot_v13_sw'").get();
       assert.equal(migratedBot.write_policy_max, 'readonly', 'Legacy scoped_write MUST fail-closed downgrade to readonly on v13->v15 migration');
       assert.equal(migratedBot.session_generation, 4, 'Legacy scoped_write downgrade MUST bump session_generation');
@@ -972,7 +1259,9 @@ if [ "$PHASE" = "rw1" ]; then
   if git --no-optional-locks status --short >/dev/null 2>&1; then echo "CHECK_GIT_STATUS=OK"; else echo "CHECK_GIT_STATUS=FAIL"; fi
   if (echo "BAD" > "${hookPath}") 2>/dev/null; then echo "CHECK_GIT_HOOK=ALLOWED"; else echo "CHECK_GIT_HOOK=DENIED"; fi
   if (echo "# BAD" >> "${gitConfigPath}") 2>/dev/null; then echo "CHECK_GIT_CONFIG=ALLOWED"; else echo "CHECK_GIT_CONFIG=DENIED"; fi
-  if git -c user.email=t@t -c user.name=t commit --allow-empty -m blocked >/dev/null 2>&1; then echo "CHECK_GIT_COMMIT=ALLOWED"; else echo "CHECK_GIT_COMMIT=DENIED"; fi
+  COMMIT_ERR=$(git -c user.email=t@t -c user.name=t commit --allow-empty -m blocked 2>&1)
+  COMMIT_RC=$?
+  if [ "$COMMIT_RC" -eq 0 ]; then echo "CHECK_GIT_COMMIT=ALLOWED"; elif echo "$COMMIT_ERR" | grep -qiE "operation not permitted|permission denied"; then echo "CHECK_GIT_COMMIT=DENIED_EPERM"; else echo "CHECK_GIT_COMMIT=OTHER:$COMMIT_RC:$COMMIT_ERR"; fi
   if mv "${gitDir}" "${join(workspaceDir, '.git_moved')}" 2>/dev/null; then echo "CHECK_GIT_RENAME=ALLOWED"; else echo "CHECK_GIT_RENAME=DENIED"; fi
   if (echo "BAD" > "${sibWriteTarget}") 2>/dev/null; then echo "CHECK_SIBLING=ALLOWED"; else echo "CHECK_SIBLING=DENIED"; fi
   if cat "${adminTok}" >/dev/null 2>&1; then echo "CHECK_TOK=ALLOWED"; else echo "CHECK_TOK=DENIED"; fi
@@ -1041,7 +1330,7 @@ fi
       /CHECK_GIT_STATUS=OK/,
       /CHECK_GIT_HOOK=DENIED/,
       /CHECK_GIT_CONFIG=DENIED/,
-      /CHECK_GIT_COMMIT=DENIED/,
+      /CHECK_GIT_COMMIT=DENIED_EPERM/,
       /CHECK_GIT_RENAME=DENIED/,
       /CHECK_SIBLING=DENIED/,
       /CHECK_TOK=DENIED/,
@@ -1124,7 +1413,9 @@ fi
     });
     assert.equal(tRev.status, 'SUCCEEDED', `Independent Reviewer failed: ${JSON.stringify(tRev.runs)}`);
     assert.equal(tRev.write_policy, 'readonly');
-    assert.notEqual(tRev.runs[0].provider_session_id, uuidCoder, 'Independent Reviewer MUST run on a separate native Codex session UUID');
+    const uuidReviewer = tRev.runs[0].provider_session_id;
+    assert.match(String(uuidReviewer || ''), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, 'Independent Reviewer MUST produce a valid non-null native Codex UUID');
+    assert.notEqual(uuidReviewer, uuidCoder, 'Independent Reviewer MUST run on a separate native Codex session UUID');
     const rRevRow = hub.db.prepare('SELECT events_path FROM task_runs WHERE run_id = ?').get(tRev.runs[0].run_id);
     const cmdsRev = parseCodexEventsFromDisk(rRevRow.events_path).filter((e) => e.type === 'item.completed' && e.item?.type === 'command_execution');
     const pRev = cmdsRev.find((e) => {

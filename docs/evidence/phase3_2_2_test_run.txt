@@ -1,0 +1,27 @@
+> agent-pod@0.1.0 test
+> node --no-warnings --test tests/*.test.mjs
+
+✔ T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Turn 1 AND Resume (Hub secrets, receipt.key, private Bot MEMORY.md, separate Home file, Unix IPC, outbound TCP, workspace write denial) (47924.824042ms)
+✔ T02 & T03 (Phase 1.2): Non-echo computed-math verification of plain send-message on IDLE, RUNNING, and ARCHIVED conversations (32110.685125ms)
+✔ T09-1: 8 simultaneous OS cold-start Hub processes obey kernel fcntl lock + SIGKILL instant takeover (296.723584ms)
+✔ T09-2 & T04 (P0-01 & P1-01 Phase 1.2.1): Role separation, read+write hook tickets, trusted workspace root enforcement, cross-conversation & NULL-owner denial, and read-only ui_read_token (2447.535792ms)
+✔ T09-3 & T11 (P1-02..P1-07 Phase 1.2.1): Idempotency, PARTIAL, early-finish session bind, 512 KiB & 8 MiB cumulative overflow, worker_gate abort barrier, unverified PGID fencing safety, forged SIGKILL recovery, and JSON-RPC wire cap (6620.13975ms)
+✔ T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 corrective migration covering all 4 ownership combinations (pure A, A+NULL, A+B, all NULL) (1502.147875ms)
+✔ P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config generation coordination (F-02), durable FS crash rollback & roll-forward (F-03), alias duplicates, dangling symlink, and personal_global read/write isolation (5903.244541ms)
+✔ P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMORY.md guards, fenced code block preservation in BOTH User Notes and Learned Facts (F-04), append conflict + forget + undo regressions (F-07), and trusted-source digest gate (2070.761917ms)
+✔ P2-3 & P2-4 (Phase 2.1.1): Full-exit + failure-path canary proof (F-06), ancestor lineage + concurrent immediate RUNNING audit (F-07), persisted system_delivery, pinned items CRUD, and executable Workbench UI async switch test (F-07) (4934.618916ms)
+✔ P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot ceiling & owner gate, single-target & Group denial, overlapping exclusive write lock, cancel diff capture, fixed-session RW<->RO<->RW switching, and RW UI badge) (5311.249916ms)
+✔ P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across multiple restarts, rwTmpRoot failure convergence, Git capture error semantics (not_git/error/overflow/timeout/truncated), and v13->v15 + scoped_write downgrade migration (5004.561917ms)
+✔ P3.2-2 (Live Codex 0.177.4 Seatbelt E2E): Real workspace_write -> default readonly resume -> workspace_write resume on ONE fixed native Codex Session UUID with .git, ~, dataRoot, sibling, IPC & TCP kernel-denied (94372.897416ms)
+✔ P3-1: Persistent Group CRUD, bot_id rename survival, protected Group MEMORY.md, visibility isolation, and durable Group FS txn crash/quarantine recovery (2970.3235ms)
+✔ P3-2: Structured Group modes (independent isolation & privacy boundary, lead 2-stage synthesis, debate multi-round cross-critique, cancellation, and restart interruption) (3467.904375ms)
+✔ P3-3: Continuous Group Chat (pod_send), 4-tier routing, multi-Thread isolation, stateful cross-member digest, Bot-to-Bot @mention auto-relay circuit breaker, system_delivery block, and Workbench UI (4009.156292ms)
+✔ P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cancel race, restart order, required-stage gate, stale committed FS journal, atomic staging/retire, concurrent T1-T4 cursor, Bot thread reply, mention policy, group.json sync, CommonMark backticks) (16322.581584ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 104755.553291

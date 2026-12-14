@@ -168,6 +168,10 @@ export function renderWorkbenchHtml() {
             c.appendChild(hdr);
             if (t.workspace_changes) {
               const wc = t.workspace_changes;
+              const capCodePoints = (s, maxCp) => {
+                const chars = Array.from(String(s || ''));
+                return chars.length > maxCp ? (chars.slice(0, maxCp).join('') + ' [UI已截断]') : String(s || '');
+              };
               const ch = document.createElement('div');
               ch.className = 'mono';
               ch.style.marginTop = '4px';
@@ -183,19 +187,18 @@ export function renderWorkbenchHtml() {
                 lines.push('运行前基线: 干净');
               }
               if (Array.isArray(wc.changed_paths_since_baseline) && wc.changed_paths_since_baseline.length > 0) {
-                lines.push('本轮变更路径: ' + wc.changed_paths_since_baseline.join(', '));
+                lines.push('本轮变更路径: ' + capCodePoints(wc.changed_paths_since_baseline.join(', '), 180) + (wc.changed_paths_truncated ? ' [归因已截断]' : ''));
               }
               if (wc.status_short) {
-                lines.push('status: ' + wc.status_short + (wc.status_short_truncated ? ' [已截断]' : ''));
+                lines.push('--- git status ---\\n' + capCodePoints(wc.status_short, 220) + (wc.status_short_truncated ? ' [status已截断]' : ''));
               }
               if (wc.diff_stat) {
-                lines.push('diff: ' + wc.diff_stat + (wc.diff_stat_truncated ? ' [已截断]' : ''));
+                lines.push('--- git diff --stat ---\\n' + capCodePoints(wc.diff_stat, 220) + (wc.diff_stat_truncated ? ' [diff已截断]' : ''));
               }
-              if (lines.length === 0) {
-                lines.push('RW变更: (无未提交变更)');
+              if (lines.length === 0 || (!wc.status_short && !wc.diff_stat && wc.capture_status === 'ok')) {
+                lines.push('RW变更: (工作区无未提交变更)');
               }
-              const joined = lines.join('\\n');
-              ch.textContent = joined.length > 420 ? (joined.slice(0, 420) + '... [UI摘要已截断]') : joined;
+              ch.textContent = lines.join('\\n');
               c.appendChild(ch);
             }
 
