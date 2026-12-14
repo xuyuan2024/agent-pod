@@ -1209,7 +1209,7 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     // -> retry WHILE RUNNING AND AFTER SUCCEEDED MUST BOTH deduplicate to the original 3-run task!
     const activeIdem1 = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_act_idem_1', toolName: 'pod_send',
-      args: { group_id: groupId, message: '__SLEEP_MOCK_MS=450__ broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 0 },
+      args: { group_id: groupId, message: '__SLEEP_MOCK_MS=900__ __SLEEP_MOCK2_MS=900__ broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 0 },
       workspacePaths: [workspaceDir],
     }));
     assert.equal(activeIdem1.status, 'RUNNING');
@@ -1236,10 +1236,11 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     // Retry WHILE activeIdem1 is STILL RUNNING (and target set grew 3 -> 4)!
     const activeIdemRetryInFlight = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_act_idem_retry_run', toolName: 'pod_send',
-      args: { group_id: groupId, message: '__SLEEP_MOCK_MS=450__ broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 0 },
+      args: { group_id: groupId, message: '__SLEEP_MOCK_MS=900__ __SLEEP_MOCK2_MS=900__ broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 0 },
       workspacePaths: [workspaceDir],
     }));
     assert.equal(activeIdemRetryInFlight.deduplicated, true, 'P2-03: IN-FLIGHT RUNNING broadcast MUST deduplicate after target set grows 3 -> 4 & max_auto_turns changes');
+    assert.equal(activeIdemRetryInFlight.status, 'RUNNING', 'P2-03: in-flight deduplicated retry MUST still be RUNNING');
     assert.equal(activeIdemRetryInFlight.task_id, activeIdem1.task_id);
     assert.equal(activeIdemRetryInFlight.runs.length, 3);
     assert.equal(activeIdemRetryInFlight.routing_applied, 'broadcast');
@@ -1283,7 +1284,7 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
 
     const activeIdemRetry = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_act_idem_retry', toolName: 'pod_send',
-      args: { group_id: groupId, message: '__SLEEP_MOCK_MS=450__ broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 15 },
+      args: { group_id: groupId, message: '__SLEEP_MOCK_MS=900__ __SLEEP_MOCK2_MS=900__ broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 15 },
       workspacePaths: [workspaceDir],
     }));
     assert.equal(activeIdemRetry.deduplicated, true, 'P2-03: completed broadcast MUST deduplicate after target set grows 3 -> 4 & max_auto_turns changes');
@@ -1865,6 +1866,55 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
       VALUES ('tsk_p102_b', ?, 'lead', 1, 2, 0, 0, 16, 2, 'running', '{"stage":"specialists"}', ?)
     `).run(groupId, nowP102);
 
+    // P1-06-R-A (v12 -> v13 residual successful conversation Run recovery without `run_membership_id` in state_json):
+    // Missing expected membership_id MUST fail closed -> session binds as INVALIDATED (NEVER ACTIVE!) & cursor NEVER written!
+    const v12ResidThr = await mcp.call('create_thread', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_v12_resid_thr', toolName: 'pod_thread',
+      args: { action: 'create', group_id: groupId, title: 'V12 Residual Recovery Thread', default_cwd: workspaceDir },
+      workspacePaths: [workspaceDir],
+    }));
+    const v12ResidRunDir = join(hub.paths.runsDir, 'run_v12_resid_1');
+    mkdirSync(v12ResidRunDir, { recursive: true, mode: 0o700 });
+    const v12ResidEventsPath = join(v12ResidRunDir, 'att_v12_r1.events.jsonl');
+    const v12ResidReceiptPath = join(v12ResidRunDir, 'att_v12_r1.receipt.json');
+    const v12ResidSid = 'bbbb1111-2222-4333-8444-555566669999';
+    const v12ResidEventsBody =
+      JSON.stringify({ ts: nowP102, raw: JSON.stringify({ type: 'thread.started', thread_id: v12ResidSid }) }) + '\n' +
+      JSON.stringify({ ts: nowP102 + 1, raw: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'v12 legacy residual reply' } }) }) + '\n' +
+      JSON.stringify({ ts: nowP102 + 2, raw: JSON.stringify({ type: 'turn.completed' }) }) + '\n';
+    writeFileSync(v12ResidEventsPath, v12ResidEventsBody, { mode: 0o600 });
+    const v12ResidSignedReceipt = signSupervisorReceipt(hub.receiptKey, {
+      task_id: 'tsk_v12_resid_1',
+      run_id: 'run_v12_resid_1',
+      attempt_id: 'att_v12_r1',
+      supervisor_pid: 999998,
+      worker_pgid: 999998,
+      exit_code: 0,
+      signal: null,
+      timed_out: false,
+      events_sha256: sha256Hex(v12ResidEventsBody),
+      events_bytes: Buffer.byteLength(v12ResidEventsBody, 'utf8'),
+      events_overflow: false,
+      events_write_error: null,
+      finished_at: nowP102 + 5,
+    });
+    writeFileSync(v12ResidReceiptPath, JSON.stringify(v12ResidSignedReceipt) + '\n', { mode: 0o600 });
+    const b2GenNow = hub.db.prepare('SELECT session_generation FROM bots WHERE bot_id = ?').get(b2.bot.bot_id).session_generation;
+    const grpRulesGenNow = hub.db.prepare('SELECT rules_generation FROM groups WHERE group_id = ?').get(groupId).rules_generation;
+    hub.db.prepare(`
+      INSERT INTO tasks (task_id, thread_id, mode, origin, caller_conversation_id, group_id, request_hash, prompt, cwd, status, created_at, updated_at)
+      VALUES ('tsk_v12_resid_1', ?, 'conversation', 'user_request', 'conv-alpha', ?, 'hv12r1', 'v12 residual chat', ?, 'RUNNING', ?, ?)
+    `).run(v12ResidThr.thread_id, groupId, workspaceDir, nowP102, nowP102);
+    hub.db.prepare(`
+      INSERT INTO task_runs (run_id, task_id, round_num, bot_id, bot_session_generation, delivered_msg_rowid, bot_slug, provider, attempt_id, is_ephemeral, status, stage, events_path, receipt_path, updated_at)
+      VALUES ('run_v12_resid_1', 'tsk_v12_resid_1', 1, ?, ?, 42, '@fast_spec', 'mock', 'att_v12_r1', 0, 'RUNNING', 'running', ?, ?, ?)
+    `).run(b2.bot.bot_id, b2GenNow, v12ResidEventsPath, v12ResidReceiptPath, nowP102);
+    // Legacy v12 state_json: has group_rules_generation & legacy run_member_added_at, MISSING v13 run_membership_id!
+    hub.db.prepare(`
+      INSERT INTO group_orchestration_state (task_id, group_id, orchestration_kind, current_round, max_rounds, max_auto_turns, auto_turns_used, total_runs_budget, runs_launched, phase, state_json, updated_at)
+      VALUES ('tsk_v12_resid_1', ?, 'conversation', 1, 2, 1, 0, 16, 1, 'running', ?, ?)
+    `).run(groupId, JSON.stringify({ group_rules_generation: grpRulesGenNow, run_member_added_at: { run_v12_resid_1: nowP102 } }), nowP102);
+
     // P1-04 & P1-05: Stale committed FS journal MUST NOT overwrite newer rev + `.staging_*`/`.retired_*` auto-cleaned!
     const currentDbRev = hub.db.prepare('SELECT revision FROM groups WHERE group_id = ?').get(groupId).revision;
     const currentRulesBytes = readFileSync(join(dataDir, 'groups', 'hardening', 'RULES.md'), 'utf8');
@@ -1911,6 +1961,17 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     assert.equal(hub.db.prepare("SELECT status FROM task_runs WHERE run_id = 'run_p102_a2'").get().status, 'SUCCEEDED', 'P1-02A: Residual R1 run with valid HMAC receipt MUST recover to SUCCEEDED');
     assert.equal(hub.db.prepare("SELECT status FROM tasks WHERE task_id = 'tsk_p102_a'").get().status, 'INTERRUPTED', 'P1-02A: Debate with R1 valid receipt recovered & R2 unlaunched MUST be INTERRUPTED, NEVER SUCCEEDED!');
     assert.equal(hub.db.prepare("SELECT status FROM tasks WHERE task_id = 'tsk_p102_b'").get().status, 'INTERRUPTED', 'P1-02B: Lead with 1 specialist done & 1 interrupted MUST be INTERRUPTED, NEVER PARTIAL!');
+    assert.equal(hub.db.prepare("SELECT status FROM task_runs WHERE run_id = 'run_v12_resid_1'").get().status, 'SUCCEEDED', 'P1-06-R-A: v12 residual run with valid receipt recovers to SUCCEEDED');
+    assert.equal(
+      hub.db.prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?').get(v12ResidSid).status,
+      'INVALIDATED',
+      'P1-06-R-A: v12->v13 residual run missing run_membership_id MUST fail closed to INVALIDATED (NEVER ACTIVE!)'
+    );
+    assert.equal(
+      hub.db.prepare('SELECT * FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?').get(v12ResidThr.thread_id, b2.bot.bot_id),
+      undefined,
+      'P1-06-R-A: v12->v13 residual run missing run_membership_id MUST NEVER write thread_member_cursors!'
+    );
     assert.equal(readFileSync(join(dataDir, 'groups', 'hardening', 'RULES.md'), 'utf8'), currentRulesBytes, 'P1-04: Stale committed journal MUST NEVER overwrite newer RULES.md!');
     assert.equal(existsSync(staleDir), false, 'Stale committed journal must be retired cleanly');
     assert.equal(existsSync(stagingCrashDir), false, 'P1-05: Unpublished .staging_* dir must be cleaned on boot');

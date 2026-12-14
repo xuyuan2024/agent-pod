@@ -996,7 +996,7 @@ export class AgentPodHub {
               grpNow.status !== 'ACTIVE' ||
               !stillMember ||
               (expectedRulesGen !== null && Number(grpNow.rules_generation) !== Number(expectedRulesGen)) ||
-              (runMetaRow.bot_id && expectedMembershipId !== null && String(stillMember.membership_id || '') !== String(expectedMembershipId))
+              (runMetaRow.bot_id && (!expectedMembershipId || !stillMember.membership_id || String(stillMember.membership_id) !== String(expectedMembershipId)))
             ) {
               targetSessionStatus = 'INVALIDATED';
             }

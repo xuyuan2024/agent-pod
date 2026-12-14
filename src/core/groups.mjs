@@ -986,7 +986,7 @@ export class GroupManager {
         );
 
       for (const m of resolvedMembers) {
-        const membershipId = `mem_1_${randomUUID().slice(0, 12)}`;
+        const membershipId = `mem_1_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
         this.db
           .prepare(`
             INSERT INTO group_members (group_id, bot_id, membership_id, role, response_policy, sort_order, added_at)
@@ -1359,7 +1359,7 @@ export class GroupManager {
       if (role === 'lead') {
         this.db.prepare("UPDATE group_members SET role = 'member' WHERE group_id = ?").run(row.group_id);
       }
-      const membershipId = `mem_${nextRev}_${randomUUID().slice(0, 12)}`;
+      const membershipId = `mem_${nextRev}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
       this.db
         .prepare('INSERT INTO group_members (group_id, bot_id, membership_id, role, response_policy, sort_order, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(row.group_id, botRow.bot_id, membershipId, role, responsePolicy, maxSort + 1, now);
