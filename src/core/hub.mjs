@@ -979,23 +979,29 @@ export class AgentPodHub {
           if (targetSessionStatus === 'ACTIVE' && runMetaRow.group_id) {
             const grpNow = this.db.prepare('SELECT status, rules_generation FROM groups WHERE group_id = ?').get(runMetaRow.group_id);
             const stillMember = runMetaRow.bot_id
-              ? this.db.prepare('SELECT 1 FROM group_members WHERE group_id = ? AND bot_id = ?').get(runMetaRow.group_id, runMetaRow.bot_id)
-              : true;
+              ? this.db.prepare('SELECT added_at FROM group_members WHERE group_id = ? AND bot_id = ?').get(runMetaRow.group_id, runMetaRow.bot_id)
+              : { added_at: null };
             let expectedRulesGen = null;
+            let expectedMemberAddedAt = null;
             const orchMeta = this.db.prepare('SELECT state_json FROM group_orchestration_state WHERE task_id = ?').get(taskId);
             if (orchMeta?.state_json) {
-              try { expectedRulesGen = JSON.parse(orchMeta.state_json)?.group_rules_generation ?? null; } catch {}
+              try {
+                const parsedOrchMeta = JSON.parse(orchMeta.state_json);
+                expectedRulesGen = parsedOrchMeta?.group_rules_generation ?? null;
+                expectedMemberAddedAt = parsedOrchMeta?.run_member_added_at?.[runId] ?? null;
+              } catch {}
             }
             if (
               !grpNow ||
               grpNow.status !== 'ACTIVE' ||
               !stillMember ||
-              (expectedRulesGen !== null && Number(grpNow.rules_generation) !== Number(expectedRulesGen))
+              (expectedRulesGen !== null && Number(grpNow.rules_generation) !== Number(expectedRulesGen)) ||
+              (runMetaRow.bot_id && expectedMemberAddedAt !== null && Number(stillMember.added_at) !== Number(expectedMemberAddedAt))
             ) {
               targetSessionStatus = 'INVALIDATED';
             }
           }
-          this.#bindProviderSession({
+          const bindResult = this.#bindProviderSession({
             threadId: runMetaRow.thread_id,
             botId: runMetaRow.bot_id || null,
             memberKey: this.#memberKeyForRun(runMetaRow),
@@ -1005,7 +1011,7 @@ export class AgentPodHub {
             targetStatus: targetSessionStatus,
             now,
           });
-          if (targetSessionStatus === 'ACTIVE') {
+          if (bindResult?.status === 'ACTIVE') {
             boundActiveSessionId = trustedSessionId;
           }
         }
@@ -1191,13 +1197,24 @@ export class AgentPodHub {
     }
 
     if (candidates.length === 0) {
-      return { text: '', maxDeliveredRowId: startAfterRowId, omittedCount: 0, omittedMessageIds: [] };
+      return { text: '', maxDeliveredRowId: startAfterRowId, omittedCount: 0, omittedMessageIds: [], truncatedCount: 0, truncatedMessageIds: [] };
     }
 
     const formatVerbatimEntry = (m) => {
       const replyTag = m.reply_to_message_id ? ` reply_to=${m.reply_to_message_id}` : '';
-      const capped = truncateUtf8ByBytes(String(m.content || ''), 3072).text;
-      return `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}`;
+      const rawContent = String(m.content || '');
+      const origBytes = Buffer.byteLength(rawContent, 'utf8');
+      const { text: capped, truncated } = truncateUtf8ByBytes(rawContent, 3072);
+      const shownBytes = Buffer.byteLength(capped, 'utf8');
+      const truncMarker = truncated
+        ? `\n...[TRUNCATED: message_id=${m.message_id} showed ${shownBytes}/${origBytes} bytes; inspect full message via pod_thread(action="get", thread_id="${threadId}")]`
+        : '';
+      return {
+        entry: `[${m.role}/${m.author_slug} id=${m.message_id}${replyTag}]:\n${capped}${truncMarker}`,
+        truncated,
+        origBytes,
+        shownBytes,
+      };
     };
 
     const packVerbatim = (budgetBytes, maxVerbatimRows = 25) => {
@@ -1210,20 +1227,38 @@ export class AgentPodHub {
         const idx = candidates.findIndex((m) => m.message_id === mustIncludeMessageId);
         if (idx !== -1) {
           const m = candidates[idx];
-          const entry = formatVerbatimEntry(m);
-          selected.push({ rid: Number(m.rid), messageId: m.message_id, entry });
+          const fmt = formatVerbatimEntry(m);
+          selected.push({
+            rid: Number(m.rid),
+            messageId: m.message_id,
+            role: m.role,
+            authorSlug: m.author_slug,
+            entry: fmt.entry,
+            truncated: fmt.truncated,
+            origBytes: fmt.origBytes,
+            shownBytes: fmt.shownBytes,
+          });
           seen.add(m.message_id);
-          used += Buffer.byteLength(entry, 'utf8') + 2;
+          used += Buffer.byteLength(fmt.entry, 'utf8') + 2;
         }
       }
 
       for (const m of candidates) {
         if (seen.has(m.message_id)) continue;
         if (selected.length >= maxVerbatimRows) break;
-        const entry = formatVerbatimEntry(m);
-        const entryBytes = Buffer.byteLength(entry, 'utf8') + 2;
+        const fmt = formatVerbatimEntry(m);
+        const entryBytes = Buffer.byteLength(fmt.entry, 'utf8') + 2;
         if (selected.length > 0 && used + entryBytes > budgetBytes) break;
-        selected.push({ rid: Number(m.rid), messageId: m.message_id, entry });
+        selected.push({
+          rid: Number(m.rid),
+          messageId: m.message_id,
+          role: m.role,
+          authorSlug: m.author_slug,
+          entry: fmt.entry,
+          truncated: fmt.truncated,
+          origBytes: fmt.origBytes,
+          shownBytes: fmt.shownBytes,
+        });
         seen.add(m.message_id);
         used += entryBytes;
       }
@@ -1296,15 +1331,31 @@ export class AgentPodHub {
 
     // Sort selected verbatim messages chronologically (oldest -> newest) for natural reading order
     packed.selected.sort((a, b) => a.rid - b.rid);
+
+    // P1-06-R-B: Explicit traceable notice for ANY selected message whose body exceeded the 3072-byte per-message cap!
+    const truncatedItems = packed.selected.filter((item) => item.truncated);
+    let truncatedNoticeBlock = '';
+    if (truncatedItems.length > 0) {
+      const noticeHeader = `[TRUNCATED UNREAD MESSAGES NOTICE: truncated_count=${truncatedItems.length}; per-message 3072-byte cap applied — inspect full text via pod_thread(action="get", thread_id="${threadId}")]`;
+      const noticeLines = [noticeHeader];
+      for (const item of truncatedItems) {
+        noticeLines.push(`- [${item.role}/${item.authorSlug} id=${item.messageId}]: showed ${item.shownBytes}/${item.origBytes} bytes`);
+      }
+      truncatedNoticeBlock = noticeLines.join('\n');
+    }
+
     const maxDeliveredRowId = packed.selected.reduce((mx, item) => Math.max(mx, item.rid), startAfterRowId);
     const parts = [packed.header];
     if (omittedSummaryBlock) parts.push(omittedSummaryBlock);
+    if (truncatedNoticeBlock) parts.push(truncatedNoticeBlock);
     parts.push(...packed.selected.map((item) => item.entry));
     return {
       text: parts.join('\n\n'),
       maxDeliveredRowId,
       omittedCount: totalOmitted,
       omittedMessageIds: omittedCandidates.map((m) => m.message_id),
+      truncatedCount: truncatedItems.length,
+      truncatedMessageIds: truncatedItems.map((item) => item.messageId),
     };
   }
 
@@ -1722,6 +1773,7 @@ export class AgentPodHub {
           this.activeProviderSessions.set(lockKey, runId);
           reservedLocksOut.push({ key: lockKey, runId });
         }
+        state.run_member_added_at = { ...(state.run_member_added_at || {}), [runId]: Number(m.added_at) };
 
         launchSpecs.push({
           taskId,
@@ -1950,12 +2002,19 @@ export class AgentPodHub {
         this.db
           .prepare("UPDATE provider_sessions SET bot_slug = ?, status = 'INVALIDATED', updated_at = ? WHERE binding_id = ?")
           .run(botSlug, now, existingByUuid.binding_id);
-        return;
+        return { status: 'INVALIDATED' };
+      }
+      // P1-06-R-A: Never treat an already-INVALIDATED or ROTATED session as ACTIVE!
+      if (existingByUuid.status !== 'ACTIVE') {
+        this.db
+          .prepare('UPDATE provider_sessions SET bot_slug = ?, updated_at = ? WHERE binding_id = ?')
+          .run(botSlug, now, existingByUuid.binding_id);
+        return { status: existingByUuid.status };
       }
       this.db
         .prepare('UPDATE provider_sessions SET bot_slug = ?, turn_count = turn_count + 1, updated_at = ? WHERE binding_id = ?')
         .run(botSlug, now, existingByUuid.binding_id);
-      return;
+      return { status: 'ACTIVE' };
     }
 
     if (targetStatus === 'ACTIVE') {
@@ -1971,6 +2030,7 @@ export class AgentPodHub {
         VALUES (?, ?, ?, ?, ?, ?, ?, 'native', ?, 1, ?, ?)
       `)
       .run(`ps_${randomUUID().slice(0, 12)}`, threadId, botId, resolvedKey, botSlug, provider, providerSessionId, targetStatus, now, now);
+    return { status: targetStatus };
   }
 
   // --- Ticket & Role Authorization ---
@@ -3545,12 +3605,12 @@ export class AgentPodHub {
     const rawMaxAutoTurns = params.max_auto_turns !== undefined
       ? Math.min(Math.max(0, Math.floor(Number(params.max_auto_turns))), MAX_AUTO_TURNS_CEILING)
       : null;
-    const rawCwdInput = params.cwd
+    const rawCwdInput = params.cwd !== undefined && params.cwd !== null && String(params.cwd).trim() !== ''
       ? resolve(String(params.cwd))
-      : (existingThread?.default_cwd ? resolve(String(existingThread.default_cwd)) : null);
+      : null;
 
     // P2-03: Compute requestHash strictly from raw caller inputs (NO mutable Group config defaults,
-    // NO target-count-dependent cwd, and look up idempotency_key BEFORE dynamic member/provider resolution!)
+    // NO derived thread default_cwd, NO target-count-dependent cwd, and look up idempotency_key BEFORE dynamic resolution!)
     const requestHash = sha256Hex(
       canonicalJson({
         kind: 'group_send',
@@ -3762,6 +3822,24 @@ export class AgentPodHub {
             VALUES (?, ?, ?, 'user', 'owner', ?, ?, ?, 1, ?)
           `)
           .run(userMessageId, thread.thread_id, taskId, message, replyToMessageId, JSON.stringify(parsedMentions.mentions), now);
+        // P2-03: Persist original routing_applied & unmatched_mentions for deterministic idempotent replay!
+        this.db
+          .prepare(`
+            INSERT INTO group_orchestration_state
+              (task_id, group_id, orchestration_kind, current_round, max_rounds, max_auto_turns, auto_turns_used, total_runs_budget, runs_launched, phase, state_json, updated_at)
+            VALUES (?, ?, 'conversation', 1, 1, 0, 0, 0, 0, 'settled', ?, ?)
+          `)
+          .run(
+            taskId,
+            groupRow.group_id,
+            JSON.stringify({
+              routing_applied: routingApplied,
+              unmatched_mentions: unmatchedMentions,
+              no_dispatch: true,
+              stop_reason: 'RECORDED_NO_DISPATCH',
+            }),
+            now
+          );
         this.db.prepare('UPDATE threads SET updated_at = ? WHERE thread_id = ?').run(now, thread.thread_id);
         this.db.exec('COMMIT;');
 
@@ -3883,7 +3961,17 @@ export class AgentPodHub {
         throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is no longer ACTIVE`), { code: 'GROUP_ARCHIVED' });
       }
 
+      const runMemberAddedAt = {};
       for (const item of preparedRuns) {
+        const freshMember = this.db
+          .prepare('SELECT added_at FROM group_members WHERE group_id = ? AND bot_id = ?')
+          .get(groupRow.group_id, item.bot.bot_id);
+        if (!freshMember) {
+          throw Object.assign(
+            new Error(`GROUP_MEMBER_NOT_FOUND: ${item.bot.slug} is no longer a member of ${groupRow.slug}`),
+            { code: 'GROUP_MEMBER_NOT_FOUND' }
+          );
+        }
         const digest = this.#buildIncrementalThreadDigest({
           threadId: thread.thread_id,
           memberKey: item.bot.member_key,
@@ -3906,6 +3994,7 @@ export class AgentPodHub {
 
         const runId = `run_${randomUUID().slice(0, 12)}`;
         const attemptId = `att_${randomUUID().slice(0, 12)}`;
+        runMemberAddedAt[runId] = Number(freshMember.added_at);
         const runDir = join(this.paths.runsDir, runId);
         mkdirSync(runDir, { recursive: true, mode: 0o700 });
         const metaPath = join(runDir, `${attemptId}.meta.json`);
@@ -3951,6 +4040,7 @@ export class AgentPodHub {
         unmatched_mentions: unmatchedMentions,
         original_message: message,
         group_rules_generation: Number(freshGroup.rules_generation || 1),
+        run_member_added_at: runMemberAddedAt,
         timeout_ms: timeoutMs,
         write_policy: 'readonly',
         cwd,
@@ -4002,12 +4092,24 @@ export class AgentPodHub {
           const msgRow = this.db
             .prepare("SELECT message_id FROM thread_messages WHERE task_id = ? AND role = 'user' LIMIT 1")
             .get(existing.task_id);
+          let storedRouting = routingApplied;
+          let storedUnmatched = unmatchedMentions;
+          const orchRow = this.db
+            .prepare('SELECT state_json FROM group_orchestration_state WHERE task_id = ?')
+            .get(existing.task_id);
+          if (orchRow?.state_json) {
+            try {
+              const parsedOrch = JSON.parse(orchRow.state_json);
+              if (parsedOrch.routing_applied) storedRouting = parsedOrch.routing_applied;
+              if (Array.isArray(parsedOrch.unmatched_mentions)) storedUnmatched = parsedOrch.unmatched_mentions;
+            } catch {}
+          }
           return {
             deduplicated: true,
             dispatched: (snap.runs?.length || 0) > 0,
             message_id: msgRow?.message_id || null,
-            routing_applied: routingApplied,
-            unmatched_mentions: unmatchedMentions,
+            routing_applied: storedRouting,
+            unmatched_mentions: storedUnmatched,
             ...snap,
             status: (snap.runs?.length || 0) === 0 ? 'RECORDED_NO_DISPATCH' : snap.status,
           };
@@ -4907,21 +5009,23 @@ export class AgentPodHub {
     if (orchRow) {
       let st = {};
       try { st = JSON.parse(orchRow.state_json || '{}'); } catch {}
-      orchestration = {
-        group_id: orchRow.group_id,
-        orchestration_kind: orchRow.orchestration_kind,
-        current_round: Number(orchRow.current_round),
-        max_rounds: Number(orchRow.max_rounds),
-        auto_turns_used: Number(orchRow.auto_turns_used),
-        max_auto_turns: Number(orchRow.max_auto_turns),
-        runs_launched: Number(orchRow.runs_launched),
-        total_runs_budget: Number(orchRow.total_runs_budget),
-        phase: orchRow.phase,
-        stop_reason: st.stop_reason || null,
-        ignored_bot_all_mention: Boolean(st.ignored_bot_all_mention),
-        ignored_bot_passive_mention: Boolean(st.ignored_bot_passive_mention),
-        relay_truncated_by_cap: Boolean(st.relay_truncated_by_cap),
-      };
+      if (!st.no_dispatch) {
+        orchestration = {
+          group_id: orchRow.group_id,
+          orchestration_kind: orchRow.orchestration_kind,
+          current_round: Number(orchRow.current_round),
+          max_rounds: Number(orchRow.max_rounds),
+          auto_turns_used: Number(orchRow.auto_turns_used),
+          max_auto_turns: Number(orchRow.max_auto_turns),
+          runs_launched: Number(orchRow.runs_launched),
+          total_runs_budget: Number(orchRow.total_runs_budget),
+          phase: orchRow.phase,
+          stop_reason: st.stop_reason || null,
+          ignored_bot_all_mention: Boolean(st.ignored_bot_all_mention),
+          ignored_bot_passive_mention: Boolean(st.ignored_bot_passive_mention),
+          relay_truncated_by_cap: Boolean(st.relay_truncated_by_cap),
+        };
+      }
     }
 
     const isRecordedNoDispatch = task.mode === 'conversation' && runs.length === 0 && task.status === 'SUCCEEDED';

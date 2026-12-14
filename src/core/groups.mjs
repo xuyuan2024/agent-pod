@@ -1317,7 +1317,7 @@ export class GroupManager {
         });
       }
 
-      const now = Date.now();
+      const now = Math.max(Date.now(), Number(row.updated_at || 0) + 1);
       const nextRev = Number(row.revision) + 1;
       const nextLeadBotId = role === 'lead' ? botRow.bot_id : (row.lead_bot_id || null);
       const maxSort = currentMembers.reduce((acc, m) => Math.max(acc, Number(m.sort_order || 0)), -1);
@@ -1413,7 +1413,7 @@ export class GroupManager {
         });
       }
 
-      const now = Date.now();
+      const now = Math.max(Date.now(), Number(row.updated_at || 0) + 1);
       const nextRev = Number(row.revision) + 1;
       const removedWasLead = row.lead_bot_id === botRow.bot_id;
       const nextLeadBotId = removedWasLead ? null : (row.lead_bot_id || null);

@@ -1187,20 +1187,43 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     assert.equal(allPlusSlugs.has('@slow_spec'), true);
     assert.equal(allPlusSlugs.has('@on_call'), true, 'P2-04: @all @on_call MUST NOT drop explicitly mentioned mention-policy member!');
 
-    // P2-03: Active dispatched pod_send idempotency retry AFTER mutating Group max_auto_turns + adding a member (and omitting cwd)
+    // P2-03: Active dispatched broadcast pod_send where target set ACTUALLY changes (3 default members -> 4 default members)
+    //        + max_auto_turns mutated + cwd omitted -> retry MUST deduplicate & keep original 3-run task!
     const activeIdem1 = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_act_idem_1', toolName: 'pod_send',
-      args: { group_id: groupId, message: '@fast_spec active idempotency check', idempotency_key: 'idem_active_1', wait_seconds: 15 },
+      args: { group_id: groupId, message: 'broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 15 },
       workspacePaths: [workspaceDir],
     }));
     assert.equal(activeIdem1.status, 'SUCCEEDED');
     assert.equal(activeIdem1.dispatched, true);
+    assert.equal(activeIdem1.runs.length, 3);
+
+    // P2-03: No-dispatch pod_send with unmatched_mentions -> retry after Group routing_policy change MUST replay exact original routing_applied & unmatched_mentions!
+    const noDispReplay1 = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_nodisp_rep_1', toolName: 'pod_send',
+      args: { group_id: groupId, message: 'hello @ghost_member_404', routing_override: 'mention', idempotency_key: 'idem_nodisp_rep_1', cwd: workspaceDir },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(noDispReplay1.status, 'RECORDED_NO_DISPATCH');
+    assert.equal(noDispReplay1.routing_applied, 'mention_no_dispatch');
+    assert.deepEqual(noDispReplay1.unmatched_mentions, ['@ghost_member_404']);
 
     await mcp.call('group_update', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_mut_maxturns', toolName: 'pod_group_manage',
-      args: { action: 'update', group_id: groupId, max_auto_turns: 5 },
+      args: { action: 'update', group_id: groupId, max_auto_turns: 5, routing_policy: 'broadcast' },
       workspacePaths: [workspaceDir],
     }));
+
+    const noDispReplay2 = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_nodisp_rep_2', toolName: 'pod_send',
+      args: { group_id: groupId, message: 'hello @ghost_member_404', routing_override: 'mention', idempotency_key: 'idem_nodisp_rep_1', cwd: workspaceDir },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(noDispReplay2.deduplicated, true);
+    assert.equal(noDispReplay2.task_id, noDispReplay1.task_id);
+    assert.equal(noDispReplay2.status, 'RECORDED_NO_DISPATCH');
+    assert.equal(noDispReplay2.routing_applied, 'mention_no_dispatch', 'P2-03: no-dispatch retry MUST replay original routing_applied');
+    assert.deepEqual(noDispReplay2.unmatched_mentions, ['@ghost_member_404'], 'P2-03: no-dispatch retry MUST replay original unmatched_mentions');
 
     const pasCheck = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_pas_p204', toolName: 'pod_send',
@@ -1219,7 +1242,7 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     assert.equal(pasStatus.status, 'RECORDED_NO_DISPATCH');
     assert.equal(pasStatus.dispatched, false);
 
-    // P2-03: Idempotency retry AFTER BOTH max_auto_turns change AND membership change STILL deduplicates cleanly!
+    // P2-03: Idempotency retry AFTER BOTH max_auto_turns/routing change AND adding a 4th default member STILL deduplicates cleanly!
     const bExtra = await mcp.call('bot_create', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_b_extra', toolName: 'pod_bot_manage',
       args: { action: 'create', slug: '@extra_bot', display_name: 'Extra Bot', provider: 'mock', soul: 'Extra.' },
@@ -1232,12 +1255,14 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     }));
     const activeIdemRetry = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_act_idem_retry', toolName: 'pod_send',
-      args: { group_id: groupId, message: '@fast_spec active idempotency check', idempotency_key: 'idem_active_1', wait_seconds: 15 },
+      args: { group_id: groupId, message: 'broadcast target-set change idempotency check', routing_override: 'broadcast', idempotency_key: 'idem_active_1', wait_seconds: 15 },
       workspacePaths: [workspaceDir],
     }));
-    assert.equal(activeIdemRetry.deduplicated, true, 'P2-03: active dispatched pod_send MUST deduplicate after max_auto_turns & membership mutation');
+    assert.equal(activeIdemRetry.deduplicated, true, 'P2-03: active broadcast MUST deduplicate even after target set grows 3 -> 4 & max_auto_turns changes');
     assert.equal(activeIdemRetry.task_id, activeIdem1.task_id);
     assert.equal(activeIdemRetry.dispatched, true);
+    assert.equal(activeIdemRetry.runs.length, 3);
+    assert.equal(activeIdemRetry.routing_applied, 'broadcast');
 
     const pasRetryAfterMemberAdd = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_pas_retry', toolName: 'pod_send',
@@ -1246,10 +1271,10 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     }));
     assert.equal(pasRetryAfterMemberAdd.deduplicated, true);
     assert.equal(pasRetryAfterMemberAdd.task_id, pasCheck.task_id);
-    // Restore max_auto_turns=3 so downstream assertions stay clean
+    // Restore max_auto_turns=3 and routing_policy='lead' so downstream assertions stay clean
     await mcp.call('group_update', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_restore_maxturns', toolName: 'pod_group_manage',
-      args: { action: 'update', group_id: groupId, max_auto_turns: 3 },
+      args: { action: 'update', group_id: groupId, max_auto_turns: 3, routing_policy: 'lead' },
       workspacePaths: [workspaceDir],
     }));
     // Remove @extra_bot and re-add then remove to test add/remove/re-add lifecycle!
@@ -1510,8 +1535,16 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
       'P1-06-R(A): Fresh session after RULES.md invalidation MUST rebuild full thread history (never reuse stale cursor!)'
     );
 
-    // P1-06-R (B): Remove @fast_spec from Group & re-add -> invalidates session -> fresh session MUST rebuild full history!
+    // P1-06-R-A (1 — Resumed in-flight remove+re-add race): While @fast_spec is executing a RESUMED run,
+    // remove @fast_spec AND immediately re-add @fast_spec BEFORE the run finishes ->
+    // its session MUST stay INVALIDATED, cursor MUST NOT be written/polluted, and next turn rebuilds full history!
     const sessionBeforeRemove = t6AfterRules.runs[0].provider_session_id;
+    const tInFlightResumeRm = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106ra_res_inflight', toolName: 'pod_send',
+      args: { thread_id: t14Thread.thread_id, message: '@fast_spec __SLEEP_MOCK_MS=450__ RESUME_INFLIGHT_REMOVE_READD', cwd: workspaceDir, wait_seconds: 0 },
+      workspacePaths: [workspaceDir],
+    }));
+    await new Promise((r) => setTimeout(r, 80));
     await mcp.call('group_remove_member', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_rm', toolName: 'pod_group_manage',
       args: { action: 'remove_member', group_id: groupId, bot_id: b2.bot.bot_id },
@@ -1522,6 +1555,22 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
       args: { action: 'add_member', group_id: groupId, bot_id: b2.bot.bot_id, role: 'member' },
       workspacePaths: [workspaceDir],
     }));
+    const tInFlightResumeRmDone = await mcp.call('read_task', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106ra_res_wait', toolName: 'pod_task',
+      args: { action: 'result', task_id: tInFlightResumeRm.task_id, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(tInFlightResumeRmDone.status, 'SUCCEEDED');
+    assert.equal(
+      hub.db.prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?').get(sessionBeforeRemove).status,
+      'INVALIDATED',
+      'P1-06-R-A: In-flight resumed run across remove+re-add MUST remain INVALIDATED!'
+    );
+    assert.equal(
+      hub.db.prepare('SELECT * FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?').get(t14Thread.thread_id, b2.bot.bot_id),
+      undefined,
+      'P1-06-R-A: In-flight resumed run across remove+re-add MUST NOT pollute thread_member_cursors!'
+    );
     const t7AfterReadd = await mcp.call('group_send', await mintViaHook({
       dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106r_t7', toolName: 'pod_send',
       args: { thread_id: t14Thread.thread_id, message: '@fast_spec __ECHO_PREAMBLE__ T7_AFTER_READD', cwd: workspaceDir, wait_seconds: 15 },
@@ -1533,7 +1582,7 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
     assert.equal(
       t7FullOut.includes('T6_AFTER_RULES') && t7FullOut.includes('T1_START'),
       true,
-      'P1-06-R(B): Fresh session after remove+re-add MUST rebuild full history!'
+      'P1-06-R-A: Fresh session after in-flight remove+re-add MUST rebuild full history!'
     );
 
     // P1-06-R (C): Unread budget overflow (> 16 KiB & > 25 messages) MUST emit explicit traceable
@@ -1563,6 +1612,86 @@ test('P3-4 (Phase 3.1): P1-01..P1-06 & P2-01..P2-08 hardening regressions (cance
       t8FullOut.includes('msg_ov_01') && t8FullOut.includes('OVERFLOW_MSG_1_ANCHOR'),
       true,
       'P1-06-R(C): Compact omitted index MUST identify earliest omitted unread message ID & preview!'
+    );
+
+    // P1-06-R-A (2 — First-turn in-flight remove+re-add race): Brand-new thread with NO prior provider_session!
+    // Remove + re-add @fast_spec while its very first turn is in-flight -> newly produced session MUST be registered
+    // as INVALIDATED (NEVER ACTIVE!) and MUST NOT write thread_member_cursors!
+    const firstTurnRaceThr = await mcp.call('create_thread', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106ra_ft_thr', toolName: 'pod_thread',
+      args: { action: 'create', group_id: groupId, title: 'First Turn Remove Readd Race', default_cwd: workspaceDir },
+      workspacePaths: [workspaceDir],
+    }));
+    const tFirstRace = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106ra_ft_send', toolName: 'pod_send',
+      args: { thread_id: firstTurnRaceThr.thread_id, message: '@fast_spec __SLEEP_MOCK_MS=450__ FIRST_TURN_RACE_SEED', cwd: workspaceDir, wait_seconds: 0 },
+      workspacePaths: [workspaceDir],
+    }));
+    await new Promise((r) => setTimeout(r, 80));
+    await mcp.call('group_remove_member', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106ra_ft_rm', toolName: 'pod_group_manage',
+      args: { action: 'remove_member', group_id: groupId, bot_id: b2.bot.bot_id },
+      workspacePaths: [workspaceDir],
+    }));
+    await mcp.call('group_add_member', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106ra_ft_readd', toolName: 'pod_group_manage',
+      args: { action: 'add_member', group_id: groupId, bot_id: b2.bot.bot_id, role: 'member' },
+      workspacePaths: [workspaceDir],
+    }));
+    const tFirstRaceDone = await mcp.call('read_task', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106ra_ft_wait', toolName: 'pod_task',
+      args: { action: 'result', task_id: tFirstRace.task_id, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(tFirstRaceDone.status, 'SUCCEEDED');
+    const firstRaceSid = tFirstRaceDone.runs[0].provider_session_id;
+    assert.equal(
+      hub.db.prepare('SELECT status FROM provider_sessions WHERE provider_session_id = ?').get(firstRaceSid).status,
+      'INVALIDATED',
+      'P1-06-R-A: First-turn session created under prior membership MUST be registered as INVALIDATED!'
+    );
+    assert.equal(
+      hub.db.prepare('SELECT * FROM thread_member_cursors WHERE thread_id = ? AND member_key = ?').get(firstTurnRaceThr.thread_id, b2.bot.bot_id),
+      undefined,
+      'P1-06-R-A: First-turn invalidated session MUST NOT write thread_member_cursors!'
+    );
+
+    // P1-06-R-B: Few long unread messages (< 25 rows, 2 x 10 KiB = 20 KiB > 16 KiB raw total) ->
+    // per-message 3072B truncation MUST emit explicit [TRUNCATED UNREAD MESSAGES NOTICE] + inline markers with IDs & byte counts!
+    const tBigSeed = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106rb_seed', toolName: 'pod_send',
+      args: { thread_id: firstTurnRaceThr.thread_id, message: '@fast_spec BIG_MSG_SEED', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(tBigSeed.status, 'SUCCEEDED');
+    const nowBig = Date.now();
+    hub.db
+      .prepare("INSERT INTO thread_messages (message_id, thread_id, role, author_slug, content, mentions_json, is_trusted_result, created_at) VALUES (?, ?, 'user', 'owner', ?, '[]', 1, ?)")
+      .run('msg_big_10k_1', firstTurnRaceThr.thread_id, 'LONG_BODY_1_HEADER ' + 'A'.repeat(10240), nowBig + 1);
+    hub.db
+      .prepare("INSERT INTO thread_messages (message_id, thread_id, role, author_slug, content, mentions_json, is_trusted_result, created_at) VALUES (?, ?, 'user', 'owner', ?, '[]', 1, ?)")
+      .run('msg_big_10k_2', firstTurnRaceThr.thread_id, 'LONG_BODY_2_HEADER ' + 'B'.repeat(10240), nowBig + 2);
+    const tBigCheck = await mcp.call('group_send', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'h_p106rb_check', toolName: 'pod_send',
+      args: { thread_id: firstTurnRaceThr.thread_id, message: '@fast_spec __ECHO_PREAMBLE__ SHORT_TRIGGER_BIG', cwd: workspaceDir, wait_seconds: 15 },
+      workspacePaths: [workspaceDir],
+    }));
+    assert.equal(tBigCheck.status, 'SUCCEEDED');
+    const tBigFullOut = hub.db.prepare('SELECT result_text FROM task_runs WHERE run_id = ?').get(tBigCheck.runs[0].run_id).result_text;
+    assert.equal(
+      tBigFullOut.includes('[TRUNCATED UNREAD MESSAGES NOTICE: truncated_count=2'),
+      true,
+      'P1-06-R-B: 2 x 10 KiB unread messages MUST emit explicit [TRUNCATED UNREAD MESSAGES NOTICE: truncated_count=2]!'
+    );
+    assert.equal(
+      tBigFullOut.includes('id=msg_big_10k_1]: showed 3072/') && tBigFullOut.includes('id=msg_big_10k_2]: showed 3072/'),
+      true,
+      'P1-06-R-B: Notice must list both truncated message IDs and exact shown/original byte counts!'
+    );
+    assert.equal(
+      tBigFullOut.includes('[TRUNCATED: message_id=msg_big_10k_1') && tBigFullOut.includes('[TRUNCATED: message_id=msg_big_10k_2'),
+      true,
+      'P1-06-R-B: Inline truncation marker must appear on each truncated message!'
     );
 
     // P2-01 & P2-02: Create Bot Thread by bot_id (not slug) + pod_send validates & persists reply_to_message_id!
