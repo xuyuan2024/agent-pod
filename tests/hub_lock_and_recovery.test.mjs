@@ -1072,7 +1072,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   await hubV1.start();
 
   try {
-    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     assert.equal(hubV1.db.prepare("SELECT origin FROM tasks WHERE task_id = 'tsk_pure_a'").get().origin, 'local_admin');
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM task_runs WHERE task_id = 'tsk_pure_a'").get().c, 2);
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM delivery_outbox WHERE task_id = 'tsk_pure_a'").get().c, 1);
@@ -1213,7 +1213,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4Check = new AgentPodHub({ dataDir: dataDirV3, enableTestMock: true });
   await hubV4Check.start();
   try {
-    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     const phase2Tables = new Set(
       hubV4Check.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
     );
@@ -1222,10 +1222,12 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
       'groups', 'group_members', 'group_memory_revisions', 'committed_group_fs_txns',
       'group_orchestration_state', 'thread_member_cursors',
     ]) {
-      assert.equal(phase2Tables.has(tbl), true, `Migration to v12 must create table ${tbl}`);
+      assert.equal(phase2Tables.has(tbl), true, `Migration to v13 must create table ${tbl}`);
     }
     const cursorColsV3 = new Set(hubV4Check.db.prepare("PRAGMA table_info('thread_member_cursors')").all().map((c) => c.name));
-    assert.equal(cursorColsV3.has('provider_session_id'), true, 'v12 thread_member_cursors must include provider_session_id');
+    assert.equal(cursorColsV3.has('provider_session_id'), true, 'v13 thread_member_cursors must include provider_session_id');
+    const gmColsV3 = new Set(hubV4Check.db.prepare("PRAGMA table_info('group_members')").all().map((c) => c.name));
+    assert.equal(gmColsV3.has('membership_id'), true, 'v13 group_members must include membership_id');
     const ticketCols = new Set(hubV4Check.db.prepare("PRAGMA table_info('hook_tickets')").all().map((c) => c.name));
     assert.equal(ticketCols.has('trusted_workspace_roots_json'), true, 'Physical v3->v6 migration must add trusted_workspace_roots_json column');
     const pollutedRow = hubV4Check.db.prepare("SELECT owner_conversation_id FROM threads WHERE thread_id = 'thr_v3_polluted'").get();
@@ -1326,7 +1328,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4First = new AgentPodHub({ dataDir: dataDirV4, enableTestMock: true });
   await hubV4First.start();
   try {
-    assert.equal(hubV4First.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(hubV4First.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     const migratedPs = hubV4First.db.prepare("SELECT member_key, bot_slug, status FROM provider_sessions WHERE binding_id = 'ps_v4'").get();
     assert.equal(migratedPs.member_key, '@mock', 'v4->v8 migration must backfill built-in provider_sessions.member_key');
     assert.equal(migratedPs.status, 'ACTIVE');
@@ -1342,7 +1344,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4Reopen = new AgentPodHub({ dataDir: dataDirV4, enableTestMock: true });
   await hubV4Reopen.start();
   try {
-    assert.equal(hubV4Reopen.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(hubV4Reopen.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     const reopenedPsV4 = hubV4Reopen.db.prepare("SELECT member_key, bot_slug, status FROM provider_sessions WHERE binding_id = 'ps_v4'").get();
     assert.equal(reopenedPsV4.member_key, '@mock');
     assert.equal(reopenedPsV4.status, 'ACTIVE');
@@ -1475,7 +1477,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   v5Db.close();
 
   const assertV5MigratedSessions = (db, phaseLabel) => {
-    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     const psKnown = { ...db.prepare("SELECT bot_id, member_key, bot_slug, status FROM provider_sessions WHERE binding_id = 'ps_v5_with_run'").get() };
     assert.deepEqual(psKnown, { bot_id: 'bot_A', member_key: 'bot_A', bot_slug: '@portfolio', status: 'ACTIVE' }, `${phaseLabel}: ps_v5_with_run`);
 
@@ -1622,7 +1624,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   v6Db.close();
 
   const assertV6Corrected = (db, label) => {
-    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     const fixed = { ...db.prepare("SELECT bot_id, member_key, status FROM provider_sessions WHERE binding_id = 'ps_v6_bad'").get() };
     assert.deepEqual(
       fixed,
@@ -1776,9 +1778,11 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   await hubV9First.start();
   let v9GroupId = null;
   try {
-    assert.equal(hubV9First.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(hubV9First.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     const cursorColsV9 = new Set(hubV9First.db.prepare("PRAGMA table_info('thread_member_cursors')").all().map((c) => c.name));
-    assert.equal(cursorColsV9.has('provider_session_id'), true, 'v9->v12 migration must include thread_member_cursors.provider_session_id');
+    assert.equal(cursorColsV9.has('provider_session_id'), true, 'v9->v13 migration must include thread_member_cursors.provider_session_id');
+    const gmColsV9 = new Set(hubV9First.db.prepare("PRAGMA table_info('group_members')").all().map((c) => c.name));
+    assert.equal(gmColsV9.has('membership_id'), true, 'v9->v13 migration must include group_members.membership_id');
     // Existing v9 Bot, provider_session, and thread_message MUST be preserved intact!
     assert.equal(hubV9First.db.prepare("SELECT status FROM provider_sessions WHERE binding_id = 'ps_v9_1'").get().status, 'ACTIVE');
     assert.equal(hubV9First.db.prepare("SELECT content FROM thread_messages WHERE message_id = 'msg_v9_1'").get().content, 'legacy answer');
@@ -1835,7 +1839,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV9Reopen = new AgentPodHub({ dataDir: dataDirV9, enableTestMock: true });
   await hubV9Reopen.start();
   try {
-    assert.equal(hubV9Reopen.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '12');
+    assert.equal(hubV9Reopen.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '13');
     const mcpV9Re = new HubRpcClient({ dataDir: dataDirV9, role: 'mcp' });
     const reopenedGrp = await mcpV9Re.call('group_get', await mintArgsViaHook({
       dataDir: dataDirV9, conversationId: 'conv-v9', toolCallId: 'tc_v9_reopen_get', toolName: 'pod_group_manage',

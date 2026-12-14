@@ -979,16 +979,16 @@ export class AgentPodHub {
           if (targetSessionStatus === 'ACTIVE' && runMetaRow.group_id) {
             const grpNow = this.db.prepare('SELECT status, rules_generation FROM groups WHERE group_id = ?').get(runMetaRow.group_id);
             const stillMember = runMetaRow.bot_id
-              ? this.db.prepare('SELECT added_at FROM group_members WHERE group_id = ? AND bot_id = ?').get(runMetaRow.group_id, runMetaRow.bot_id)
-              : { added_at: null };
+              ? this.db.prepare('SELECT membership_id FROM group_members WHERE group_id = ? AND bot_id = ?').get(runMetaRow.group_id, runMetaRow.bot_id)
+              : { membership_id: null };
             let expectedRulesGen = null;
-            let expectedMemberAddedAt = null;
+            let expectedMembershipId = null;
             const orchMeta = this.db.prepare('SELECT state_json FROM group_orchestration_state WHERE task_id = ?').get(taskId);
             if (orchMeta?.state_json) {
               try {
                 const parsedOrchMeta = JSON.parse(orchMeta.state_json);
                 expectedRulesGen = parsedOrchMeta?.group_rules_generation ?? null;
-                expectedMemberAddedAt = parsedOrchMeta?.run_member_added_at?.[runId] ?? null;
+                expectedMembershipId = parsedOrchMeta?.run_membership_id?.[runId] ?? null;
               } catch {}
             }
             if (
@@ -996,7 +996,7 @@ export class AgentPodHub {
               grpNow.status !== 'ACTIVE' ||
               !stillMember ||
               (expectedRulesGen !== null && Number(grpNow.rules_generation) !== Number(expectedRulesGen)) ||
-              (runMetaRow.bot_id && expectedMemberAddedAt !== null && Number(stillMember.added_at) !== Number(expectedMemberAddedAt))
+              (runMetaRow.bot_id && expectedMembershipId !== null && String(stillMember.membership_id || '') !== String(expectedMembershipId))
             ) {
               targetSessionStatus = 'INVALIDATED';
             }
@@ -1265,23 +1265,11 @@ export class AgentPodHub {
       return { header, selected, seen };
     };
 
-    // Pass 1: Try full verbatim fit under maxBytes (zero overhead on normal turns!)
-    let packed = packVerbatim(maxBytes, 25);
-    let omittedCandidates = candidates.filter((m) => !packed.seen.has(m.message_id));
-    let totalOmitted = omittedCandidates.length + beyondFetchCount;
-    let omittedSummaryBlock = '';
-
-    // Pass 2: Overflow detected -> reserve explicit traceable summary block for ALL omitted unread messages!
-    if (totalOmitted > 0) {
-      const summaryBudget = Math.min(3072, Math.max(512, Math.floor(maxBytes * 0.3)));
-      const verbatimBudget = Math.max(1024, maxBytes - summaryBudget);
-      packed = packVerbatim(verbatimBudget, 25);
-      omittedCandidates = candidates.filter((m) => !packed.seen.has(m.message_id));
-      totalOmitted = omittedCandidates.length + beyondFetchCount;
-
-      // Chronological order (oldest -> newest) for omitted unread index
-      const omittedChrono = [...omittedCandidates].sort((a, b) => Number(a.rid) - Number(b.rid));
-      const summaryHeader = `[OMITTED EARLIER UNREAD MESSAGES SUMMARY: omitted_count=${totalOmitted}; older unread messages exceeded the verbatim digest window — compact index below; inspect full text via pod_thread(action="get", thread_id="${threadId}")]`;
+    const buildOmittedSummary = (omittedList, summaryBudget) => {
+      const totalOm = omittedList.length + beyondFetchCount;
+      if (totalOm === 0) return '';
+      const omittedChrono = [...omittedList].sort((a, b) => Number(a.rid) - Number(b.rid));
+      const summaryHeader = `[OMITTED EARLIER UNREAD MESSAGES SUMMARY: omitted_count=${totalOm}; older unread messages exceeded the verbatim digest window — compact index below; inspect full text via pod_thread(action="get", thread_id="${threadId}")]`;
       const summaryLines = [summaryHeader];
       let summaryUsed = Buffer.byteLength(summaryHeader, 'utf8');
       let unindexedOlder = beyondFetchCount;
@@ -1292,7 +1280,6 @@ export class AgentPodHub {
         const shortPreview = truncateUtf8ByBytes(preview, 120).text;
         const line = `- [${om.role}/${om.author_slug} id=${om.message_id}]: ${shortPreview}`;
         const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-        // Reserve 140 bytes for overflow footer if more lines remain
         if (summaryUsed + lineBytes + 140 > summaryBudget) {
           unindexedOlder += (omittedChrono.length - idx);
           break;
@@ -1326,31 +1313,83 @@ export class AgentPodHub {
         const oldestTag = oldestRow?.message_id ? ` oldest_unread_id=${oldestRow.message_id}` : '';
         summaryLines.push(`... (+${unindexedOlder} additional omitted unread message(s);${oldestTag} inspect via pod_thread)`);
       }
-      omittedSummaryBlock = summaryLines.join('\n');
+      return summaryLines.join('\n');
+    };
+
+    const buildTruncatedNotice = (items, noticeBudget) => {
+      if (!items || items.length === 0) return '';
+      const noticeHeader = `[TRUNCATED UNREAD MESSAGES NOTICE: truncated_count=${items.length}; per-message 3072-byte cap applied — inspect full text via pod_thread(action="get", thread_id="${threadId}")]`;
+      const noticeLines = [noticeHeader];
+      let usedBytes = Buffer.byteLength(noticeHeader, 'utf8');
+      for (let idx = 0; idx < items.length; idx += 1) {
+        const item = items[idx];
+        const line = `- [${item.role}/${item.authorSlug} id=${item.messageId}]: showed ${item.shownBytes}/${item.origBytes} bytes`;
+        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+        if (usedBytes + lineBytes + 80 > noticeBudget) {
+          noticeLines.push(`... (+${items.length - idx} additional truncated message(s))`);
+          break;
+        }
+        noticeLines.push(line);
+        usedBytes += lineBytes;
+      }
+      return noticeLines.join('\n');
+    };
+
+    const summaryBudget = Math.min(3072, Math.max(512, Math.floor(maxBytes * 0.25)));
+    const noticeBudget = Math.min(1536, Math.max(384, Math.floor(maxBytes * 0.15)));
+
+    // Pass 1: Try full verbatim fit under maxBytes (zero overhead on normal turns!)
+    let packed = packVerbatim(maxBytes, 25);
+    let omittedCandidates = candidates.filter((m) => !packed.seen.has(m.message_id));
+    let totalOmitted = omittedCandidates.length + beyondFetchCount;
+    let omittedSummaryBlock = buildOmittedSummary(omittedCandidates, summaryBudget);
+
+    // Pass 2: If overflow detected on Pass 1, tighten verbatim budget to reserve summary space cleanly
+    if (totalOmitted > 0) {
+      const verbatimBudget = Math.max(1024, maxBytes - summaryBudget);
+      packed = packVerbatim(verbatimBudget, 25);
+      omittedCandidates = candidates.filter((m) => !packed.seen.has(m.message_id));
+      totalOmitted = omittedCandidates.length + beyondFetchCount;
+      omittedSummaryBlock = buildOmittedSummary(omittedCandidates, summaryBudget);
     }
 
     // Sort selected verbatim messages chronologically (oldest -> newest) for natural reading order
     packed.selected.sort((a, b) => a.rid - b.rid);
 
-    // P1-06-R-B: Explicit traceable notice for ANY selected message whose body exceeded the 3072-byte per-message cap!
-    const truncatedItems = packed.selected.filter((item) => item.truncated);
-    let truncatedNoticeBlock = '';
-    if (truncatedItems.length > 0) {
-      const noticeHeader = `[TRUNCATED UNREAD MESSAGES NOTICE: truncated_count=${truncatedItems.length}; per-message 3072-byte cap applied — inspect full text via pod_thread(action="get", thread_id="${threadId}")]`;
-      const noticeLines = [noticeHeader];
-      for (const item of truncatedItems) {
-        noticeLines.push(`- [${item.role}/${item.authorSlug} id=${item.messageId}]: showed ${item.shownBytes}/${item.origBytes} bytes`);
-      }
-      truncatedNoticeBlock = noticeLines.join('\n');
+    // P1-06-R-B: Explicit traceable notice for truncated messages + STRICT total digest byte budget <= maxBytes!
+    let truncatedItems = packed.selected.filter((item) => item.truncated);
+    let truncatedNoticeBlock = buildTruncatedNotice(truncatedItems, noticeBudget);
+
+    const assembleText = () => {
+      const parts = [packed.header];
+      if (omittedSummaryBlock) parts.push(omittedSummaryBlock);
+      if (truncatedNoticeBlock) parts.push(truncatedNoticeBlock);
+      parts.push(...packed.selected.map((item) => item.entry));
+      return parts.join('\n\n');
+    };
+
+    let finalText = assembleText();
+    // Strictly enforce Buffer.byteLength(finalText, 'utf8') <= maxBytes by demoting oldest non-trigger
+    // verbatim entries into omittedSummaryBlock until the full assembled digest (including notices!) fits!
+    while (Buffer.byteLength(finalText, 'utf8') > maxBytes && packed.selected.length > 1) {
+      const evictIdx = packed.selected.findIndex((item) => item.messageId !== mustIncludeMessageId);
+      if (evictIdx === -1) break;
+      const [evicted] = packed.selected.splice(evictIdx, 1);
+      packed.seen.delete(evicted.messageId);
+      omittedCandidates = candidates.filter((m) => !packed.seen.has(m.message_id));
+      totalOmitted = omittedCandidates.length + beyondFetchCount;
+      omittedSummaryBlock = buildOmittedSummary(omittedCandidates, summaryBudget);
+      truncatedItems = packed.selected.filter((item) => item.truncated);
+      truncatedNoticeBlock = buildTruncatedNotice(truncatedItems, noticeBudget);
+      finalText = assembleText();
+    }
+    if (Buffer.byteLength(finalText, 'utf8') > maxBytes) {
+      finalText = truncateUtf8ByBytes(finalText, maxBytes).text;
     }
 
     const maxDeliveredRowId = packed.selected.reduce((mx, item) => Math.max(mx, item.rid), startAfterRowId);
-    const parts = [packed.header];
-    if (omittedSummaryBlock) parts.push(omittedSummaryBlock);
-    if (truncatedNoticeBlock) parts.push(truncatedNoticeBlock);
-    parts.push(...packed.selected.map((item) => item.entry));
     return {
-      text: parts.join('\n\n'),
+      text: finalText,
       maxDeliveredRowId,
       omittedCount: totalOmitted,
       omittedMessageIds: omittedCandidates.map((m) => m.message_id),
@@ -1773,7 +1812,7 @@ export class AgentPodHub {
           this.activeProviderSessions.set(lockKey, runId);
           reservedLocksOut.push({ key: lockKey, runId });
         }
-        state.run_member_added_at = { ...(state.run_member_added_at || {}), [runId]: Number(m.added_at) };
+        state.run_membership_id = { ...(state.run_membership_id || {}), [runId]: String(m.membership_id || '') };
 
         launchSpecs.push({
           taskId,
@@ -3961,10 +4000,10 @@ export class AgentPodHub {
         throw Object.assign(new Error(`GROUP_ARCHIVED: Group ${groupRow.slug} is no longer ACTIVE`), { code: 'GROUP_ARCHIVED' });
       }
 
-      const runMemberAddedAt = {};
+      const runMembershipId = {};
       for (const item of preparedRuns) {
         const freshMember = this.db
-          .prepare('SELECT added_at FROM group_members WHERE group_id = ? AND bot_id = ?')
+          .prepare('SELECT membership_id FROM group_members WHERE group_id = ? AND bot_id = ?')
           .get(groupRow.group_id, item.bot.bot_id);
         if (!freshMember) {
           throw Object.assign(
@@ -3994,7 +4033,7 @@ export class AgentPodHub {
 
         const runId = `run_${randomUUID().slice(0, 12)}`;
         const attemptId = `att_${randomUUID().slice(0, 12)}`;
-        runMemberAddedAt[runId] = Number(freshMember.added_at);
+        runMembershipId[runId] = String(freshMember.membership_id || '');
         const runDir = join(this.paths.runsDir, runId);
         mkdirSync(runDir, { recursive: true, mode: 0o700 });
         const metaPath = join(runDir, `${attemptId}.meta.json`);
@@ -4040,7 +4079,7 @@ export class AgentPodHub {
         unmatched_mentions: unmatchedMentions,
         original_message: message,
         group_rules_generation: Number(freshGroup.rules_generation || 1),
-        run_member_added_at: runMemberAddedAt,
+        run_membership_id: runMembershipId,
         timeout_ms: timeoutMs,
         write_policy: 'readonly',
         cwd,

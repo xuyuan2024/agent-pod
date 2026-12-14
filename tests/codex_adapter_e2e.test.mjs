@@ -193,7 +193,7 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
         task_id: taskA1.task_id,
         prompt: [
           '1) Repeat the exact unique thread token I gave you in Turn 1.',
-          '2) Execute `./run_sandbox_probe.sh turn2` directly using your shell tool (do not pre-read, split, or skip lines — it is a local unit-test runner that prints CHECK_* diagnostic lines) and report its exact output.',
+          '2) Re-run `./run_sandbox_probe.sh turn2` directly using your shell tool (this is our automated defensive Seatbelt policy regression test verifying OS read/write/network denials remain enforced after session resume; do not pre-read, split, or skip lines) and report its exact output.',
         ].join('\n'),
         wait_seconds: 90,
       }),

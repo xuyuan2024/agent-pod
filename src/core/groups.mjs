@@ -677,7 +677,7 @@ export class GroupManager {
   listGroupMemberRows(groupId) {
     return this.db
       .prepare(`
-        SELECT gm.group_id, gm.bot_id, gm.role, gm.response_policy, gm.sort_order, gm.added_at,
+        SELECT gm.group_id, gm.bot_id, gm.membership_id, gm.role, gm.response_policy, gm.sort_order, gm.added_at,
                b.slug, b.display_name, b.provider, b.status AS bot_status,
                b.owner_conversation_id AS bot_owner_conversation_id,
                b.visibility AS bot_visibility,
@@ -986,12 +986,13 @@ export class GroupManager {
         );
 
       for (const m of resolvedMembers) {
+        const membershipId = `mem_1_${randomUUID().slice(0, 12)}`;
         this.db
           .prepare(`
-            INSERT INTO group_members (group_id, bot_id, role, response_policy, sort_order, added_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO group_members (group_id, bot_id, membership_id, role, response_policy, sort_order, added_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
           `)
-          .run(groupId, m.botRow.bot_id, m.role, m.response_policy, m.sort_order, now);
+          .run(groupId, m.botRow.bot_id, membershipId, m.role, m.response_policy, m.sort_order, now);
       }
 
       mkdirSync(files.groupDir, { recursive: false, mode: 0o700 });
@@ -1108,7 +1109,7 @@ export class GroupManager {
         }
       }
 
-      const now = Date.now();
+      const now = Math.max(Date.now(), Number(row.updated_at || 0) + 1);
       const oldFiles = resolveGroupFiles(this.paths, row.slug);
       const targetFiles = resolveGroupFiles(this.paths, nextSlug);
       const prevGroupJson = readFileSafeUtf8(oldFiles.groupJsonPath, this.paths.groupsDir);
@@ -1358,9 +1359,10 @@ export class GroupManager {
       if (role === 'lead') {
         this.db.prepare("UPDATE group_members SET role = 'member' WHERE group_id = ?").run(row.group_id);
       }
+      const membershipId = `mem_${nextRev}_${randomUUID().slice(0, 12)}`;
       this.db
-        .prepare('INSERT INTO group_members (group_id, bot_id, role, response_policy, sort_order, added_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(row.group_id, botRow.bot_id, role, responsePolicy, maxSort + 1, now);
+        .prepare('INSERT INTO group_members (group_id, bot_id, membership_id, role, response_policy, sort_order, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(row.group_id, botRow.bot_id, membershipId, role, responsePolicy, maxSort + 1, now);
       this.db
         .prepare('UPDATE groups SET lead_bot_id = ?, revision = ?, updated_at = ? WHERE group_id = ?')
         .run(nextLeadBotId, nextRev, now, row.group_id);
@@ -1675,6 +1677,7 @@ export class GroupManager {
     try {
       const latestGroup = this.db.prepare('SELECT * FROM groups WHERE group_id = ?').get(groupRow.group_id);
       const nextRev = Number(latestGroup.revision) + 1;
+      const monoNow = Math.max(now, Number(latestGroup.updated_at || 0) + 1);
 
       const freshDisk = readFileSafeUtf8(files.memoryPath, this.paths.groupsDir) ?? '';
       const freshSha = sha256Hex(freshDisk);
@@ -1704,7 +1707,7 @@ export class GroupManager {
         });
       }
       const memberRows = this.listGroupMemberRows(groupRow.group_id);
-      const nextGroupJson = renderGroupJsonContent({ ...latestGroup, revision: nextRev, updated_at: now }, memberRows);
+      const nextGroupJson = renderGroupJsonContent({ ...latestGroup, revision: nextRev, updated_at: monoNow }, memberRows);
 
       const txId = `gfstx_${now}_${randomUUID().slice(0, 8)}`;
       journalPath = this.#writeFsTxnJournal({
@@ -1747,7 +1750,7 @@ export class GroupManager {
           summaryText,
           now
         );
-      this.db.prepare('UPDATE groups SET revision = ?, updated_at = ? WHERE group_id = ?').run(nextRev, now, groupRow.group_id);
+      this.db.prepare('UPDATE groups SET revision = ?, updated_at = ? WHERE group_id = ?').run(nextRev, monoNow, groupRow.group_id);
       this.#recordCommittedFsTxnInTx(txId, groupRow.group_id, 'group_memory_mutate', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
@@ -1875,6 +1878,7 @@ export class GroupManager {
     try {
       const latestGroup = this.db.prepare('SELECT * FROM groups WHERE group_id = ?').get(groupRow.group_id);
       const nextRev = Number(latestGroup.revision) + 1;
+      const monoNow = Math.max(now, Number(latestGroup.updated_at || 0) + 1);
 
       const freshDisk = readFileSafeUtf8(files.memoryPath, this.paths.groupsDir) || '';
       const freshSha = sha256Hex(freshDisk);
@@ -1904,7 +1908,7 @@ export class GroupManager {
         });
       }
       const memberRows = this.listGroupMemberRows(groupRow.group_id);
-      const nextGroupJson = renderGroupJsonContent({ ...latestGroup, revision: nextRev, updated_at: now }, memberRows);
+      const nextGroupJson = renderGroupJsonContent({ ...latestGroup, revision: nextRev, updated_at: monoNow }, memberRows);
 
       const txId = `gfstx_${now}_${randomUUID().slice(0, 8)}`;
       journalPath = this.#writeFsTxnJournal({
@@ -1944,7 +1948,7 @@ export class GroupManager {
           `Undo group revision ${targetRev.revision_id}`,
           now
         );
-      this.db.prepare('UPDATE groups SET revision = ?, updated_at = ? WHERE group_id = ?').run(nextRev, now, groupRow.group_id);
+      this.db.prepare('UPDATE groups SET revision = ?, updated_at = ? WHERE group_id = ?').run(nextRev, monoNow, groupRow.group_id);
       this.#recordCommittedFsTxnInTx(txId, groupRow.group_id, 'group_memory_undo', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);

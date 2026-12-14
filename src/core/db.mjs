@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -354,10 +354,11 @@ export function openStateDb(dbPath) {
     );
     CREATE INDEX IF NOT EXISTS idx_groups_owner ON groups(owner_conversation_id, status);
 
-    -- 14. Group membership keyed by immutable bot_id (survives Bot slug renames!)
+    -- 14. Group membership keyed by immutable bot_id (survives Bot slug renames!) + clock-independent membership_id epoch
     CREATE TABLE IF NOT EXISTS group_members (
       group_id TEXT NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
       bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+      membership_id TEXT NOT NULL DEFAULT '',
       role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('lead', 'member')),
       response_policy TEXT NOT NULL DEFAULT 'default' CHECK (response_policy IN ('default', 'mention', 'passive')),
       sort_order INTEGER NOT NULL DEFAULT 0,
@@ -502,6 +503,16 @@ function runMigrations(db, prevVersion) {
     if (!cursorCols.has('provider_session_id')) {
       db.exec('ALTER TABLE thread_member_cursors ADD COLUMN provider_session_id TEXT;');
     }
+
+    const gmCols = getColumnNames(db, 'group_members');
+    if (!gmCols.has('membership_id')) {
+      db.exec("ALTER TABLE group_members ADD COLUMN membership_id TEXT NOT NULL DEFAULT '';");
+    }
+    db.exec(`
+      UPDATE group_members
+      SET membership_id = 'mem_legacy_' || group_id || '_' || bot_id
+      WHERE membership_id IS NULL OR TRIM(membership_id) = '';
+    `);
 
     const inboxCols = getColumnNames(db, 'bot_inbox');
     if (!inboxCols.has('owner_conversation_id')) {
