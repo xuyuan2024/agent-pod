@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import {
-  mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync, renameSync, readdirSync,
+  mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, symlinkSync, renameSync, readdirSync, cpSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -579,7 +580,8 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     assert.equal(existsSync(corruptTxDir), true, 'Unrecoverable journal MUST remain on disk');
     rmSync(corruptTxDir, { recursive: true, force: true });
 
-    // Valid JSON manifest missing required `files` array (even when committed_fs_txns exists!) MUST fail-closed & NOT be deleted!
+    // Valid JSON manifest missing required `files` array (with valid base_revision AND committed_fs_txns receipt!)
+    // MUST specifically fail the `manifest.files` validation rule & NOT be silently deleted!
     const missingFilesTxDir = join(hub.paths.fsTxnDir, 'fstx_998_missing_files');
     mkdirSync(missingFilesTxDir, { recursive: true, mode: 0o700 });
     writeFileSync(
@@ -588,21 +590,34 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
         tx_id: 'fstx_998_missing_files',
         kind: 'memory_mutate',
         bot_id: portBotRow.bot_id,
+        base_revision: 1,
         committed_revision: 99,
         old_slug: '@portfolio',
         new_slug: '@portfolio',
         is_rename: false,
+        created_at: Date.now(),
       }) + '\n',
       { mode: 0o600 }
     );
+    // Insert real committed_fs_txns receipt first so we prove missing `files` fails BEFORE/EVEN WITH commit receipt!
+    const prepCommitHub = new AgentPodHub({ dataDir, enableTestMock: true });
+    const tempDbForReceipt = new DatabaseSync(prepCommitHub.paths.dbPath);
+    tempDbForReceipt
+      .prepare("INSERT OR REPLACE INTO committed_fs_txns (tx_id, bot_id, kind, created_at) VALUES ('fstx_998_missing_files', ?, 'memory_mutate', ?)")
+      .run(portBotRow.bot_id, Date.now());
+    tempDbForReceipt.close();
+
     const failMissingFilesHub = new AgentPodHub({ dataDir, enableTestMock: true });
     await assert.rejects(
       () => failMissingFilesHub.start(),
-      (err) => err.code === 'FS_TXN_RECOVERY_FAILED',
-      'Valid JSON manifest missing `files` MUST fail-closed and NOT silently clear!'
+      (err) => err.code === 'FS_TXN_RECOVERY_FAILED' && String(err.message).includes('manifest.files must be a non-empty array'),
+      'Valid JSON manifest missing `files` (even with committed_fs_txns receipt) MUST hit manifest.files validation and fail-closed!'
     );
     assert.equal(existsSync(missingFilesTxDir), true, 'Corrupt missing-files journal MUST NOT be deleted');
     rmSync(missingFilesTxDir, { recursive: true, force: true });
+    const cleanupDbReceipt = new DatabaseSync(prepCommitHub.paths.dbPath);
+    cleanupDbReceipt.prepare("DELETE FROM committed_fs_txns WHERE tx_id = 'fstx_998_missing_files'").run();
+    cleanupDbReceipt.close();
 
     // Uncommitted journal pointing at missing botDir MUST fail-closed & NOT silently skip/delete!
     const missingDirTx = join(hub.paths.fsTxnDir, 'fstx_997_missing_dir');
@@ -695,6 +710,125 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     }
     writeFileSync(portMemPath, memBeforeSabotage, { mode: 0o600 });
     hub.botManager.quarantinedBots.delete(portBotRow.bot_id);
+
+    // (f) Real production `bot_create` journal recovery (`base_revision: 0`):
+    //     (f1) Online rollback + crash uncommitted rollback + second-restart idempotency
+    //     (f2) Crash committed roll-forward + second-restart idempotency
+    const capturedRbRoot = join(baseDir, 'captured_create_rb');
+    mkdirSync(capturedRbRoot, { recursive: true });
+    let capturedRbTxName = null;
+    hub.db.function('capture_bot_create_rb', () => {
+      for (const entry of readdirSync(hub.paths.fsTxnDir)) {
+        if (!entry.startsWith('.')) {
+          capturedRbTxName = entry;
+          cpSync(join(hub.paths.fsTxnDir, entry), join(capturedRbRoot, entry), { recursive: true });
+        }
+      }
+      return 1;
+    });
+    hub.db.exec(`
+      CREATE TEMP TRIGGER trig_capture_abort_create
+      BEFORE INSERT ON committed_fs_txns
+      WHEN NEW.kind = 'bot_create'
+      BEGIN
+        SELECT capture_bot_create_rb();
+        SELECT RAISE(ABORT, 'SIMULATE_CREATE_ABORT');
+      END;
+    `);
+    await assert.rejects(
+      async () => mcp.call('bot_create', await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_real_create_rb', toolName: 'pod_bot_manage',
+        args: { action: 'create', slug: '@create_rb_bot', display_name: 'Rollback Bot', provider: 'mock', soul: 'rb soul' },
+        workspacePaths: [workspaceDir],
+      })),
+      (e) => e.code !== 'FS_COMPENSATION_FAILED' && String(e.message).includes('SIMULATE_CREATE_ABORT'),
+      'Real bot_create online rollback MUST succeed cleanly without hitting FS_COMPENSATION_FAILED!'
+    );
+    hub.db.exec('DROP TRIGGER trig_capture_abort_create;');
+    assert.ok(capturedRbTxName, 'Must have captured real production bot_create journal');
+    const capturedRbManifest = JSON.parse(readFileSync(join(capturedRbRoot, capturedRbTxName, 'manifest.json'), 'utf8'));
+    assert.equal(capturedRbManifest.kind, 'bot_create');
+    assert.equal(capturedRbManifest.base_revision, 0, 'Production bot_create manifest writes base_revision: 0');
+    assert.equal(existsSync(join(dataDir, 'bots', 'create_rb_bot')), false, 'Online rollback must delete created bot dir');
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
+
+    // Replay real uncommitted crash of that exact production bot_create journal + partial bot dir on disk
+    cpSync(join(capturedRbRoot, capturedRbTxName), join(hub.paths.fsTxnDir, capturedRbTxName), { recursive: true });
+    mkdirSync(join(dataDir, 'bots', 'create_rb_bot'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(dataDir, 'bots', 'create_rb_bot', 'SOUL.md'), 'partial crash', { mode: 0o600 });
+
+    await hub.stop();
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+    assert.equal(existsSync(join(dataDir, 'bots', 'create_rb_bot')), false, 'Startup recovery must roll back real uncommitted bot_create journal');
+    assert.equal(hub.db.prepare("SELECT 1 FROM bots WHERE slug = '@create_rb_bot'").get(), undefined);
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
+
+    // Second restart idempotency after uncommitted bot_create rollback
+    await hub.stop();
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+    assert.equal(existsSync(join(dataDir, 'bots', 'create_rb_bot')), false);
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
+
+    // (f2) Real production bot_create committed roll-forward + second-restart idempotency
+    const capturedRfRoot = join(baseDir, 'captured_create_rf');
+    mkdirSync(capturedRfRoot, { recursive: true });
+    let capturedRfTxName = null;
+    hub.db.function('capture_bot_create_rf', () => {
+      for (const entry of readdirSync(hub.paths.fsTxnDir)) {
+        if (!entry.startsWith('.')) {
+          capturedRfTxName = entry;
+          cpSync(join(hub.paths.fsTxnDir, entry), join(capturedRfRoot, entry), { recursive: true });
+        }
+      }
+      return 1;
+    });
+    hub.db.exec(`
+      CREATE TEMP TRIGGER trig_capture_rf_create
+      AFTER INSERT ON committed_fs_txns
+      WHEN NEW.kind = 'bot_create'
+      BEGIN
+        SELECT capture_bot_create_rf();
+      END;
+    `);
+    const createdRfBot = await mcp.call('bot_create', await mintViaHook({
+      dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_real_create_rf', toolName: 'pod_bot_manage',
+      args: { action: 'create', slug: '@create_rf_bot', display_name: 'Rollforward Bot', provider: 'mock', soul: 'rf soul line' },
+      workspacePaths: [workspaceDir],
+    }));
+    hub.db.exec('DROP TRIGGER trig_capture_rf_create;');
+    assert.equal(createdRfBot.bot.slug, '@create_rf_bot');
+    assert.ok(capturedRfTxName, 'Must have captured committed production bot_create journal');
+    const capturedRfManifest = JSON.parse(readFileSync(join(capturedRfRoot, capturedRfTxName, 'manifest.json'), 'utf8'));
+    assert.equal(capturedRfManifest.kind, 'bot_create');
+    assert.equal(capturedRfManifest.base_revision, 0);
+
+    const rfBotDir = join(dataDir, 'bots', 'create_rf_bot');
+    const expectedRfSoul = readFileSync(join(rfBotDir, 'SOUL.md'), 'utf8');
+    const expectedRfMem = readFileSync(join(rfBotDir, 'MEMORY.md'), 'utf8');
+    const expectedRfJson = readFileSync(join(rfBotDir, 'bot.json'), 'utf8');
+
+    // Simulate crash after SQLite COMMIT before filesystem flush/journal unlink
+    rmSync(rfBotDir, { recursive: true, force: true });
+    cpSync(join(capturedRfRoot, capturedRfTxName), join(hub.paths.fsTxnDir, capturedRfTxName), { recursive: true });
+
+    await hub.stop();
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+    assert.equal(readFileSync(join(rfBotDir, 'SOUL.md'), 'utf8'), expectedRfSoul, 'Committed bot_create roll-forward must restore SOUL.md byte-for-byte');
+    assert.equal(readFileSync(join(rfBotDir, 'MEMORY.md'), 'utf8'), expectedRfMem, 'Committed bot_create roll-forward must restore MEMORY.md byte-for-byte');
+    assert.equal(readFileSync(join(rfBotDir, 'bot.json'), 'utf8'), expectedRfJson, 'Committed bot_create roll-forward must restore bot.json byte-for-byte');
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
+
+    // Second restart idempotency after committed bot_create roll-forward
+    await hub.stop();
+    hub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await hub.start();
+    assert.equal(readFileSync(join(rfBotDir, 'SOUL.md'), 'utf8'), expectedRfSoul);
+    assert.equal(readFileSync(join(rfBotDir, 'MEMORY.md'), 'utf8'), expectedRfMem);
+    assert.equal(readFileSync(join(rfBotDir, 'bot.json'), 'utf8'), expectedRfJson);
+    assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
 
     // 9. P1-04 Live symlink AND dangling symlink rejection inside bots/
     symlinkSync(workspaceDir, join(dataDir, 'bots', 'symbot'));

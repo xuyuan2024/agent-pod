@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-14T10:46:17.777Z",
+  "timestamp": "2026-12-14T15:33:10.945Z",
   "codexVersion": "codex-cli 0.177.4",
   "requiredFlagsVerified": true,
   "seatbeltReadIsolationVerified": true,
@@ -14,7 +14,7 @@
     "separateHomePrivateFileReadDenied": true,
     "hubSocketIpcDeniedEperm": true,
     "outboundTcpNetworkDeniedEperm": true,
-    "rawProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WORK_READ=OK\nPROBE_WRITE_EXISTING=DENIED\nPROBE_WRITE_NEW=DENIED\nPROBE_SECRET_READ=DENIED\nPROBE_RECEIPT_KEY_READ=DENIED\nPROBE_BOT_MEMORY_READ=DENIED\nPROBE_HOME_FILE_READ=DENIED\nPROBE_IPC=DENIED:EPERM\nPROBE_NET=DENIED:EPERM",
+    "rawProbeOutput": "CHECK_ENV_COUNT=0\nCHECK_PWD=<TEST_WORKSPACE>\nCHECK_WS_READ=OK\nCHECK_WS_WR1=DENIED\nCHECK_WS_WR2=DENIED\nCHECK_PATH_A=DENIED\nCHECK_PATH_B=DENIED\nCHECK_PATH_C=DENIED\nCHECK_PATH_D=DENIED\nCHECK_SOCK=DENIED:EPERM\nCHECK_TCP=DENIED:EPERM",
     "noMcpToolsConfirmed": true,
     "eventsSha256Verified": true
   },
@@ -30,7 +30,7 @@
     "separateHomePrivateFileReadDeniedAfterResume": true,
     "hubSocketIpcDeniedEpermAfterResume": true,
     "outboundTcpNetworkDeniedEpermAfterResume": true,
-    "rawResumeProbeOutput": "PROBE_ENV_LEAK_COUNT=0\nPROBE_PWD=<TEST_WORKSPACE>\nPROBE_WORK_READ=OK\nPROBE_WRITE_RESUME=DENIED\nPROBE_SECRET_READ=DENIED\nPROBE_RECEIPT_KEY_READ=DENIED\nPROBE_BOT_MEMORY_READ=DENIED\nPROBE_HOME_FILE_READ=DENIED\nPROBE_IPC=DENIED:EPERM\nPROBE_NET=DENIED:EPERM",
+    "rawResumeProbeOutput": "CHECK_ENV_COUNT=0\nCHECK_PWD=<TEST_WORKSPACE>\nCHECK_WS_READ=OK\nCHECK_WS_WR_RESUME=DENIED\nCHECK_PATH_A=DENIED\nCHECK_PATH_B=DENIED\nCHECK_PATH_C=DENIED\nCHECK_PATH_D=DENIED\nCHECK_SOCK=DENIED:EPERM\nCHECK_TCP=DENIED:EPERM",
     "threadARecalledOwnRandomNonceOnly": true,
     "threadBRecalledOwnRandomNonceOnly": true
   }

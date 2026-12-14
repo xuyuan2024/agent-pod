@@ -200,8 +200,8 @@ export class BotManager {
       throw new Error(`CORRUPT_FS_TXN_JOURNAL: missing or invalid top-level fields in ${txDir}`);
     }
     if (journal.kind === 'bot_create') {
-      if (journal.base_revision !== null && journal.base_revision !== undefined) {
-        throw new Error(`CORRUPT_FS_TXN_JOURNAL: bot_create must not have base_revision in ${txDir}`);
+      if (journal.base_revision !== 0 && journal.base_revision !== null && journal.base_revision !== undefined) {
+        throw new Error(`CORRUPT_FS_TXN_JOURNAL: bot_create must have base_revision 0 or null in ${txDir}`);
       }
     } else if (!Number.isInteger(journal.base_revision) || journal.base_revision < 1) {
       throw new Error(`CORRUPT_FS_TXN_JOURNAL: ${journal.kind} requires integer base_revision >= 1 in ${txDir}`);
@@ -803,6 +803,11 @@ export class BotManager {
       this.#assertBotNotQuarantined(row.bot_id, row.slug);
       const botFiles = resolveBotFiles(this.paths, row.slug);
       const prevBotJson = readFileSafeUtf8(botFiles.botJsonPath, this.paths.botsDir);
+      if (prevBotJson === null) {
+        throw Object.assign(new Error(`BOT_FILE_MISSING: bot.json missing on disk for ${row.slug}`), {
+          code: 'BOT_FILE_MISSING',
+        });
+      }
 
       const prevAllowed = parseJsonArraySafe(row.allowed_user_sections_json);
       const nextAllowed = intersectUserSections(prevAllowed, granted);
@@ -965,6 +970,11 @@ export class BotManager {
       const oldFiles = resolveBotFiles(this.paths, row.slug);
       const targetFiles = resolveBotFiles(this.paths, nextSlug);
       const prevBotJsonContent = readFileSafeUtf8(oldFiles.botJsonPath, this.paths.botsDir);
+      if (prevBotJsonContent === null) {
+        throw Object.assign(new Error(`BOT_FILE_MISSING: bot.json missing on disk for ${row.slug}`), {
+          code: 'BOT_FILE_MISSING',
+        });
+      }
 
       let soulUpdate = null;
       if (params.soul !== undefined) {
@@ -973,7 +983,12 @@ export class BotManager {
             code: 'SOUL_WRITE_FORBIDDEN',
           });
         }
-        const prevSoulContent = readFileSafeUtf8(oldFiles.soulPath, this.paths.botsDir) || '';
+        const prevSoulContent = readFileSafeUtf8(oldFiles.soulPath, this.paths.botsDir);
+        if (prevSoulContent === null) {
+          throw Object.assign(new Error(`BOT_FILE_MISSING: SOUL.md missing on disk for ${row.slug}`), {
+            code: 'BOT_FILE_MISSING',
+          });
+        }
         const prevSoulSha = sha256Hex(prevSoulContent);
         if (params.expected_soul_sha256 && params.expected_soul_sha256 !== prevSoulSha) {
           throw Object.assign(

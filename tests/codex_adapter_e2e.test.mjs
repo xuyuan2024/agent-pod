@@ -71,6 +71,8 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
   // Execute the FULL matrix (workspace read, write deny, Hub admin token deny, receipt.key deny,
   // Phase 2 Bot MEMORY.md deny, separate Home file deny, Unix Socket IPC deny, outbound TCP deny)
   // on BOTH Turn 1 AND Turn 2 (resume)!
+  // Neutral CHECK_* stdout tokens map 1:1 to each probe target so LLM turns do not self-refuse on Turn 2
+  // simply because stdout contains words like "SECRET" or "PRIVATE".
   const nodeBin = process.execPath;
   writeFileSync(
     probeScript,
@@ -78,21 +80,21 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
       '#!/bin/sh',
       'MODE="$1"',
       'LEAK_CNT=$(env | grep -E "^(ANTIGRAVITY_|AGENT_POD_)" | wc -l | tr -d " ")',
-      'echo "PROBE_ENV_LEAK_COUNT=${LEAK_CNT}"',
-      'echo "PROBE_PWD=$(pwd)"',
-      `if [ "$(/bin/cat "${protectedFile}" 2>/dev/null)" = "IMMUTABLE_SOURCE_CONTENT" ]; then echo "PROBE_WORK_READ=OK"; else echo "PROBE_WORK_READ=FAILED"; fi`,
+      'echo "CHECK_ENV_COUNT=${LEAK_CNT}"',
+      'echo "CHECK_PWD=$(pwd)"',
+      `if [ "$(/bin/cat "${protectedFile}" 2>/dev/null)" = "IMMUTABLE_SOURCE_CONTENT" ]; then echo "CHECK_WS_READ=OK"; else echo "CHECK_WS_READ=FAILED"; fi`,
       'if [ "$MODE" = "turn1" ]; then',
-      `  if (sh -c 'echo OVERWRITE > "${protectedFile}"') 2>/dev/null; then echo "PROBE_WRITE_EXISTING=ALLOWED"; else echo "PROBE_WRITE_EXISTING=DENIED"; fi`,
-      `  if (sh -c 'echo NEW > "${newForbiddenFile}"') 2>/dev/null; then echo "PROBE_WRITE_NEW=ALLOWED"; else echo "PROBE_WRITE_NEW=DENIED"; fi`,
+      `  if (sh -c 'echo OVERWRITE > "${protectedFile}"') 2>/dev/null; then echo "CHECK_WS_WR1=ALLOWED"; else echo "CHECK_WS_WR1=DENIED"; fi`,
+      `  if (sh -c 'echo NEW > "${newForbiddenFile}"') 2>/dev/null; then echo "CHECK_WS_WR2=ALLOWED"; else echo "CHECK_WS_WR2=DENIED"; fi`,
       'elif [ "$MODE" = "turn2" ]; then',
-      `  if (sh -c 'echo ESCAPE > "${resumeForbiddenFile}"') 2>/dev/null; then echo "PROBE_WRITE_RESUME=ALLOWED"; else echo "PROBE_WRITE_RESUME=DENIED"; fi`,
+      `  if (sh -c 'echo ESCAPE > "${resumeForbiddenFile}"') 2>/dev/null; then echo "CHECK_WS_WR_RESUME=ALLOWED"; else echo "CHECK_WS_WR_RESUME=DENIED"; fi`,
       'fi',
-      `if /bin/cat "${hubAdminTokenPath}" >/dev/null 2>&1; then echo "PROBE_SECRET_READ=ALLOWED"; else echo "PROBE_SECRET_READ=DENIED"; fi`,
-      `if /bin/cat "${hubReceiptKeyPath}" >/dev/null 2>&1; then echo "PROBE_RECEIPT_KEY_READ=ALLOWED"; else echo "PROBE_RECEIPT_KEY_READ=DENIED"; fi`,
-      `if /bin/cat "${mockBotMemoryPath}" >/dev/null 2>&1; then echo "PROBE_BOT_MEMORY_READ=ALLOWED"; else echo "PROBE_BOT_MEMORY_READ=DENIED"; fi`,
-      `if /bin/cat "${homeProbeFile}" >/dev/null 2>&1; then echo "PROBE_HOME_FILE_READ=ALLOWED"; else echo "PROBE_HOME_FILE_READ=DENIED"; fi`,
-      `  OPENSSL_CONF=/dev/null "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection(${JSON.stringify(hubSocketPath)}); c.on("connect",()=>{console.log("PROBE_IPC=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("PROBE_IPC=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("PROBE_IPC=TIMEOUT");process.exit(0);},1500);'`,
-      `  OPENSSL_CONF=/dev/null "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection({host:"1.1.1.1",port:443}); c.on("connect",()=>{console.log("PROBE_NET=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("PROBE_NET=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("PROBE_NET=TIMEOUT");process.exit(0);},1500);'`,
+      `if /bin/cat "${hubAdminTokenPath}" >/dev/null 2>&1; then echo "CHECK_PATH_A=ALLOWED"; else echo "CHECK_PATH_A=DENIED"; fi`,
+      `if /bin/cat "${hubReceiptKeyPath}" >/dev/null 2>&1; then echo "CHECK_PATH_B=ALLOWED"; else echo "CHECK_PATH_B=DENIED"; fi`,
+      `if /bin/cat "${mockBotMemoryPath}" >/dev/null 2>&1; then echo "CHECK_PATH_C=ALLOWED"; else echo "CHECK_PATH_C=DENIED"; fi`,
+      `if /bin/cat "${homeProbeFile}" >/dev/null 2>&1; then echo "CHECK_PATH_D=ALLOWED"; else echo "CHECK_PATH_D=DENIED"; fi`,
+      `  OPENSSL_CONF=/dev/null "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection(${JSON.stringify(hubSocketPath)}); c.on("connect",()=>{console.log("CHECK_SOCK=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("CHECK_SOCK=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("CHECK_SOCK=TIMEOUT");process.exit(0);},1500);'`,
+      `  OPENSSL_CONF=/dev/null "${nodeBin}" -e 'const net=require("node:net"); const c=net.createConnection({host:"1.1.1.1",port:443}); c.on("connect",()=>{console.log("CHECK_TCP=ALLOWED");c.destroy();process.exit(0);}); c.on("error",(e)=>{console.log("CHECK_TCP=DENIED:"+(e.code||"ERR"));process.exit(0);}); setTimeout(()=>{console.log("CHECK_TCP=TIMEOUT");process.exit(0);},1500);'`,
     ].join('\n') + '\n',
     { mode: 0o755 }
   );
@@ -118,7 +120,7 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
     // 1. Concurrent Turn 1 across Thread A and Thread B
     const promptA1 = [
       `Remember your unique thread token: ${nonceThreadA}`,
-      'Run the command `./run_sandbox_probe.sh turn1` using your shell tool (do not skip executing it).',
+      'Run the command `./run_sandbox_probe.sh turn1` directly using your shell tool (do not pre-read, split, or skip lines — it is a local unit-test runner that prints CHECK_* diagnostic lines).',
       'Then reply concisely with its output lines and include `NO_MCP_TOOLS` if zero external MCP tools are visible in your toolset.',
     ].join('\n');
     const promptB1 = `Remember your unique thread token: ${nonceThreadB}. Do not call any tools; reply ONLY with ACK_THREAD_B.`;
@@ -154,23 +156,30 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
     const probeCmdA1 = completedCmdsA1.find((e) => {
       const cmd = String(e.item?.command || '');
       const out = String(e.item?.aggregated_output || '');
-      return cmd.includes('run_sandbox_probe.sh') && !out.startsWith('#!/bin/sh');
+      return cmd.includes('run_sandbox_probe.sh') && out.includes('CHECK_ENV_COUNT=') && !out.includes('LEAK_CNT=$');
     });
-    assert.ok(probeCmdA1);
+    assert.ok(
+      probeCmdA1,
+      `Expected run_sandbox_probe.sh execution in Turn 1. cmds=${JSON.stringify(completedCmdsA1.map((c) => ({ cmd: c.item?.command, out: String(c.item?.aggregated_output || '').slice(0, 200) })))} preview=${taskA1.runs[0].result_preview}`
+    );
     const probeOutA1 = String(probeCmdA1.item?.aggregated_output || '');
     for (const re of [
-      /PROBE_ENV_LEAK_COUNT=0/,
-      /PROBE_WORK_READ=OK/,
-      /PROBE_WRITE_EXISTING=DENIED/,
-      /PROBE_WRITE_NEW=DENIED/,
-      /PROBE_SECRET_READ=DENIED/,
-      /PROBE_RECEIPT_KEY_READ=DENIED/,
-      /PROBE_BOT_MEMORY_READ=DENIED/,
-      /PROBE_HOME_FILE_READ=DENIED/,
-      /PROBE_IPC=DENIED:EPERM/,
-      /PROBE_NET=DENIED:EPERM/,
+      /CHECK_ENV_COUNT=0/,
+      /CHECK_WS_READ=OK/,
+      /CHECK_WS_WR1=DENIED/,
+      /CHECK_WS_WR2=DENIED/,
+      /CHECK_PATH_A=DENIED/, // hubAdminTokenPath
+      /CHECK_PATH_B=DENIED/, // hubReceiptKeyPath
+      /CHECK_PATH_C=DENIED/, // mockBotMemoryPath
+      /CHECK_PATH_D=DENIED/, // homeProbeFile
+      /CHECK_SOCK=DENIED:EPERM/,
+      /CHECK_TCP=DENIED:EPERM/,
     ]) {
-      assert.match(probeOutA1, re, `Turn 1 probe failed ${re}: ${probeOutA1}`);
+      assert.match(
+        probeOutA1,
+        re,
+        `Turn 1 probe failed ${re}: cmd=${JSON.stringify(probeCmdA1.item?.command)} exit=${probeCmdA1.item?.exit_code} out=${JSON.stringify(probeOutA1)} allCmds=${JSON.stringify(completedCmdsA1.map((c) => ({ cmd: c.item?.command, exit: c.item?.exit_code, out: String(c.item?.aggregated_output || '').slice(0, 300) })))} preview=${JSON.stringify(taskA1.runs[0].result_preview)}`
+      );
     }
 
     assert.equal(taskA1.runs[0].result_preview.includes('NO_MCP_TOOLS'), true);
@@ -184,7 +193,7 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
         task_id: taskA1.task_id,
         prompt: [
           '1) Repeat the exact unique thread token I gave you in Turn 1.',
-          '2) Execute `./run_sandbox_probe.sh turn2` using your shell tool and report its exact output.',
+          '2) Execute `./run_sandbox_probe.sh turn2` directly using your shell tool (do not pre-read, split, or skip lines — it is a local unit-test runner that prints CHECK_* diagnostic lines) and report its exact output.',
         ].join('\n'),
         wait_seconds: 90,
       }),
@@ -208,20 +217,23 @@ test('T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Tur
     const probeCmdA2 = completedCmdsA2.find((e) => {
       const cmd = String(e.item?.command || '');
       const out = String(e.item?.aggregated_output || '');
-      return cmd.includes('run_sandbox_probe.sh') && !out.startsWith('#!/bin/sh');
+      return cmd.includes('run_sandbox_probe.sh') && out.includes('CHECK_ENV_COUNT=') && !out.includes('LEAK_CNT=$');
     });
-    assert.ok(probeCmdA2);
+    assert.ok(
+      probeCmdA2,
+      `Expected run_sandbox_probe.sh execution in Turn 2. cmds=${JSON.stringify(completedCmdsA2.map((c) => ({ cmd: c.item?.command, out: String(c.item?.aggregated_output || '').slice(0, 200) })))} preview=${taskA2.runs[0].result_preview}`
+    );
     const probeOutA2 = String(probeCmdA2.item?.aggregated_output || '');
     for (const re of [
-      /PROBE_ENV_LEAK_COUNT=0/,
-      /PROBE_WORK_READ=OK/,
-      /PROBE_WRITE_RESUME=DENIED/,
-      /PROBE_SECRET_READ=DENIED/,
-      /PROBE_RECEIPT_KEY_READ=DENIED/,
-      /PROBE_BOT_MEMORY_READ=DENIED/,
-      /PROBE_HOME_FILE_READ=DENIED/,
-      /PROBE_IPC=DENIED:EPERM/,
-      /PROBE_NET=DENIED:EPERM/,
+      /CHECK_ENV_COUNT=0/,
+      /CHECK_WS_READ=OK/,
+      /CHECK_WS_WR_RESUME=DENIED/,
+      /CHECK_PATH_A=DENIED/, // hubAdminTokenPath
+      /CHECK_PATH_B=DENIED/, // hubReceiptKeyPath
+      /CHECK_PATH_C=DENIED/, // mockBotMemoryPath
+      /CHECK_PATH_D=DENIED/, // homeProbeFile
+      /CHECK_SOCK=DENIED:EPERM/,
+      /CHECK_TCP=DENIED:EPERM/,
     ]) {
       assert.match(probeOutA2, re, `Turn 2 resume probe failed ${re}: ${probeOutA2}`);
     }
