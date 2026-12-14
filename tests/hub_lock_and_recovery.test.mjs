@@ -1072,7 +1072,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   await hubV1.start();
 
   try {
-    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '8');
+    assert.equal(hubV1.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '9');
     assert.equal(hubV1.db.prepare("SELECT origin FROM tasks WHERE task_id = 'tsk_pure_a'").get().origin, 'local_admin');
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM task_runs WHERE task_id = 'tsk_pure_a'").get().c, 2);
     assert.equal(hubV1.db.prepare("SELECT COUNT(*) as c FROM delivery_outbox WHERE task_id = 'tsk_pure_a'").get().c, 1);
@@ -1213,7 +1213,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4Check = new AgentPodHub({ dataDir: dataDirV3, enableTestMock: true });
   await hubV4Check.start();
   try {
-    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '8');
+    assert.equal(hubV4Check.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '9');
     const phase2Tables = new Set(
       hubV4Check.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
     );
@@ -1320,7 +1320,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4First = new AgentPodHub({ dataDir: dataDirV4, enableTestMock: true });
   await hubV4First.start();
   try {
-    assert.equal(hubV4First.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '8');
+    assert.equal(hubV4First.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '9');
     const migratedPs = hubV4First.db.prepare("SELECT member_key, bot_slug, status FROM provider_sessions WHERE binding_id = 'ps_v4'").get();
     assert.equal(migratedPs.member_key, '@mock', 'v4->v8 migration must backfill built-in provider_sessions.member_key');
     assert.equal(migratedPs.status, 'ACTIVE');
@@ -1336,7 +1336,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   const hubV4Reopen = new AgentPodHub({ dataDir: dataDirV4, enableTestMock: true });
   await hubV4Reopen.start();
   try {
-    assert.equal(hubV4Reopen.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '8');
+    assert.equal(hubV4Reopen.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '9');
     const reopenedPsV4 = hubV4Reopen.db.prepare("SELECT member_key, bot_slug, status FROM provider_sessions WHERE binding_id = 'ps_v4'").get();
     assert.equal(reopenedPsV4.member_key, '@mock');
     assert.equal(reopenedPsV4.status, 'ACTIVE');
@@ -1469,7 +1469,7 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
   v5Db.close();
 
   const assertV5MigratedSessions = (db, phaseLabel) => {
-    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '8');
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '9');
     const psKnown = { ...db.prepare("SELECT bot_id, member_key, bot_slug, status FROM provider_sessions WHERE binding_id = 'ps_v5_with_run'").get() };
     assert.deepEqual(psKnown, { bot_id: 'bot_A', member_key: 'bot_A', bot_slug: '@portfolio', status: 'ACTIVE' }, `${phaseLabel}: ps_v5_with_run`);
 
@@ -1602,23 +1602,49 @@ test('T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 correcti
     );
   `);
   v6Db.prepare("INSERT INTO schema_meta VALUES ('schema_version', '6')").run();
-  // bot_wrong created at t=1 (valid timestamp <= session created_at=5!), erroneously assigned by v6 slug backfill without task_runs proof!
+  // Case 1: bot_wrong created at t=1 (valid timestamp <= session created_at=5!), erroneously assigned by v6 slug backfill without task_runs proof!
   v6Db.prepare("INSERT INTO bots VALUES ('bot_wrong', '@investor', 'Wrong', 'mock', 'ACTIVE', 'conv-v6', 'owner_only', 'readonly', '[]', '[]', '', 1, 1, 1, 1)").run();
   v6Db.prepare("INSERT INTO threads VALUES ('thr_v6_bad', 'Group', 'group', '@investor,@other', NULL, 'conv-v6', ?, 'ACTIVE', '', 5, 5)").run(workspaceDir);
   v6Db.prepare("INSERT INTO provider_sessions VALUES ('ps_v6_bad', 'thr_v6_bad', 'bot_wrong', 'bot_wrong', '@investor', 'mock', '12345678-1111-4222-8333-444444444444', 'native', 'ACTIVE', 1, 5, 5)").run();
+  // Case 2 (Codex Phase 2.1.2 Step 0->Step 3 counterexample!):
+  // owner_type='bot', bot_id='bot_alpha', historical session has bot_id='bot_beta', bot_slug='@beta', zero task_runs, valid timestamps!
+  // Step 0 clears bot_beta, and Step 3 MUST remember pre-Step-0 evidence and NEVER rebind to bot_alpha!
+  v6Db.prepare("INSERT INTO bots VALUES ('bot_alpha', '@alpha', 'Alpha', 'mock', 'ACTIVE', 'conv-v6', 'owner_only', 'readonly', '[]', '[]', '', 1, 1, 1, 1)").run();
+  v6Db.prepare("INSERT INTO bots VALUES ('bot_beta', '@beta', 'Beta', 'mock', 'ACTIVE', 'conv-v6', 'owner_only', 'readonly', '[]', '[]', '', 1, 1, 1, 1)").run();
+  v6Db.prepare("INSERT INTO threads VALUES ('thr_v6_a_with_b', 'Bot A Thread', 'bot', '@alpha', 'bot_alpha', 'conv-v6', ?, 'ACTIVE', '', 5, 5)").run(workspaceDir);
+  v6Db.prepare("INSERT INTO provider_sessions VALUES ('ps_v6_a_with_b', 'thr_v6_a_with_b', 'bot_beta', 'bot_beta', '@beta', 'mock', '87654321-1111-4222-8333-444444444444', 'native', 'ACTIVE', 1, 5, 5)").run();
   v6Db.close();
+
+  const assertV6Corrected = (db, label) => {
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '9');
+    const fixed = { ...db.prepare("SELECT bot_id, member_key, status FROM provider_sessions WHERE binding_id = 'ps_v6_bad'").get() };
+    assert.deepEqual(
+      fixed,
+      { bot_id: null, member_key: 'legacy_unverified:ps_v6_bad', status: 'INVALIDATED' },
+      `${label}: v6->v9 corrective sweep MUST invalidate misattributed v6 session`
+    );
+    const fixedAB = { ...db.prepare("SELECT bot_id, member_key, bot_slug, status FROM provider_sessions WHERE binding_id = 'ps_v6_a_with_b'").get() };
+    assert.deepEqual(
+      fixedAB,
+      { bot_id: null, member_key: 'legacy_unverified:ps_v6_a_with_b', bot_slug: '@beta', status: 'INVALIDATED' },
+      `${label}: Step 0 clearing bot_beta MUST NOT allow Step 3 to misattribute session to bot_alpha!`
+    );
+  };
 
   const hubV6Fix = new AgentPodHub({ dataDir: dataDirV6, enableTestMock: true });
   await hubV6Fix.start();
   try {
-    const fixed = { ...hubV6Fix.db.prepare("SELECT bot_id, member_key, status FROM provider_sessions WHERE binding_id = 'ps_v6_bad'").get() };
-    assert.deepEqual(
-      fixed,
-      { bot_id: null, member_key: 'legacy_unverified:ps_v6_bad', status: 'INVALIDATED' },
-      'v6->v8 corrective sweep MUST invalidate misattributed v6 session even when timestamps were valid!'
-    );
+    assertV6Corrected(hubV6Fix.db, 'v6_first_open');
   } finally {
     await hubV6Fix.stop();
+  }
+
+  const hubV6Reopen = new AgentPodHub({ dataDir: dataDirV6, enableTestMock: true });
+  await hubV6Reopen.start();
+  try {
+    assertV6Corrected(hubV6Reopen.db, 'v6_second_reopen');
+  } finally {
+    await hubV6Reopen.stop();
   }
 
   // --- Part D (F-05 / P2-05): TRUE zero-write fail-closed rejection of future schema version (> SCHEMA_VERSION)! ---

@@ -1,5 +1,5 @@
 import { mkdirSync, renameSync, chmodSync, rmSync, readdirSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
 import {
@@ -181,6 +181,73 @@ export class BotManager {
    *     - Otherwise ROLL BACK directory rename and per-file `prev_*.blob` contents, verifying SHA-256!
    * Never silently swallows errors — throws on any failure while keeping the journal intact on disk!
    */
+  #validateFsTxnManifest(journal, txDir) {
+    if (!journal || typeof journal !== 'object' || Array.isArray(journal)) {
+      throw new Error(`CORRUPT_FS_TXN_JOURNAL: manifest must be a JSON object in ${txDir}`);
+    }
+    const validKinds = new Set(['bot_create', 'bot_update', 'bot_grant', 'memory_mutate', 'memory_undo']);
+    if (
+      typeof journal.tx_id !== 'string' || !journal.tx_id ||
+      journal.tx_id !== basename(txDir) ||
+      !validKinds.has(journal.kind) ||
+      typeof journal.bot_id !== 'string' || !journal.bot_id.startsWith('bot_') ||
+      typeof journal.old_slug !== 'string' || !journal.old_slug ||
+      typeof journal.new_slug !== 'string' || !journal.new_slug ||
+      typeof journal.is_rename !== 'boolean' ||
+      (journal.old_slug !== journal.new_slug) !== journal.is_rename ||
+      !Number.isInteger(journal.committed_revision) || journal.committed_revision < 1
+    ) {
+      throw new Error(`CORRUPT_FS_TXN_JOURNAL: missing or invalid top-level fields in ${txDir}`);
+    }
+    if (journal.kind === 'bot_create') {
+      if (journal.base_revision !== null && journal.base_revision !== undefined) {
+        throw new Error(`CORRUPT_FS_TXN_JOURNAL: bot_create must not have base_revision in ${txDir}`);
+      }
+    } else if (!Number.isInteger(journal.base_revision) || journal.base_revision < 1) {
+      throw new Error(`CORRUPT_FS_TXN_JOURNAL: ${journal.kind} requires integer base_revision >= 1 in ${txDir}`);
+    }
+    if (!Array.isArray(journal.files) || journal.files.length === 0) {
+      throw new Error(`CORRUPT_FS_TXN_JOURNAL: manifest.files must be a non-empty array in ${txDir}`);
+    }
+    const allowedRelNames = new Set(['SOUL.md', 'MEMORY.md', 'bot.json']);
+    const validBlobName = (n) => typeof n === 'string' && n !== '.' && n !== '..' && /^[a-zA-Z0-9._-]+$/.test(n);
+    const seenRel = new Set();
+    for (const f of journal.files) {
+      if (
+        !f || typeof f !== 'object' ||
+        !allowedRelNames.has(f.rel_name) ||
+        seenRel.has(f.rel_name) ||
+        !validBlobName(f.next_blob) ||
+        typeof f.next_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.next_sha256)
+      ) {
+        throw new Error(`CORRUPT_FS_TXN_JOURNAL: invalid file entry in ${txDir}`);
+      }
+      seenRel.add(f.rel_name);
+      if (f.prev_blob !== null && f.prev_blob !== undefined) {
+        if (
+          !validBlobName(f.prev_blob) ||
+          typeof f.prev_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.prev_sha256)
+        ) {
+          throw new Error(`CORRUPT_FS_TXN_JOURNAL: invalid prev_blob metadata for ${f.rel_name} in ${txDir}`);
+        }
+      } else if (journal.kind !== 'bot_create') {
+        throw new Error(`CORRUPT_FS_TXN_JOURNAL: ${journal.kind} requires prev_blob for ${f.rel_name} in ${txDir}`);
+      }
+    }
+    const requiredByKind = {
+      bot_create: ['SOUL.md', 'MEMORY.md', 'bot.json'],
+      bot_update: ['bot.json'],
+      bot_grant: ['bot.json'],
+      memory_mutate: ['MEMORY.md'],
+      memory_undo: ['MEMORY.md'],
+    };
+    for (const reqFile of requiredByKind[journal.kind]) {
+      if (!seenRel.has(reqFile)) {
+        throw new Error(`CORRUPT_FS_TXN_JOURNAL: kind=${journal.kind} missing required file "${reqFile}" in ${txDir}`);
+      }
+    }
+  }
+
   reconcileSingleFsTransaction(txDir) {
     assertContainedInDir(txDir, this.paths.fsTxnDir);
     const manifestPath = join(txDir, 'manifest.json');
@@ -189,9 +256,7 @@ export class BotManager {
       throw new Error(`CORRUPT_FS_TXN_JOURNAL: missing manifest.json in ${txDir}`);
     }
     const journal = JSON.parse(rawManifest);
-    if (!journal?.tx_id || !journal?.bot_id || !journal?.old_slug) {
-      throw new Error(`CORRUPT_FS_TXN_JOURNAL: malformed manifest in ${txDir}`);
-    }
+    this.#validateFsTxnManifest(journal, txDir);
 
     const commitReceipt = this.db
       .prepare('SELECT 1 FROM committed_fs_txns WHERE tx_id = ?')
@@ -199,7 +264,7 @@ export class BotManager {
     const dbCommitted = Boolean(commitReceipt);
 
     const oldFiles = resolveBotFiles(this.paths, journal.old_slug);
-    const newFiles = resolveBotFiles(this.paths, journal.new_slug || journal.old_slug);
+    const newFiles = resolveBotFiles(this.paths, journal.new_slug);
 
     if (dbCommitted) {
       if (journal.kind === 'bot_create') {
@@ -209,16 +274,24 @@ export class BotManager {
         }
         if (lstatOrNull(newFiles.checksDir) === null) mkdirSync(newFiles.checksDir, { recursive: true, mode: 0o700 });
         if (lstatOrNull(newFiles.skillsDir) === null) mkdirSync(newFiles.skillsDir, { recursive: true, mode: 0o700 });
-      } else if (journal.is_rename) {
-        const oldExists = lstatOrNull(oldFiles.botDir) !== null;
-        const newExists = lstatOrNull(newFiles.botDir) !== null;
-        if (oldExists && !newExists) {
-          assertPathNoSymlink(oldFiles.botDir);
-          renameSync(oldFiles.botDir, newFiles.botDir);
+      } else {
+        if (journal.is_rename) {
+          const oldExists = lstatOrNull(oldFiles.botDir) !== null;
+          const newExists = lstatOrNull(newFiles.botDir) !== null;
+          if (oldExists && newExists) {
+            throw new Error(`FS_ROLLFORWARD_AMBIGUOUS_DIR: both old and new botDir exist for committed ${journal.tx_id}`);
+          }
+          if (oldExists && !newExists) {
+            assertPathNoSymlink(oldFiles.botDir);
+            renameSync(oldFiles.botDir, newFiles.botDir);
+          }
+        }
+        if (lstatOrNull(newFiles.botDir) === null) {
+          throw new Error(`FS_ROLLFORWARD_MISSING_DIR: target botDir missing for committed ${journal.tx_id} (${newFiles.botDir})`);
         }
       }
 
-      for (const f of journal.files || []) {
+      for (const f of journal.files) {
         const nextContent = readFileSafeUtf8(join(txDir, f.next_blob), this.paths.fsTxnDir);
         if (nextContent === null || sha256Hex(nextContent) !== f.next_sha256) {
           throw new Error(`CORRUPT_FS_TXN_BLOB: next blob integrity failed for ${f.rel_name}`);
@@ -236,7 +309,6 @@ export class BotManager {
     }
 
     // NOT COMMITTED in `committed_fs_txns`:
-    // Guard against stale uncommitted tx_A clobbering a later committed tx_B!
     const currentBotRow = this.db
       .prepare('SELECT bot_id, slug, revision FROM bots WHERE bot_id = ?')
       .get(journal.bot_id);
@@ -246,12 +318,19 @@ export class BotManager {
       journal.base_revision !== null &&
       Number(currentBotRow.revision) > Number(journal.base_revision)
     ) {
-      // Another newer transaction already committed on this Bot! Verify none of tx_A's uncommitted blobs are live.
       const curFiles = resolveBotFiles(this.paths, currentBotRow.slug);
-      for (const f of journal.files || []) {
+      if (lstatOrNull(curFiles.botDir) === null) {
+        throw new Error(`FS_INTERLEAVED_MISSING_DIR: current botDir missing while checking stale ${journal.tx_id}`);
+      }
+      for (const f of journal.files) {
         const livePath = assertContainedInDir(join(curFiles.botDir, f.rel_name), this.paths.botsDir);
         const liveContent = readFileSafeUtf8(livePath, this.paths.botsDir);
-        if (liveContent !== null && sha256Hex(liveContent) === f.next_sha256 && f.next_sha256 !== f.prev_sha256) {
+        if (liveContent === null) {
+          throw new Error(
+            `FS_INTERLEAVED_MISSING_FILE: ${f.rel_name} missing on disk while checking stale ${journal.tx_id}`
+          );
+        }
+        if (sha256Hex(liveContent) === f.next_sha256 && f.next_sha256 !== f.prev_sha256) {
           throw new Error(
             `FS_INTERLEAVED_CONFLICT: uncommitted ${journal.tx_id} payload still on disk while DB moved to rev ${currentBotRow.revision}`
           );
@@ -269,21 +348,25 @@ export class BotManager {
     } else {
       const oldExists = lstatOrNull(oldFiles.botDir) !== null;
       const newExists = lstatOrNull(newFiles.botDir) !== null;
+      if (!oldExists && !newExists) {
+        throw new Error(`FS_ROLLBACK_MISSING_DIR: neither old nor new botDir exists for uncommitted ${journal.tx_id}`);
+      }
+      if (journal.is_rename && oldExists && newExists) {
+        throw new Error(`FS_ROLLBACK_AMBIGUOUS_DIR: both old and new botDir exist for uncommitted ${journal.tx_id}`);
+      }
       const activeDir = (journal.is_rename && newExists && !oldExists) ? newFiles.botDir : oldFiles.botDir;
 
-      if (lstatOrNull(activeDir) !== null) {
-        for (const f of journal.files || []) {
-          const filePath = assertContainedInDir(join(activeDir, f.rel_name), this.paths.botsDir);
-          if (f.prev_blob) {
-            const prevContent = readFileSafeUtf8(join(txDir, f.prev_blob), this.paths.fsTxnDir);
-            if (prevContent === null || sha256Hex(prevContent) !== f.prev_sha256) {
-              throw new Error(`CORRUPT_FS_TXN_BLOB: prev blob integrity failed for ${f.rel_name}`);
-            }
-            writeFileAtomicSecure(filePath, prevContent, this.paths.botsDir);
-            const verify = readFileSafeUtf8(filePath, this.paths.botsDir);
-            if (verify === null || sha256Hex(verify) !== f.prev_sha256) {
-              throw new Error(`FS_ROLLBACK_SHA_MISMATCH: ${f.rel_name}`);
-            }
+      for (const f of journal.files) {
+        const filePath = assertContainedInDir(join(activeDir, f.rel_name), this.paths.botsDir);
+        if (f.prev_blob) {
+          const prevContent = readFileSafeUtf8(join(txDir, f.prev_blob), this.paths.fsTxnDir);
+          if (prevContent === null || sha256Hex(prevContent) !== f.prev_sha256) {
+            throw new Error(`CORRUPT_FS_TXN_BLOB: prev blob integrity failed for ${f.rel_name}`);
+          }
+          writeFileAtomicSecure(filePath, prevContent, this.paths.botsDir);
+          const verify = readFileSafeUtf8(filePath, this.paths.botsDir);
+          if (verify === null || sha256Hex(verify) !== f.prev_sha256) {
+            throw new Error(`FS_ROLLBACK_SHA_MISMATCH: ${f.rel_name}`);
           }
         }
       }

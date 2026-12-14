@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -476,19 +476,23 @@ function runMigrations(db, prevVersion) {
       DROP INDEX IF EXISTS idx_provider_sessions_one_active_member;
     `);
 
-    // F-01: Strict historical provider_sessions ownership backfill & v6/v7 corrective audit:
-    //   0) Re-verify any pre-v8 persistent-bot session whose ownership lacks immutable task_runs proof.
-    //   1) Prefer immutable `task_runs(provider, provider_session_id -> unique bot_id)` where `bots.created_at <= ps.created_at`.
-    //   2) Built-in reserved advisor slugs (`@codex`, `@mock`, `@mock2`, `@mock_fail`) with zero persistent bot_id runs.
-    //   3) Single-bot owned threads (`threads.owner_type = 'bot' AND threads.bot_id IS NOT NULL`) ONLY IF:
-    //      - `bots.created_at <= ps.created_at`, AND
-    //      - ZERO `task_runs` anywhere in that thread belong to any other Bot OR built-in engine (`bot_id IS NULL`), AND
-    //      - ZERO `provider_sessions` anywhere in that thread belong to any other Bot or built-in engine!
-    //   4) Everything else: FAIL-CLOSED `status = 'INVALIDATED', bot_id = NULL, member_key = 'legacy_unverified:' || binding_id`!
-    if (prevVersion < 8) {
+    // F-01: Strict historical provider_sessions ownership backfill & v5/v6/v7/v8 corrective audit:
+    //   Snapshot ALL pre-existing rows FIRST into TEMP TABLE `_pre_migration_sessions` so Step 0 resetting
+    //   unverified bot_id values can NEVER erase foreign-member evidence before Step 3 runs!
+    if (prevVersion < 9) {
       db.exec(`
-        -- Step 0: Corrective reset for any pre-v8 row (including v6 slug-inferred rows with valid timestamps!)
-        --         that does NOT already have immutable task_runs proof matching its bot_id.
+        DROP TABLE IF EXISTS temp._pre_migration_sessions;
+        CREATE TEMP TABLE _pre_migration_sessions (
+          binding_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          orig_bot_id TEXT,
+          orig_bot_slug TEXT NOT NULL
+        );
+        INSERT INTO _pre_migration_sessions (binding_id, thread_id, orig_bot_id, orig_bot_slug)
+        SELECT binding_id, thread_id, bot_id, bot_slug FROM provider_sessions;
+
+        -- Step 0: Corrective reset for any pre-v9 row that does NOT already have immutable task_runs proof
+        --         matching its bot_id (and timestamp constraint).
         UPDATE provider_sessions
         SET bot_id = NULL,
             member_key = NULL
@@ -535,7 +539,8 @@ function runMigrations(db, prevVersion) {
               AND tr.bot_id IS NOT NULL
           );
 
-        -- Step 3: Provably single-Bot thread ONLY (entire thread history must contain zero other Bots or built-ins!)
+        -- Step 3: Provably single-Bot thread ONLY — checks BOTH task_runs AND pre-Step-0 temp._pre_migration_sessions
+        --         so cleared foreign bot_ids or mismatched foreign slugs can NEVER be silently attributed to th.bot_id!
         UPDATE provider_sessions
         SET bot_id = (
           SELECT th.bot_id
@@ -545,6 +550,7 @@ function runMigrations(db, prevVersion) {
             AND th.owner_type = 'bot'
             AND th.bot_id IS NOT NULL
             AND b.created_at <= provider_sessions.created_at
+            AND LOWER(provider_sessions.bot_slug) = LOWER(b.slug)
             AND NOT EXISTS (
               SELECT 1 FROM task_runs tr
               JOIN tasks t ON t.task_id = tr.task_id
@@ -552,11 +558,12 @@ function runMigrations(db, prevVersion) {
                 AND (tr.bot_id IS NULL OR tr.bot_id != th.bot_id)
             )
             AND NOT EXISTS (
-              SELECT 1 FROM provider_sessions ps2
-              WHERE ps2.thread_id = th.thread_id
+              SELECT 1 FROM temp._pre_migration_sessions pre
+              WHERE pre.thread_id = th.thread_id
                 AND (
-                  (ps2.bot_id IS NOT NULL AND ps2.bot_id != th.bot_id)
-                  OR LOWER(ps2.bot_slug) IN ('@codex', '@mock', '@mock2', '@mock_fail')
+                  (pre.orig_bot_id IS NOT NULL AND pre.orig_bot_id != th.bot_id)
+                  OR LOWER(pre.orig_bot_slug) IN ('@codex', '@mock', '@mock2', '@mock_fail')
+                  OR LOWER(pre.orig_bot_slug) != LOWER(b.slug)
                 )
             )
         )
@@ -573,6 +580,8 @@ function runMigrations(db, prevVersion) {
             bot_id = NULL,
             member_key = 'legacy_unverified:' || binding_id
         WHERE member_key IS NULL OR TRIM(member_key) = '';
+
+        DROP TABLE IF EXISTS temp._pre_migration_sessions;
       `);
     }
 

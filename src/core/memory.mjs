@@ -465,17 +465,19 @@ export function extractAllowedUserSections(dataPaths, allowedSections = [], gran
  */
 export function parseMemoryMarkdown(content) {
   const text = String(content || '');
-  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const defaultEol = text.includes('\r\n') ? '\r\n' : '\n';
   const linesMeta = [];
   const headings = [];
   let activeFence = null;
   let pos = 0;
 
-  while (pos <= text.length) {
+  while (pos < text.length || (pos === 0 && text.length === 0)) {
     const nl = text.indexOf('\n', pos);
-    const lineEnd = nl === -1 ? text.length : nl;
-    const rawLine = text.slice(pos, lineEnd);
-    const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const hasNl = nl !== -1;
+    const hasCr = hasNl && nl > pos && text[nl - 1] === '\r';
+    const contentEnd = hasNl ? (hasCr ? nl - 1 : nl) : text.length;
+    const lineNoCr = text.slice(pos, contentEnd);
+    const lineEol = hasNl ? (hasCr ? '\r\n' : '\n') : '';
 
     const wasInFence = activeFence !== null;
     const nextFence = updateFenceState(lineNoCr, activeFence);
@@ -494,8 +496,9 @@ export function parseMemoryMarkdown(content) {
         headings.push({
           title: m[1].trim(),
           rawLine: lineNoCr,
+          lineEol,
           start: pos,
-          afterLine: nl === -1 ? text.length : nl + 1,
+          afterLine: hasNl ? nl + 1 : text.length,
           lineIndex: linesMeta.length,
         });
       }
@@ -503,12 +506,13 @@ export function parseMemoryMarkdown(content) {
 
     linesMeta.push({
       text: lineNoCr,
+      lineEol,
       start: pos,
       inFenceOrBoundary,
     });
     activeFence = nextFence;
 
-    if (nl === -1) break;
+    if (!hasNl) break;
     pos = nl + 1;
   }
 
@@ -521,14 +525,22 @@ export function parseMemoryMarkdown(content) {
   }
 
   if (learnedMatches.length === 0) {
-    const cleanPrefix = text.endsWith('\n') ? text : (text ? text + eol : '');
+    const cleanPrefix = text.endsWith('\n') ? text : (text ? text + defaultEol : '');
     return {
-      eol,
+      eol: defaultEol,
       hasLearnedHeader: false,
       protectedPrefix: cleanPrefix,
+      learnedStart: text.length,
+      learnedEnd: text.length,
+      learnedRawSlice: '',
       learnedHeader: '## Learned Facts',
+      learnedHeaderEol: defaultEol,
       learnedTokens: [
-        { kind: 'raw', line: '<!-- Managed append/forget entries with provenance and revision snapshots. -->' },
+        {
+          kind: 'raw',
+          line: '<!-- Managed append/forget entries with provenance and revision snapshots. -->',
+          lineEol: defaultEol,
+        },
       ],
       facts: [],
       trailingAfterLearned: '',
@@ -540,6 +552,8 @@ export function parseMemoryMarkdown(content) {
   const nextHeading = lhIdx + 1 < headings.length ? headings[lhIdx + 1] : null;
 
   const protectedPrefix = text.slice(0, lh.start);
+  const learnedEnd = nextHeading ? nextHeading.start : text.length;
+  const learnedRawSlice = text.slice(lh.start, learnedEnd);
   const trailingAfterLearned = nextHeading ? text.slice(nextHeading.start) : '';
   const bodyStartIdx = lh.lineIndex + 1;
   const bodyEndIdx = nextHeading ? nextHeading.lineIndex : linesMeta.length;
@@ -548,9 +562,6 @@ export function parseMemoryMarkdown(content) {
   const facts = [];
   for (let i = bodyStartIdx; i < bodyEndIdx; i++) {
     const entry = linesMeta[i];
-    if (i === bodyEndIdx - 1 && !nextHeading && entry.text === '' && text.endsWith('\n')) {
-      continue;
-    }
     if (!entry.inFenceOrBoundary) {
       const m = entry.text.match(FACT_LINE_RE);
       if (m) {
@@ -559,20 +570,25 @@ export function parseMemoryMarkdown(content) {
           meta: m[2].trim(),
           text: m[3].trim(),
           rawLine: entry.text,
+          lineEol: entry.lineEol,
         };
         facts.push(factObj);
-        learnedTokens.push({ kind: 'fact', fact: factObj });
+        learnedTokens.push({ kind: 'fact', fact: factObj, lineEol: entry.lineEol });
         continue;
       }
     }
-    learnedTokens.push({ kind: 'raw', line: entry.text });
+    learnedTokens.push({ kind: 'raw', line: entry.text, lineEol: entry.lineEol });
   }
 
   return {
-    eol,
+    eol: defaultEol,
     hasLearnedHeader: true,
     protectedPrefix,
+    learnedStart: lh.start,
+    learnedEnd,
+    learnedRawSlice,
     learnedHeader: lh.rawLine,
+    learnedHeaderEol: lh.lineEol,
     learnedTokens,
     facts,
     trailingAfterLearned,
@@ -580,31 +596,32 @@ export function parseMemoryMarkdown(content) {
 }
 
 function formatFactLine(f) {
-  return `- [fact:${f.fact_id} | ${f.meta}] ${f.text}`;
+  return f.rawLine ?? `- [fact:${f.fact_id} | ${f.meta}] ${f.text}`;
 }
 
 /**
- * Reconstructs `## Learned Facts` preserving original line endings (LF or CRLF) AND keeping ALL
- * raw non-fact lines (comments, blank lines, and fenced code blocks with fake `- [fact:...]` inside)
- * in their EXACT original order!
+ * Reconstructs `## Learned Facts` preserving EXACT per-line line endings (LF, CRLF, mixed, or no EOF newline!),
+ * exact raw whitespace on existing facts, AND exact positions of all raw lines & fenced code blocks!
  */
 function reconstructMemoryMarkdown(parsed, nextFacts) {
-  const eol = parsed.eol || '\n';
+  const defaultEol = parsed.eol || '\n';
   const prefix = parsed.hasLearnedHeader
     ? parsed.protectedPrefix
-    : (parsed.protectedPrefix ? `${parsed.protectedPrefix}${eol}` : '');
+    : (parsed.protectedPrefix ? `${parsed.protectedPrefix}${defaultEol}` : '');
 
   const nextById = new Map(nextFacts.map((f) => [f.fact_id, f]));
   const emittedIds = new Set();
-  const bodyLines = [parsed.learnedHeader];
+  const pieces = [
+    { text: parsed.learnedHeader, eol: parsed.learnedHeaderEol },
+  ];
 
   for (const tok of parsed.learnedTokens) {
     if (tok.kind === 'raw') {
-      bodyLines.push(tok.line);
+      pieces.push({ text: tok.line, eol: tok.lineEol });
     } else if (tok.kind === 'fact') {
       const kept = nextById.get(tok.fact.fact_id);
       if (kept && !emittedIds.has(kept.fact_id)) {
-        bodyLines.push(formatFactLine(kept));
+        pieces.push({ text: formatFactLine(kept), eol: tok.lineEol });
         emittedIds.add(kept.fact_id);
       }
     }
@@ -612,21 +629,22 @@ function reconstructMemoryMarkdown(parsed, nextFacts) {
 
   const remaining = nextFacts.filter((f) => !emittedIds.has(f.fact_id));
   if (remaining.length > 0) {
-    let insertAt = bodyLines.length;
+    let insertAt = pieces.length;
     if (parsed.trailingAfterLearned) {
-      while (insertAt > 1 && bodyLines[insertAt - 1] === '') {
+      while (insertAt > 1 && pieces[insertAt - 1].text === '') {
         insertAt -= 1;
       }
     }
-    const newLines = remaining.map(formatFactLine);
-    bodyLines.splice(insertAt, 0, ...newLines);
+    // Ensure line preceding newly inserted facts terminates with a newline
+    if (insertAt > 0 && pieces[insertAt - 1].eol === '') {
+      pieces[insertAt - 1] = { ...pieces[insertAt - 1], eol: defaultEol };
+    }
+    const newPieces = remaining.map((f) => ({ text: formatFactLine(f), eol: defaultEol }));
+    pieces.splice(insertAt, 0, ...newPieces);
   }
 
-  let learnedSection = bodyLines.join(eol) + eol;
-  if (parsed.trailingAfterLearned) {
-    learnedSection += parsed.trailingAfterLearned;
-  }
-  return prefix + learnedSection;
+  const learnedSection = pieces.map((p) => p.text + p.eol).join('');
+  return prefix + learnedSection + parsed.trailingAfterLearned;
 }
 
 export function sanitizeFactText(rawFact) {
@@ -738,24 +756,25 @@ export function computeMemoryMutation({
 }
 
 /**
- * Learned-Facts-only Undo (P0-03 & F-04):
- * Restores the exact `## Learned Facts` section layout (including CRLF line endings and exact
- * relative positions of facts before/after fenced code blocks!) from `targetPrevContent` while
- * preserving the current disk `## User Notes` prefix and trailing manual sections BYTE-FOR-BYTE!
+ * Exact byte-for-byte Learned-Facts-only Undo (P0-03 & F-04):
+ * Restores the EXACT raw `## Learned Facts` byte slice from `targetPrevContent` (preserving mixed LF/CRLF,
+ * presence/absence of trailing EOF newline, non-canonical fact whitespace, and exact fact positions before/after
+ * fenced code blocks!) while preserving current disk `## User Notes` and trailing sections BYTE-FOR-BYTE!
  */
 export function computeLearnedFactsUndo({ currentDiskContent, targetPrevContent }) {
   const currentParsed = parseMemoryMarkdown(String(currentDiskContent || ''));
   const targetParsed = parseMemoryMarkdown(String(targetPrevContent || ''));
-  const mergedLayout = {
-    eol: currentParsed.eol,
-    hasLearnedHeader: currentParsed.hasLearnedHeader || targetParsed.hasLearnedHeader,
-    protectedPrefix: currentParsed.protectedPrefix,
-    learnedHeader: targetParsed.hasLearnedHeader ? targetParsed.learnedHeader : currentParsed.learnedHeader,
-    learnedTokens: targetParsed.learnedTokens,
-    facts: targetParsed.facts,
-    trailingAfterLearned: currentParsed.trailingAfterLearned,
-  };
-  const restored = reconstructMemoryMarkdown(mergedLayout, targetParsed.facts);
+
+  let restored;
+  if (targetParsed.hasLearnedHeader) {
+    const prefix = currentParsed.hasLearnedHeader
+      ? currentParsed.protectedPrefix
+      : (currentParsed.protectedPrefix ? `${currentParsed.protectedPrefix}${currentParsed.eol}` : '');
+    restored = prefix + targetParsed.learnedRawSlice + currentParsed.trailingAfterLearned;
+  } else {
+    // Target prior state had no `## Learned Facts` section yet -> restore current disk protected prefix + trailing sections verbatim!
+    restored = currentParsed.protectedPrefix + currentParsed.trailingAfterLearned;
+  }
 
   if (currentParsed.hasLearnedHeader && !restored.startsWith(currentParsed.protectedPrefix)) {
     throw new Error('INTERNAL_MEMORY_INVARIANT_VIOLATION: undo altered protected User Notes prefix');

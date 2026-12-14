@@ -417,13 +417,18 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     //    (d) Unrecoverable corrupted journal -> fail-closed Hub boot (FS_TXN_RECOVERY_FAILED) + bot_inbox alert!
     const portBotRow = hub.db.prepare('SELECT * FROM bots WHERE bot_id = ?').get(invDetail.bot.bot_id);
     const portMemPath = join(dataDir, 'bots', 'portfolio', 'MEMORY.md');
+    const portBotJsonPath = join(dataDir, 'bots', 'portfolio', 'bot.json');
+    const originalBotJsonBytes = readFileSync(portBotJsonPath, 'utf8');
+    const crashedBotJsonBytes = JSON.stringify({ ...JSON.parse(originalBotJsonBytes), slug: '@crashed_half_rename' }, null, 2) + '\n';
     const originalMemBytes = readFileSync(portMemPath, 'utf8');
     const crashedMemBytes = originalMemBytes + '\n<!-- UNCOMMITTED_CRASH_WRITE -->\n';
 
     const txDir1 = join(hub.paths.fsTxnDir, 'fstx_001_uncommitted_crash');
     mkdirSync(txDir1, { recursive: true, mode: 0o700 });
-    writeFileSync(join(txDir1, 'prev_0.blob'), originalMemBytes, { mode: 0o600 });
-    writeFileSync(join(txDir1, 'next_0.blob'), crashedMemBytes, { mode: 0o600 });
+    writeFileSync(join(txDir1, 'prev_0.blob'), originalBotJsonBytes, { mode: 0o600 });
+    writeFileSync(join(txDir1, 'next_0.blob'), crashedBotJsonBytes, { mode: 0o600 });
+    writeFileSync(join(txDir1, 'prev_1.blob'), originalMemBytes, { mode: 0o600 });
+    writeFileSync(join(txDir1, 'next_1.blob'), crashedMemBytes, { mode: 0o600 });
     writeFileSync(
       join(txDir1, 'manifest.json'),
       JSON.stringify({
@@ -435,18 +440,28 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
         old_slug: '@portfolio',
         new_slug: '@crashed_half_rename',
         is_rename: true,
-        files: [{
-          rel_name: 'MEMORY.md',
-          prev_blob: 'prev_0.blob',
-          prev_sha256: sha256Hex(originalMemBytes),
-          next_blob: 'next_0.blob',
-          next_sha256: sha256Hex(crashedMemBytes),
-        }],
+        files: [
+          {
+            rel_name: 'bot.json',
+            prev_blob: 'prev_0.blob',
+            prev_sha256: sha256Hex(originalBotJsonBytes),
+            next_blob: 'next_0.blob',
+            next_sha256: sha256Hex(crashedBotJsonBytes),
+          },
+          {
+            rel_name: 'MEMORY.md',
+            prev_blob: 'prev_1.blob',
+            prev_sha256: sha256Hex(originalMemBytes),
+            next_blob: 'next_1.blob',
+            next_sha256: sha256Hex(crashedMemBytes),
+          },
+        ],
         created_at: Date.now(),
       }) + '\n',
       { mode: 0o600 }
     );
     renameSync(join(dataDir, 'bots', 'portfolio'), join(dataDir, 'bots', 'crashed_half_rename'));
+    writeFileSync(join(dataDir, 'bots', 'crashed_half_rename', 'bot.json'), crashedBotJsonBytes, { mode: 0o600 });
     writeFileSync(join(dataDir, 'bots', 'crashed_half_rename', 'MEMORY.md'), crashedMemBytes, { mode: 0o600 });
 
     await hub.stop();
@@ -455,6 +470,7 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
 
     assert.equal(existsSync(join(dataDir, 'bots', 'portfolio', 'MEMORY.md')), true, 'Crash recovery must roll back uncommitted rename');
     assert.equal(existsSync(join(dataDir, 'bots', 'crashed_half_rename')), false);
+    assert.equal(readFileSync(portBotJsonPath, 'utf8'), originalBotJsonBytes, 'Crash recovery must restore pre-crash bot.json byte-for-byte');
     assert.equal(readFileSync(portMemPath, 'utf8'), originalMemBytes, 'Crash recovery must restore pre-crash MEMORY.md byte-for-byte');
     assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
 
@@ -547,7 +563,8 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     assert.equal(readFileSync(portMemPath, 'utf8'), diskAfterTxB, 'Stale uncommitted tx_A MUST NEVER overwrite or roll back newer committed tx_B!');
     assert.equal(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length, 0);
 
-    // (d) Corrupted unrecoverable fs_txn journal -> fail-closed Hub boot (FS_TXN_RECOVERY_FAILED) + bot_inbox alert!
+    // (d) Structurally corrupt manifests (invalid JSON, valid JSON missing `files`, AND missing target botDir!)
+    //     MUST ALL fail-closed on Hub startup (`FS_TXN_RECOVERY_FAILED`), keep journal intact, and record bot_inbox alert!
     const corruptTxDir = join(hub.paths.fsTxnDir, 'fstx_999_corrupt');
     mkdirSync(corruptTxDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(corruptTxDir, 'manifest.json'), '{not-valid-json', { mode: 0o600 });
@@ -557,10 +574,73 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
     await assert.rejects(
       () => failBootHub.start(),
       (err) => err.code === 'FS_TXN_RECOVERY_FAILED',
-      'Corrupted fs_txn journal MUST fail-closed and refuse to boot Hub!'
+      'Invalid JSON fs_txn manifest MUST fail-closed on Hub boot!'
     );
-    // Clean up corrupt dir, restart cleanly, and verify action_required alert was persisted in bot_inbox!
+    assert.equal(existsSync(corruptTxDir), true, 'Unrecoverable journal MUST remain on disk');
     rmSync(corruptTxDir, { recursive: true, force: true });
+
+    // Valid JSON manifest missing required `files` array (even when committed_fs_txns exists!) MUST fail-closed & NOT be deleted!
+    const missingFilesTxDir = join(hub.paths.fsTxnDir, 'fstx_998_missing_files');
+    mkdirSync(missingFilesTxDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(missingFilesTxDir, 'manifest.json'),
+      JSON.stringify({
+        tx_id: 'fstx_998_missing_files',
+        kind: 'memory_mutate',
+        bot_id: portBotRow.bot_id,
+        committed_revision: 99,
+        old_slug: '@portfolio',
+        new_slug: '@portfolio',
+        is_rename: false,
+      }) + '\n',
+      { mode: 0o600 }
+    );
+    const failMissingFilesHub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await assert.rejects(
+      () => failMissingFilesHub.start(),
+      (err) => err.code === 'FS_TXN_RECOVERY_FAILED',
+      'Valid JSON manifest missing `files` MUST fail-closed and NOT silently clear!'
+    );
+    assert.equal(existsSync(missingFilesTxDir), true, 'Corrupt missing-files journal MUST NOT be deleted');
+    rmSync(missingFilesTxDir, { recursive: true, force: true });
+
+    // Uncommitted journal pointing at missing botDir MUST fail-closed & NOT silently skip/delete!
+    const missingDirTx = join(hub.paths.fsTxnDir, 'fstx_997_missing_dir');
+    mkdirSync(missingDirTx, { recursive: true, mode: 0o700 });
+    writeFileSync(join(missingDirTx, 'prev_0.blob'), 'prev', { mode: 0o600 });
+    writeFileSync(join(missingDirTx, 'next_0.blob'), 'next', { mode: 0o600 });
+    writeFileSync(
+      join(missingDirTx, 'manifest.json'),
+      JSON.stringify({
+        tx_id: 'fstx_997_missing_dir',
+        kind: 'memory_mutate',
+        bot_id: 'bot_missing_dir',
+        base_revision: 1,
+        committed_revision: 2,
+        old_slug: '@nonexistent_dir_slug',
+        new_slug: '@nonexistent_dir_slug',
+        is_rename: false,
+        files: [{
+          rel_name: 'MEMORY.md',
+          prev_blob: 'prev_0.blob',
+          prev_sha256: sha256Hex('prev'),
+          next_blob: 'next_0.blob',
+          next_sha256: sha256Hex('next'),
+        }],
+        created_at: Date.now(),
+      }) + '\n',
+      { mode: 0o600 }
+    );
+    const failMissingDirHub = new AgentPodHub({ dataDir, enableTestMock: true });
+    await assert.rejects(
+      () => failMissingDirHub.start(),
+      (err) => err.code === 'FS_TXN_RECOVERY_FAILED',
+      'Uncommitted journal with missing target botDir MUST fail-closed!'
+    );
+    assert.equal(existsSync(missingDirTx), true, 'Missing-dir journal MUST NOT be silently deleted');
+    rmSync(missingDirTx, { recursive: true, force: true });
+
+    // Restart cleanly and verify action_required alert was persisted in bot_inbox!
     hub = new AgentPodHub({ dataDir, enableTestMock: true });
     await hub.start();
     const fsAlerts = hub.db
@@ -568,8 +648,39 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
       .all();
     assert.equal(fsAlerts.length >= 1 && fsAlerts[0].severity === 'action_required', true, 'Recovery failure must persist observable bot_inbox alert');
 
-    // (e) Live compensation failure -> throws FS_COMPENSATION_FAILED AND quarantines Bot against subsequent writes!
-    hub.botManager.quarantinedBots.add(portBotRow.bot_id);
+    // (e) REAL end-to-end live compensation failure -> production catch automatically throws FS_COMPENSATION_FAILED,
+    //     keeps journal on disk, AND automatically adds Bot to quarantinedBots (ZERO manual quarantinedBots.add())!
+    const memBeforeSabotage = readFileSync(portMemPath, 'utf8');
+    hub.db.function('sabotage_fs_txn_prev_blob', () => {
+      for (const entry of readdirSync(hub.paths.fsTxnDir)) {
+        const p = join(hub.paths.fsTxnDir, entry, 'prev_0.blob');
+        if (existsSync(p)) writeFileSync(p, 'CORRUPTED_BLOB_FOR_COMPENSATION_TEST', { mode: 0o600 });
+      }
+      return 1;
+    });
+    hub.db.exec(`
+      CREATE TEMP TRIGGER trigger_real_comp_failure
+      BEFORE INSERT ON memory_revisions
+      WHEN NEW.operation = 'append'
+      BEGIN
+        SELECT sabotage_fs_txn_prev_blob();
+        SELECT RAISE(ABORT, 'FORCE_LIVE_COMPENSATION_PATH');
+      END;
+    `);
+    await assert.rejects(
+      async () => mcp.call('bot_memory_append', await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_real_comp_fail', toolName: 'pod_bot_manage',
+        args: { action: 'memory_append', slug: '@portfolio', fact: 'trigger real compensation failure' },
+        workspacePaths: [workspaceDir],
+      })),
+      (e) => e.code === 'FS_COMPENSATION_FAILED',
+      'Real live compensation failure MUST throw FS_COMPENSATION_FAILED!'
+    );
+    hub.db.exec('DROP TRIGGER trigger_real_comp_failure;');
+    assert.equal(hub.botManager.quarantinedBots.has(portBotRow.bot_id), true, 'Compensation failure MUST automatically quarantine Bot!');
+    assert.ok(readdirSync(hub.paths.fsTxnDir).filter((f) => !f.startsWith('.')).length >= 1, 'Failed journal MUST remain on disk');
+
+    // Subsequent write to the automatically quarantined Bot MUST be rejected with BOT_RECOVERY_QUARANTINED!
     await assert.rejects(
       async () => mcp.call('bot_memory_append', await mintViaHook({
         dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_quarantined_write', toolName: 'pod_bot_manage',
@@ -578,6 +689,11 @@ test('P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config genera
       })),
       (e) => e.code === 'BOT_RECOVERY_QUARANTINED'
     );
+    // Clean up sabotaged test journal & restore file for remaining assertions
+    for (const entry of readdirSync(hub.paths.fsTxnDir)) {
+      if (!entry.startsWith('.')) rmSync(join(hub.paths.fsTxnDir, entry), { recursive: true, force: true });
+    }
+    writeFileSync(portMemPath, memBeforeSabotage, { mode: 0o600 });
     hub.botManager.quarantinedBots.delete(portBotRow.bot_id);
 
     // 9. P1-04 Live symlink AND dangling symlink rejection inside bots/
@@ -866,6 +982,45 @@ test('P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/ME
       readFileSync(memPath, 'utf8'),
       crlfSeed,
       'F-04: Undo MUST restore CRLF byte-for-byte AND keep fact BEFORE ~~~ fence in exact original position!'
+    );
+
+    // F-04 Edge Cases: Mixed LF + CRLF + NO trailing EOF newline + non-canonical fact whitespace -> forget + undo MUST be byte-for-byte identical!
+    const mixedNoEofSeed =
+      '# Investor Bot (@investor) Memory\r\n' +
+      '\n' +
+      '## User Notes\r\n' +
+      '- MIXED_EOL_NOTE\n' +
+      '\r\n' +
+      '## Learned Facts\r\n' +
+      '- [fact:f_mix1  |  2026-01-01T00:00:00Z | user_direct ]   Non-canonical spacing before fence\n' +
+      '~~~\r\n' +
+      '- [fact:demo | sample] example\n' +
+      '~~~\r\n' +
+      '- [fact:f_mix2 | 2026-01-01T00:00:01Z | user_direct] No trailing newline at EOF';
+    writeFileSync(memPath, mixedNoEofSeed, { mode: 0o600 });
+    const forgetMix = await mcp.call(
+      'bot_memory_forget',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_mix_forget', toolName: 'pod_bot_manage',
+        args: { action: 'memory_forget', slug: '@investor', fact_id: 'f_mix1' },
+        workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(forgetMix.status, 'COMMITTED');
+    const afterForgetMix = readFileSync(memPath, 'utf8');
+    assert.equal(afterForgetMix.endsWith('No trailing newline at EOF'), true, 'F-04: Must NOT append spurious EOF newline on forget');
+    const undoMix = await mcp.call(
+      'bot_memory_undo',
+      await mintViaHook({
+        dataDir, conversationId: 'conv-alpha', toolCallId: 'tc_m_mix_undo', toolName: 'pod_bot_manage',
+        args: { action: 'memory_undo', slug: '@investor' }, workspacePaths: [workspaceDir],
+      })
+    );
+    assert.equal(undoMix.status, 'UNDONE');
+    assert.equal(
+      readFileSync(memPath, 'utf8'),
+      mixedNoEofSeed,
+      'F-04: Undo MUST restore mixed LF/CRLF, missing EOF newline, and non-canonical fact whitespace BYTE-FOR-BYTE!'
     );
 
     // Restore LF memory state afterAppend1 (commit via clean write + re-append) for subsequent assertions

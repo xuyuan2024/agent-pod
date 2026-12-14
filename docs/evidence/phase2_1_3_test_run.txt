@@ -1,0 +1,24 @@
+Command:
+node --no-warnings --test /Users/yang/Projects/agent-pod/tests/hub_lock_and_recovery.test.mjs /Users/yang/Projects/agent-pod/tests/phase2_bots_memory_and_ask.test.mjs /Users/yang/Projects/agent-pod/tests/hook_and_t03_host.test.mjs /Users/yang/Projects/agent-pod/tests/codex_adapter_e2e.test.mjs
+
+Exit code: 0
+Duration: 52s (51887.740375 ms)
+
+Output:
+✔ T06, T07 & T10 (Phase 1.2.1): Codex Seatbelt split-FS read-deny across Turn 1 AND Resume (Hub secrets, receipt.key, private Bot MEMORY.md, separate Home file, Unix IPC, outbound TCP, workspace write denial) (51808.729417ms)
+✔ T02 & T03 (Phase 1.2): Non-echo computed-math verification of plain send-message on IDLE, RUNNING, and ARCHIVED conversations (33732.921291ms)
+✔ T09-1: 8 simultaneous OS cold-start Hub processes obey kernel fcntl lock + SIGKILL instant takeover (262.441792ms)
+✔ T09-2 & T04 (P0-01 & P1-01 Phase 1.2.1): Role separation, read+write hook tickets, trusted workspace root enforcement, cross-conversation & NULL-owner denial, and read-only ui_read_token (2337.474ms)
+✔ T09-3 & T11 (P1-02..P1-07 Phase 1.2.1): Idempotency, PARTIAL, early-finish session bind, 512 KiB & 8 MiB cumulative overflow, worker_gate abort barrier, unverified PGID fencing safety, forged SIGKILL recovery, and JSON-RPC wire cap (7178.161708ms)
+✔ T12 (P0-01 & P1-08 Phase 1.2.1): Legacy v1->v4 AND already-v3->v4 corrective migration covering all 4 ownership combinations (pure A, A+NULL, A+B, all NULL) (574.071708ms)
+✔ P2-1 (Phase 2.1.1): Immutable member_key sessions, in-flight config generation coordination (F-02), durable FS crash rollback & roll-forward (F-03), alias duplicates, dangling symlink, and personal_global read/write isolation (5790.121125ms)
+✔ P2-2 (Phase 2.1.1): Admin-only USER.md grant ceiling, malformed USER.md/MEMORY.md guards, fenced code block preservation in BOTH User Notes and Learned Facts (F-04), append conflict + forget + undo regressions (F-07), and trusted-source digest gate (2561.547417ms)
+✔ P2-3 & P2-4 (Phase 2.1.1): Full-exit + failure-path canary proof (F-06), ancestor lineage + concurrent immediate RUNNING audit (F-07), persisted system_delivery, pinned items CRUD, and executable Workbench UI async switch test (F-07) (5517.517667ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 51887.740375
