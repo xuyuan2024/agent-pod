@@ -1,7 +1,6 @@
 {
-  "command": "/bin/sh",
+  "command": "node",
   "args": [
-    "../../bin/run-node.sh",
     "main.mjs"
   ],
   "restart_policy": "always",

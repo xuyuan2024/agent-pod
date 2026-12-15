@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { createStudioApi } from './api.mjs';
 
 const headers = { 'Cache-Control': 'no-store' };
@@ -76,7 +76,7 @@ export function createStandaloneServer(options = {}) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   if (process.argv.includes('--standalone')) {
     createStandaloneServer().listen(Number(process.env.PORT || 4790), '127.0.0.1');
   } else {
