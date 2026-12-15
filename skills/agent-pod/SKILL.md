@@ -5,6 +5,8 @@ description: Orchestrate local CLI advisors (@codex, @qoder, @codebuddy, @omp, @
 
 # Agent Pod Usage Guide
 
+When the user asks to open the foreground Bot or Group chat panel, show the clickable [Agent Pod](sidecar://agent-pod/studio/) pill.
+
 Agent Pod runs a single-writer background Hub (`Agent Pod Hub` Sidecar) connected via `agent-pod_hub` MCP tools.
 
 ## Core Workflow

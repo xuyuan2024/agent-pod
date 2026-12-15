@@ -1,5 +1,7 @@
 # Agent Pod Natural-Language Routing Rules
 
+When the user asks to open the foreground Bot or Group chat panel, show the clickable [Agent Pod](sidecar://agent-pod/studio/) pill.
+
 When the user asks in natural language or `@slug` to consult, review with, code with, or coordinate external local CLI agents (**Codex / `@codex`**, **Qoder / `@qoder`**, **CodeBuddy / `@codebuddy`**, **OMP / `@omp`**, **OpenCode / `@opencode`**), or manage personal **Bots**, **Bot Groups**, **Bot Inbox / TODOs**, or **Scheduled Tasks**:
 
 1. **Always use `agent-pod_hub` MCP tools** (`pod_submit`, `pod_task`, `pod_thread`, `pod_bot_manage`, `pod_bot_ask`, `pod_group_manage`, `pod_send`, `pod_schedule_manage`, `pod_workbench`, `pod_agents`) — do **NOT** invoke `codex`, `qoderclicn`, `codebuddy`, `omp`, or `opencode` directly via `run_command`.

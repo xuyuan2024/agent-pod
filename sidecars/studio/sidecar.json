@@ -1,0 +1,24 @@
+{
+  "command": "/bin/sh",
+  "args": [
+    "../../bin/run-node.sh",
+    "main.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "Agent Pod Studio",
+  "description": "可交互前台 Bot 与多 Bot 群聊工作台：直接和个人 Bot、群聊对话，实时看进度，管理 SOUL/MEMORY、TODO 清单、收件箱与定时任务。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Agent Pod",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Agent Pod"
+      }
+    ]
+  }
+}

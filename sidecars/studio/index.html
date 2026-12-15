@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Pod Studio</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <button id="shade" aria-label="关闭导航" hidden></button>
+  <aside id="rail">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+        <rect width="32" height="32" rx="10" fill="currentColor"/>
+        <path d="M7 12l9-5 9 5-9 5zM7 16l9 5 9-5M7 20l9 5 9-5" fill="none" stroke="white" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+      </svg>
+      Agent Pod <small>Studio</small>
+      <button id="closeNav" class="mobile" aria-label="关闭导航">×</button>
+    </div>
+    <nav>
+      <section><h2>Bots <button id="newBot">＋ 新建 Bot</button></h2><div id="bots"></div></section>
+      <section><h2>群聊 <button id="newGroup">＋ 新建群聊</button></h2><div id="groups"></div></section>
+    </nav>
+    <footer>
+      <button data-view="todo"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="m7 12 3 3 7-7"/></svg>TODO <span></span></button>
+      <button data-view="inbox"><svg viewBox="0 0 24 24"><path d="M3 13 7 4h10l4 9v7H3zM3 13h5l2 3h4l2-3h5"/></svg>收件箱 <span></span></button>
+      <button data-view="schedules"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></svg>定时任务 <span></span></button>
+      <div id="connection" role="status">正在连接 Hub…</div>
+    </footer>
+  </aside>
+  <main>
+    <header>
+      <div class="row">
+        <button id="menu" class="mobile" aria-label="打开导航" aria-controls="rail" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+        <h1 id="title">Agent Pod Studio</h1><span class="tag" id="engine" hidden></span>
+        <button class="outline end" id="profile" hidden>资料与记忆</button>
+      </div>
+      <div id="context" class="row" hidden>
+        <select id="threads" aria-label="选择对话"></select>
+        <button id="workspace"><svg viewBox="0 0 24 24"><path d="M2 6h8l2 2h10v12H2z"/></svg><span></span></button>
+      </div>
+    </header>
+    <section id="chat" hidden>
+      <div id="timeline" tabindex="0"><div id="messages" class="column"></div></div>
+      <div class="column dock">
+        <div id="running" aria-live="polite"></div>
+        <form id="composer">
+          <div id="mentions" class="row"></div>
+          <textarea id="draft" rows="2" maxlength="100000" aria-label="消息" placeholder="输入消息…"></textarea>
+          <div class="row">
+            <select id="mode" aria-label="群聊模式" hidden>
+              <option value="conversation">群聊</option><option value="independent">独立会诊</option>
+              <option value="lead">组长汇总</option><option value="debate">多轮辩论</option>
+            </select>
+            <small>Shift + Enter 换行</small>
+            <button type="submit" class="primary end" id="send" disabled>发送 ↑</button>
+          </div>
+        </form>
+      </div>
+    </section>
+    <section id="tools" hidden>
+      <div class="column">
+        <form id="todo" class="row" hidden>
+          <input required maxlength="200" placeholder="添加待办事项" aria-label="待办事项">
+          <select aria-label="优先级"><option value="normal">普通</option><option value="urgent">紧急</option><option value="high">高</option><option value="low">低</option></select>
+          <button type="submit" class="primary">添加</button>
+        </form>
+        <div id="inbox" class="row" hidden>
+          <label><input type="checkbox"> 只看未读</label><button class="outline end">全部已读</button>
+        </div>
+        <div id="list"></div>
+      </div>
+    </section>
+    <p id="loading">正在连接 Agent Pod Hub…</p>
+  </main>
+  <dialog id="panel" aria-labelledby="heading">
+    <div class="row"><h3 id="heading"></h3><button class="end" aria-label="关闭" id="closePanel">×</button></div>
+    <div id="fields"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
