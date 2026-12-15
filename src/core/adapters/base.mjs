@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { existsSync, accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -39,11 +40,18 @@ const STANDARD_BIN_DIRS = [
   '/sbin',
 ];
 
-export function buildSafeChildEnv({ runTmpDir, extraEnv = {}, pathPrepend = [] } = {}) {
+export function buildSafeChildEnv({ runTmpDir, extraEnv = {}, pathPrepend = [], includeProxyEnv = false } = {}) {
   const clean = {};
   for (const key of ALLOWED_HOST_ENV_KEYS) {
     if (typeof process.env[key] === 'string' && process.env[key].length > 0) {
       clean[key] = process.env[key];
+    }
+  }
+  if (includeProxyEnv) {
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+      for (const name of [key, key.toLowerCase()]) {
+        if (process.env[name]) clean[name] = process.env[name];
+      }
     }
   }
   clean.HOME = clean.HOME || homedir();
@@ -97,4 +105,15 @@ export function resolveExecutable(binaryName) {
     }
   }
   return null;
+}
+
+// Preserve nonzero exit codes for the Seatbelt checks that expect a denial.
+export function execProbe(bin, args, options) {
+  return new Promise(resolve => {
+    const child = execFile(bin, args, options, (err, stdout, stderr) => {
+      const error = err && typeof err.code !== 'number' ? err : null;
+      resolve({ stdout, stderr, status: err ? err.code : 0, signal: err?.signal ?? null, error });
+    });
+    child.stdin?.end();
+  });
 }

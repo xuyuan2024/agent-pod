@@ -91,6 +91,7 @@ const {
   stdinPrompt,
   extraEnv,
   pathPrepend,
+  includeProxyEnv = false,
   runTmpDir,
   metaPath,
   eventsPath,
@@ -120,7 +121,7 @@ writeJsonAtomic(metaPath, {
   started_at: startedAt,
 });
 
-const safeEnv = buildSafeChildEnv({ runTmpDir, extraEnv, pathPrepend });
+const safeEnv = buildSafeChildEnv({ runTmpDir, extraEnv, pathPrepend, includeProxyEnv });
 const eventsHasher = createHash('sha256');
 let eventsBytes = 0;
 let eventsWriteError = null;

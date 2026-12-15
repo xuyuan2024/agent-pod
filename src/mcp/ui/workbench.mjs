@@ -54,9 +54,12 @@ export function renderWorkbenchHtml() {
       let trustedHostOrigin = null;
       let currentReadToken = null;
       let viewGeneration = 0;
+      let refreshSeq = 0;
       let nextId = 200;
       let activeTab = 'tasks';
       let overviewData = null;
+      let refreshTimer = null;
+      let refreshError = '';
       let expandedRunText = {};
       let failedRunLoad = {};
       let inFlight = 0;
@@ -144,19 +147,24 @@ export function renderWorkbenchHtml() {
       function render() {
         const root = document.getElementById('view');
         root.textContent = '';
+        if (refreshError) {
+          const notice = document.createElement('div');
+          notice.textContent = refreshError;
+          root.appendChild(notice);
+        }
         if (!overviewData) {
-          root.textContent = '尚未绑定会话只读视图（请在当前对话调用 pod_workbench 打开，或在终端运行 agent-pod.mjs status 查看全局状态）。';
+          root.textContent = refreshError || '尚未绑定会话只读视图（请在当前对话调用 pod_workbench 打开，或在终端运行 agent-pod.mjs status 查看全局状态）。';
           return;
         }
         if (overviewData.error) {
-          root.textContent = overviewData.error;
+          root.textContent = refreshError || overviewData.error;
           return;
         }
         document.getElementById('hub-meta').textContent = 'PID ' + overviewData.hub_pid;
 
         if (activeTab === 'tasks') {
           const tasks = overviewData.recent_tasks || [];
-          if (tasks.length === 0) { root.textContent = '当前会话暂无执行任务。'; return; }
+          if (tasks.length === 0) { root.textContent = refreshError || '当前会话暂无执行任务。'; return; }
           for (const t of tasks) {
             const c = document.createElement('div');
             c.className = 'card';
@@ -238,7 +246,7 @@ export function renderWorkbenchHtml() {
           }
         } else if (activeTab === 'threads') {
           const threads = overviewData.recent_threads || [];
-          if (threads.length === 0) { root.textContent = '当前会话暂无逻辑对话线程。'; return; }
+          if (threads.length === 0) { root.textContent = refreshError || '当前会话暂无逻辑对话线程。'; return; }
           for (const th of threads) {
             const c = document.createElement('div');
             c.className = 'card';
@@ -398,18 +406,28 @@ export function renderWorkbenchHtml() {
         }
       }
 
+      function scheduleRefresh() {
+        clearTimeout(refreshTimer);
+        if (currentReadToken && overviewData?.recent_tasks?.some(task =>
+          ['QUEUED', 'RUNNING', 'SPAWNING', 'RECOVERING'].includes(task.status))) {
+          refreshTimer = setTimeout(refresh, 5000);
+        }
+      }
+
       async function refresh() {
-        if (!currentReadToken) {
-          render();
-          return;
-        }
+        const seq = ++refreshSeq;
+        clearTimeout(refreshTimer);
         const gen = viewGeneration;
-        const res = await callAppTool('pod_app_overview', { ui_read_token: currentReadToken });
-        if (gen !== viewGeneration) return;
-        if (res && res.structuredContent) {
+        const res = currentReadToken && await callAppTool('pod_app_overview', { ui_read_token: currentReadToken });
+        if (gen !== viewGeneration || seq !== refreshSeq) return;
+        if (!res?.structuredContent || res.isError || res.structuredContent.error) {
+          refreshError = '刷新失败，请重试或重新打开工作台。';
+        } else {
+          refreshError = '';
           overviewData = res.structuredContent;
-          render();
         }
+        render();
+        scheduleRefresh();
       }
 
       document.querySelectorAll('.tab').forEach((btn) => {
@@ -449,11 +467,14 @@ export function renderWorkbenchHtml() {
           const sc = msg.params.structuredContent;
           // P2-04: Reset generation, caches, and token on every new tool-result context switch!
           viewGeneration += 1;
+          refreshSeq += 1;
           expandedRunText = {};
           failedRunLoad = {};
           currentReadToken = (typeof sc.ui_read_token === 'string' && sc.ui_read_token) ? sc.ui_read_token : null;
           overviewData = sc;
+          refreshError = '';
           render();
+          scheduleRefresh();
         }
       });
 

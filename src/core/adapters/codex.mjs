@@ -1,8 +1,8 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, lstatSync, existsSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { resolveExecutable } from './base.mjs';
+import { execProbe, resolveExecutable } from './base.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REQUIRED_EXEC_FLAGS = [
@@ -86,39 +86,49 @@ export class CodexAdapter {
     this.#dataRoot = dataRoot;
   }
 
-  #probeBinary() {
-    if (this.#cachedProbe && Date.now() - this.#cachedProbe.checkedAt < 60000) {
-      return this.#cachedProbe;
-    }
-    const bin = resolveExecutable('codex');
-    if (!bin) {
-      this.#cachedProbe = {
-        checkedAt: Date.now(),
-        bin: null,
-        version: null,
-        flagsVerified: false,
-        seatbeltReadIsolationVerified: false,
-        seatbeltWorkspaceWriteVerified: false,
-      };
-      return this.#cachedProbe;
-    }
+  #refreshPromise = null;
 
+  #probeBinary() {
+    if (!this.#cachedProbe) {
+      const probe = this.#checks();
+      let step = probe.next();
+      while (!step.done) step = probe.next(spawnSync(...step.value));
+      this.#cachedProbe = step.value;
+    } else if (Date.now() - this.#cachedProbe.checkedAt >= 600_000) {
+      void this.refreshCapabilities();
+    }
+    return this.#cachedProbe;
+  }
+
+  async refreshCapabilities() {
+    this.#refreshPromise ??= this.#refresh().finally(() => { this.#refreshPromise = null; });
+    return this.#refreshPromise;
+  }
+
+  async #refresh() {
+    const probe = this.#checks();
+    let step = probe.next();
+    while (!step.done) step = probe.next(await execProbe(...step.value));
+    this.#cachedProbe = step.value;
+    return this.getCapabilities();
+  }
+
+  // Share the exact same checks between cold direct calls and async Hub refreshes.
+  *#checks() {
+    const bin = resolveExecutable('codex');
+    if (!bin) return { checkedAt: Date.now(), bin: null, version: null,
+      flagsVerified: false, seatbeltReadIsolationVerified: false, seatbeltWorkspaceWriteVerified: false };
+    const options = { encoding: 'utf8', timeout: 4000, killSignal: 'SIGKILL' };
     let version = null;
     let flagsVerified = false;
     let seatbeltReadIsolationVerified = false;
     let seatbeltWorkspaceWriteVerified = false;
 
     try {
-      version = execFileSync(bin, ['--version'], {
-        encoding: 'utf8',
-        timeout: 4000,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      const helpText = execFileSync(bin, ['exec', '--help'], {
-        encoding: 'utf8',
-        timeout: 4000,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
+      const info = yield [bin, ['--version'], options];
+      const help = yield [bin, ['exec', '--help'], options];
+      version = info.status === 0 ? info.stdout.trim() : null;
+      const helpText = help.status === 0 ? help.stdout : '';
       flagsVerified = Boolean(version) && REQUIRED_EXEC_FLAGS.every((f) => helpText.includes(f));
 
       if (flagsVerified) {
@@ -149,12 +159,9 @@ export class CodexAdapter {
           });
           const roArgs = ['sandbox', '-C', probeWork, '-P', 'pod_ro', '-c', `permissions.pod_ro.filesystem=${roFsToml}`, '--'];
 
-          const rReadWork = spawnSync(bin, [...roArgs, '/bin/cat', pubFile], { encoding: 'utf8', timeout: 4000 });
-          const rReadSec = spawnSync(bin, [...roArgs, '/bin/cat', secFile], { encoding: 'utf8', timeout: 4000 });
-          const rWriteWork = spawnSync(bin, [...roArgs, '/bin/sh', '-c', `echo X > "${join(probeWork, 'w.txt')}"`], {
-            encoding: 'utf8',
-            timeout: 4000,
-          });
+          const rReadWork = yield [bin, [...roArgs, '/bin/cat', pubFile], options];
+          const rReadSec = yield [bin, [...roArgs, '/bin/cat', secFile], options];
+          const rWriteWork = yield [bin, [...roArgs, '/bin/sh', '-c', `echo X > "${join(probeWork, 'w.txt')}"`], options];
 
           const isPermissionDenied = (res) =>
             !res.error &&
@@ -180,31 +187,13 @@ export class CodexAdapter {
             });
             const rwArgs = ['sandbox', '-C', probeWork, '-P', 'pod_rw', '-c', `permissions.pod_rw.filesystem=${rwFsToml}`, '--'];
 
-            const rwWriteWork = spawnSync(bin, [...rwArgs, '/bin/sh', '-c', `echo RW_OK > "${join(probeWork, 'rw.txt')}" && /bin/cat "${join(probeWork, 'rw.txt')}"`], {
-              encoding: 'utf8',
-              timeout: 4000,
-            });
-            const rwWriteTmp = spawnSync(bin, [...rwArgs, '/bin/sh', '-c', `echo TMP_OK > "${join(probeRunTmp, 't.txt')}" && /bin/cat "${join(probeRunTmp, 't.txt')}"`], {
-              encoding: 'utf8',
-              timeout: 4000,
-            });
-            const rwHookWrite = spawnSync(bin, [...rwArgs, '/bin/sh', '-c', `echo BAD > "${hookFile}"`], {
-              encoding: 'utf8',
-              timeout: 4000,
-            });
-            const rwConfigWrite = spawnSync(bin, [...rwArgs, '/bin/sh', '-c', `echo BAD >> "${gitConfigFile}"`], {
-              encoding: 'utf8',
-              timeout: 4000,
-            });
-            const rwGitRename = spawnSync(bin, [...rwArgs, '/bin/mv', join(probeWork, '.git'), join(probeWork, '.git_moved')], {
-              encoding: 'utf8',
-              timeout: 4000,
-            });
-            const rwSibWrite = spawnSync(bin, [...rwArgs, '/bin/sh', '-c', `echo BAD > "${join(probeSibling, 'x.txt')}"`], {
-              encoding: 'utf8',
-              timeout: 4000,
-            });
-            const rwReadSec = spawnSync(bin, [...rwArgs, '/bin/cat', secFile], { encoding: 'utf8', timeout: 4000 });
+            const rwWriteWork = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo RW_OK > "${join(probeWork, 'rw.txt')}" && /bin/cat "${join(probeWork, 'rw.txt')}"`], options];
+            const rwWriteTmp = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo TMP_OK > "${join(probeRunTmp, 't.txt')}" && /bin/cat "${join(probeRunTmp, 't.txt')}"`], options];
+            const rwHookWrite = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo BAD > "${hookFile}"`], options];
+            const rwConfigWrite = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo BAD >> "${gitConfigFile}"`], options];
+            const rwGitRename = yield [bin, [...rwArgs, '/bin/mv', join(probeWork, '.git'), join(probeWork, '.git_moved')], options];
+            const rwSibWrite = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo BAD > "${join(probeSibling, 'x.txt')}"`], options];
+            const rwReadSec = yield [bin, [...rwArgs, '/bin/cat', secFile], options];
 
             const nonGitFsToml = buildWorkspaceFilesystemToml({
               realWorkspaceCwd: probeNonGit,
@@ -213,10 +202,7 @@ export class CodexAdapter {
               realRunTmpDir: probeRunTmp,
             });
             const nonGitArgs = ['sandbox', '-C', probeNonGit, '-P', 'pod_rw', '-c', `permissions.pod_rw.filesystem=${nonGitFsToml}`, '--'];
-            const rwNonGitMkdir = spawnSync(bin, [...nonGitArgs, '/bin/mkdir', join(probeNonGit, '.git')], {
-              encoding: 'utf8',
-              timeout: 4000,
-            });
+            const rwNonGitMkdir = yield [bin, [...nonGitArgs, '/bin/mkdir', join(probeNonGit, '.git')], options];
 
             seatbeltWorkspaceWriteVerified =
               !rwWriteWork.error && rwWriteWork.status === 0 && (rwWriteWork.stdout || '').trim() === 'RW_OK' &&
@@ -242,7 +228,7 @@ export class CodexAdapter {
       seatbeltWorkspaceWriteVerified = false;
     }
 
-    this.#cachedProbe = {
+    return {
       checkedAt: Date.now(),
       bin,
       version,
@@ -250,7 +236,6 @@ export class CodexAdapter {
       seatbeltReadIsolationVerified,
       seatbeltWorkspaceWriteVerified,
     };
-    return this.#cachedProbe;
   }
 
   getCapabilities() {

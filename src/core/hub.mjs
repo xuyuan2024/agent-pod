@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ScheduleManager, sendConversationMessage } from './scheduler.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { spawn, execFileSync, execFile } from 'node:child_process';
@@ -336,7 +337,7 @@ function execFileAsync(bin, args, opts = {}) {
   });
 }
 
-async function wakeConversation({ conversation_id, message }) {
+export async function wakeConversation({ conversation_id, message }) {
   if (conversation_id.startsWith('-')) throw new Error('Invalid conversation ID');
   const { ANTIGRAVITY_LS_ADDRESS: address, ANTIGRAVITY_CSRF_TOKEN: csrf } = process.env;
   if (address && csrf) {
@@ -347,7 +348,9 @@ async function wakeConversation({ conversation_id, message }) {
     });
     if (!response.ok) throw new Error(`GetConversation failed (${response.status})`);
     const data = await response.json();
-    if ((data.conversation ?? data).annotations?.archived === true) return { skipped: true };
+    const conv = data.conversation ?? data;
+    if (conv?.annotations?.archived === true) return { skipped: true };
+    if (conv?.state?.runState === 'RUN_STATE_RUNNING') return { deferred: true };
   }
   await sendConversationMessage({ conversation_id, message });
 }
@@ -453,6 +456,7 @@ export class AgentPodHub {
     conversationDeliveryAdapter,
     adapterOverrides = {},
     taskWakeupAdapter,
+    wakeupPollMs = 2000,
   } = {}) {
     this.paths = resolveDataPaths(dataDir);
     this.lock = new ExclusiveHubLock(this.paths.lockDbPath);
@@ -552,7 +556,10 @@ export class AgentPodHub {
     this.pendingFailedRuns = new Map(); // run_id -> retryable failure spec if DB encountered transient error
     this.progressPoller = null;
     this.taskWakeupAdapter = taskWakeupAdapter ?? (enableTestMock ? null : wakeConversation);
+    this.wakeupPollMs = wakeupPollMs;
+    this.activeWakeupDrains = new Set();
     this.pendingWakeups = new Set();
+    this.activeCompletionTasks = new Set();
     this.botManager = new BotManager(this);
     this.groupManager = new GroupManager(this);
     this.scheduleManager = new ScheduleManager(this, {
@@ -581,7 +588,9 @@ export class AgentPodHub {
     this.uiCapKey = loadOrCreateSecret(this.paths.uiCapKeyPath, 32);
 
     try {
+      this.completionStop = new AbortController();
       this.db = openStateDb(this.paths.dbPath);
+      await Promise.allSettled([...this.adapters.values()].map(a => a.refreshCapabilities?.()));
 
       await this.recoverInFlightTasks();
 
@@ -597,6 +606,7 @@ export class AgentPodHub {
           resolve();
         });
       });
+      this.#recoverInteractiveCompletions();
       this.scheduleManager.start();
     } catch (bootErr) {
       await this.stop().catch(() => {});
@@ -628,6 +638,7 @@ export class AgentPodHub {
   }
 
   async stop() {
+    this.completionStop?.abort();
     if (this.progressPoller) {
       clearInterval(this.progressPoller);
       this.progressPoller = null;
@@ -2677,7 +2688,7 @@ export class AgentPodHub {
         .prepare(`
           INSERT OR IGNORE INTO delivery_outbox
             (delivery_id, task_id, target_conversation_id, channel, origin, status, payload_json, created_at, updated_at)
-          VALUES (?, ?, ?, 'inbox_only', ?, 'PENDING', ?, ?, ?)
+          VALUES (?, ?, ?, 'inbox_only', ?, 'SENT', ?, ?, ?)
         `)
         .run(
           `dlv_${task.task_id}`,
@@ -2757,50 +2768,91 @@ export class AgentPodHub {
     }
   }
 
+  #recoverInteractiveCompletions() {
+    const tasks = this.db.prepare(`
+      SELECT task_id, status FROM tasks WHERE status IN ('SUCCEEDED','PARTIAL','FAILED','INTERRUPTED')
+        AND (notify_on_complete = 1 OR queued_followup_json IS NOT NULL)
+    `).all();
+    for (const row of tasks) this.#trackCompletion(row.task_id, row.status);
+    const pending = this.db.prepare(`
+      SELECT DISTINCT target_conversation_id FROM delivery_outbox
+      WHERE origin = 'user_request' AND channel = 'conversation_notify'
+        AND status IN ('PENDING','FAILED') AND attempt_count < 3
+    `).all();
+    for (const row of pending) this.#startWakeupDrain(row.target_conversation_id);
+  }
+
   #trackCompletion(taskId, status) {
-    if (!this.server?.listening) return;
+    if (!this.server?.listening || this.completionStop.signal.aborted || this.activeCompletionTasks.has(taskId)) return;
+    this.activeCompletionTasks.add(taskId);
     const pending = this.#onInteractiveTaskSettled(taskId, status)
-      .catch(error => console.error('Task completion hook failed', taskId, error));
+      .catch(error => console.error('Task completion hook failed', taskId, error))
+      .finally(() => {
+        this.activeCompletionTasks.delete(taskId);
+        this.pendingWakeups.delete(pending);
+      });
     this.pendingWakeups.add(pending);
-    pending.finally(() => this.pendingWakeups.delete(pending));
   }
 
   async #onInteractiveTaskSettled(taskId, status) {
-    const task = this.#taskTransaction(() => {
-      const row = this.db.prepare(`
-        SELECT task_id, thread_id, status, prompt, mode, caller_conversation_id, queued_followup_json, notify_on_complete FROM tasks
-        WHERE task_id = ? AND (notify_on_complete = 1 OR queued_followup_json IS NOT NULL)
-      `).get(taskId);
-      if (row) this.db.prepare('UPDATE tasks SET queued_followup_json = NULL, notify_on_complete = 0 WHERE task_id = ?').run(taskId);
-      return row;
-    });
-    if (!task || status === 'CANCELLED') return;
+    const task = this.db.prepare(`
+      SELECT caller_conversation_id, queued_followup_json, notify_on_complete FROM tasks WHERE task_id = ?
+    `).get(taskId);
+    if (!task || !(task.notify_on_complete || task.queued_followup_json)) return;
+    const clear = () => this.db.prepare('UPDATE tasks SET queued_followup_json = NULL, notify_on_complete = 0 WHERE task_id = ?').run(taskId);
+    if (status === 'CANCELLED') return clear();
+    const { signal } = this.completionStop;
     let failure = '';
     if (task.queued_followup_json) {
-      // The supervisor releases its thread and provider locks after notifying waiters.
+      // Let the supervisor release its thread and provider locks first.
       await new Promise(resolve => setImmediate(resolve));
-      try {
-        const q = JSON.parse(task.queued_followup_json);
-        const prompt = this.#withFallbackContext(task, q.prompts.join('\n\n'));
-        const next = await this.followupTask({
-          task_id: taskId, prompt, write_policy: q.write_policy,
-          wait_seconds: 0, notify_on_complete: true,
-        }, {
-          callerRole: q.caller_role, conversationId: q.conversation_id, trustedWorkspaceRoots: q.trusted_workspace_roots,
-          origin: q.caller_role === 'mcp_server' ? 'user_request' : 'local_admin',
-        });
-        if (!TERMINAL_TASK_STATES.has(next.status) || next.status === 'CANCELLED') return;
-        // An inline result from an automatic turn has no waiting caller.
-        if (next.status === 'FAILED') throw new Error(next.error_message || 'Follow-up failed');
-        return this.#sendTaskWakeup(next.task_id, next.status, next.mode, q.conversation_id);
-      } catch (error) {
-        failure = `\n追加任务启动失败：${error.message.slice(0, 400)}`;
+      for (const backoff of [0, 1000, 2000]) {
+        if (backoff) await delay(backoff, null, { signal }).catch(() => {});
+        if (signal.aborted || !this.server?.listening) return;
+        try {
+          const q = JSON.parse(task.queued_followup_json);
+          const next = await this.followupTask({
+            task_id: taskId, prompt: q.prompts.join('\n\n'), write_policy: q.write_policy,
+            wait_seconds: 0, notify_on_complete: true, idempotency_key: 'queued:' + taskId,
+          }, {
+            callerRole: q.caller_role, conversationId: q.conversation_id, trustedWorkspaceRoots: q.trusted_workspace_roots,
+            origin: q.caller_role === 'mcp_server' ? 'user_request' : 'local_admin',
+          });
+          if (next.dispatched === false) {
+            failure = '\n追加群消息已记录，但未命中成员触发条件（未派发）。';
+            break;
+          }
+          if (next.status === 'FAILED') throw new Error(next.error_message || 'Follow-up failed');
+          if (!TERMINAL_TASK_STATES.has(next.status) || next.status === 'CANCELLED') return clear();
+          // A queued turn can finish inline without a waiting caller.
+          this.#taskTransaction(() => {
+            clear();
+            this.db.prepare('UPDATE tasks SET notify_on_complete = 1 WHERE task_id = ?').run(next.task_id);
+          });
+          return this.#trackCompletion(next.task_id, next.status);
+        } catch (error) {
+          if (error.code === 'CONCURRENCY_LIMIT_EXCEEDED' && backoff < 2000) continue;
+          failure = `\n追加任务启动失败：${error.message.slice(0, 400)}`;
+          break;
+        }
       }
     }
-    if (task.notify_on_complete) return this.#sendTaskWakeup(taskId, status, task.mode, task.caller_conversation_id, failure);
+    this.#taskTransaction(() => {
+      clear();
+      if (task.notify_on_complete && task.caller_conversation_id && this.taskWakeupAdapter) {
+        // Explicit admin wakeups share the interactive outbox. The task keeps its original origin.
+        this.db.prepare(`
+          UPDATE delivery_outbox SET channel = 'conversation_notify', status = 'PENDING',
+            origin = CASE WHEN origin = 'local_admin' THEN 'user_request' ELSE origin END,
+            payload_json = json_set(payload_json, '$.failure', ?), updated_at = ? WHERE delivery_id = ?
+        `).run(failure, Date.now(), 'dlv_' + taskId);
+      }
+    });
+    if (task.notify_on_complete) this.#startWakeupDrain(task.caller_conversation_id);
   }
 
   #withFallbackContext(task, prompt) {
+    if (prompt.startsWith('[Context from previous turn]')) return prompt;
     const session = this.db.prepare("SELECT 1 FROM provider_sessions WHERE thread_id = ? AND status = 'ACTIVE' LIMIT 1")
       .get(task.thread_id);
     if (session) return prompt;
@@ -2818,20 +2870,76 @@ export class AgentPodHub {
     return runs.map(r => `${r.bot_slug}: ${r.preview || r.status}`.slice(0, perRun)).join('\n').slice(0, 1200);
   }
 
-  async #sendTaskWakeup(taskId, status, mode, conversation_id, failure = '') {
-    if (!conversation_id || !this.taskWakeupAdapter) return;
-    const message = `[Agent Pod 任务完成] task_id=${taskId} status=${status} mode=${mode}${failure}\n` +
-      `结果摘要（如需全文请调用 pod_task(action="result", task_id="${taskId}")）：\n${this.#taskPreview(taskId) || status}`;
-    let error = null;
+  #startWakeupDrain(conversationId) {
+    if (!conversationId || !this.taskWakeupAdapter || this.activeWakeupDrains.has(conversationId)) return;
+    this.activeWakeupDrains.add(conversationId);
+    const pending = this.#drainWakeups(conversationId)
+      .catch(error => console.error('Interactive wakeup failed', conversationId, error))
+      .finally(() => this.pendingWakeups.delete(pending));
+    this.pendingWakeups.add(pending);
+  }
+
+  #wakeupPayload(conversation_id, rows) {
+    const { task_id, status, mode, failure } = rows[0];
+    if (rows.length === 1) {
+      const message = `[Agent Pod 任务完成] task_id=${task_id} status=${status} mode=${mode}${failure}\n` +
+        `结果摘要（如需全文请调用 pod_task(action="result", task_id="${task_id}")）：\n${this.#taskPreview(task_id) || status}`;
+      return { conversation_id, task_id, mode, status, message };
+    }
+    const task_ids = rows.map(r => r.task_id);
+    const summaries = rows.map(r =>
+      `[${r.status}] ${r.task_id} ${(this.#taskPreview(r.task_id) || '').slice(0, 240)}${r.failure}`);
+    const message = `[Agent Pod 批量任务完成] 共 ${rows.length} 个任务已完成：\n${summaries.join('\n')}\n` +
+      '如需全文请调用 pod_task(action="result", task_id="对应任务ID")';
+    return { conversation_id, task_id, task_ids, mode: 'batch', status: 'BATCH', message };
+  }
+
+  async #drainWakeups(conversationId) {
+    const { signal } = this.completionStop;
+    let deferredUntil = 0;
     try {
-      const sent = await this.taskWakeupAdapter({ conversation_id, task_id: taskId, mode, status, message });
-      if (sent?.skipped) return;
-      if (sent === false || sent?.ok === false) error = sent?.error || 'Wakeup failed';
-    } catch (err) { error = err.message; }
-    this.db.prepare(`
-      UPDATE delivery_outbox SET channel = 'conversation_notify', status = ?, last_error = ?,
-        attempt_count = attempt_count + 1, updated_at = ? WHERE delivery_id = ?
-    `).run(error ? 'FAILED' : 'SENT', error, Date.now(), 'dlv_' + taskId);
+      // Let startup recovery enqueue all completed tasks before selecting the first batch.
+      await Promise.resolve();
+      const ready = this.db.prepare(`
+        SELECT d.delivery_id, d.task_id, d.attempt_count, t.mode, t.status,
+          coalesce(json_extract(d.payload_json, '$.failure'), '') AS failure
+        FROM delivery_outbox d JOIN tasks t ON t.task_id = d.task_id
+        WHERE d.target_conversation_id = ? AND d.origin = 'user_request' AND d.channel = 'conversation_notify'
+          AND d.status IN ('PENDING','FAILED') AND d.attempt_count < 3 AND t.status <> 'CANCELLED'
+        ORDER BY d.created_at, d.rowid
+      `);
+      while (!signal.aborted && this.server?.listening) {
+        const rows = ready.all(conversationId);
+        if (!rows.length) return;
+        let sent, error = null;
+        try {
+          sent = await this.taskWakeupAdapter(this.#wakeupPayload(conversationId, rows));
+          if (sent === false || sent?.ok === false) error = sent?.error || 'Wakeup failed';
+        } catch (err) { error = err.message || 'Wakeup failed'; }
+        if (sent?.deferred) {
+          deferredUntil ||= Date.now() + 15 * 60_000;
+          const remaining = deferredUntil - Date.now();
+          if (remaining <= 0) return; // Leave queued for restart or the next completion.
+          await delay(Math.min(this.wakeupPollMs, remaining), null, { signal });
+          continue;
+        }
+        deferredUntil = 0;
+        // Update only the selected rows. More tasks may have arrived during delivery.
+        this.db.prepare(`
+          UPDATE delivery_outbox SET channel = ?, status = ?, last_error = ?,
+            attempt_count = attempt_count + ?, updated_at = ?
+          WHERE delivery_id IN (SELECT value FROM json_each(?))
+        `).run(sent?.skipped ? 'inbox_only' : 'conversation_notify', error ? 'FAILED' : 'SENT',
+          error, sent?.skipped ? 0 : 1, Date.now(), JSON.stringify(rows.map(r => r.delivery_id)));
+        if (error && rows.some(r => r.attempt_count < 2)) {
+          await delay(rows.some(r => r.attempt_count === 1) ? 5000 : 2000, null, { signal });
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    } finally {
+      this.activeWakeupDrains.delete(conversationId);
+    }
   }
 
   #notifyWaitersIfTerminal(taskId, status) {
@@ -3416,10 +3524,7 @@ export class AgentPodHub {
       if (task.status === 'CANCELLED' || task.error_message === 'Cancelled by user or controller') {
         throw Object.assign(new Error('Task cancelled'), { code: 'TASK_CANCELLED' });
       }
-      if (TERMINAL_TASK_STATES.has(task.status)) {
-        prompt = this.#withFallbackContext(task, prompt.trim());
-        return null;
-      }
+      if (TERMINAL_TASK_STATES.has(task.status)) return null;
       const data = JSON.parse(task.queued_followup_json || 'null') ?? {
         prompts: [], write_policy, caller_role: ctx.callerRole, conversation_id: ctx.conversationId ?? null,
         trusted_workspace_roots: ctx.trustedWorkspaceRoots || [],
@@ -3460,22 +3565,25 @@ export class AgentPodHub {
     this.#assertConversationOwnership(parentTask.caller_conversation_id, ctx, `Task ${parentTaskId}`);
     this.#assertThreadNotMixedOwnership(parentTask.thread_id, ctx);
 
+    const requestedWritePolicy = params.write_policy || 'readonly';
+    if (parentTask.group_id) {
+      if (requestedWritePolicy !== 'readonly') {
+        throw Object.assign(new Error('Group follow-ups must be readonly'), { code: 'FORBIDDEN_WRITE_POLICY' });
+      }
+      return this.sendGroupMessage({
+        group_id: parentTask.group_id, thread_id: parentTask.thread_id, message: prompt, cwd: parentTask.cwd,
+        wait_seconds: params.wait_seconds, notify_on_complete: params.notify_on_complete, idempotency_key: params.idempotency_key,
+      }, ctx);
+    }
     const parentRuns = this.db
       .prepare('SELECT bot_id, bot_slug FROM task_runs WHERE task_id = ? ORDER BY round_num, run_id')
       .all(parentTaskId);
     const members = [...new Set(parentRuns.map((r) => r.bot_id || r.bot_slug))];
 
-    const requestedWritePolicy = params.write_policy || 'readonly';
-    if (requestedWritePolicy !== 'readonly' && parentTask.group_id) {
-      throw Object.assign(
-        new Error('FORBIDDEN_WRITE_POLICY: Group threads cannot be elevated to workspace_write via followup'),
-        { code: 'FORBIDDEN_WRITE_POLICY' }
-      );
-    }
     return await this.submitTask(
       {
         notify_on_complete: params.notify_on_complete,
-        prompt,
+        prompt: this.#withFallbackContext(parentTask, prompt),
         thread_id: parentTask.thread_id,
         mode: 'single',
         members: members.length > 0 ? members : ['@codex'],
@@ -3484,7 +3592,8 @@ export class AgentPodHub {
         wait_seconds: params.wait_seconds ?? 45,
         idempotency_key: params.idempotency_key,
       },
-      ctx
+      ctx,
+      { idempotencyPrompt: prompt }
     );
   }
 
@@ -4016,7 +4125,7 @@ export class AgentPodHub {
     return { audits: rows };
   }
 
-  async submitTask(params, ctx) {
+  async submitTask(params, ctx, { idempotencyPrompt } = {}) {
     // Direct admin submissions can omit the origin normally supplied by RPC dispatch.
     if (ctx.callerRole === 'local_admin' && ctx.origin === undefined && params.origin === 'scheduled_job') {
       ctx = { ...ctx, origin: 'scheduled_job' };
@@ -4035,7 +4144,7 @@ export class AgentPodHub {
     }
     const snapshot = params.group_id || params.group_slug
       ? await this.#submitGroupStructuredTask(params, ctx)
-      : await this.#executeTaskSubmission(params, ctx);
+      : await this.#executeTaskSubmission(params, ctx, { idempotencyPrompt });
     return this.#armTaskWakeupIfRunning(snapshot, params, ctx);
   }
 
@@ -5188,7 +5297,7 @@ export class AgentPodHub {
       canonicalJson({
         mode,
         members: canonicalMemberKeys,
-        prompt,
+        prompt: internalMeta.idempotencyPrompt ?? prompt,
         cwd,
         thread_id: params.thread_id || null,
         write_policy: writePolicy,
@@ -5861,6 +5970,7 @@ export class AgentPodHub {
           cwd: invocation.cwd,
           stdinPrompt: invocation.stdinPrompt,
           extraEnv: invocation.extraEnv,
+          includeProxyEnv: invocation.includeProxyEnv,
           pathPrepend: invocation.pathPrepend || [],
           runTmpDir,
           metaPath,

@@ -173,7 +173,7 @@ function nextTime(s, now) {
   return nextCronTimeAfter(s.cron_expr, now);
 }
 
-function dueSlot(s, now) {
+function dueSlot(s, now, tickMs) {
   const first = s.next_run_at;
   let planned = first;
   let next = null;
@@ -186,7 +186,8 @@ function dueSlot(s, now) {
     next = nextCronTimeAfter(cron, now);
   }
   const missed = planned > first;
-  const skip = now - planned > s.catchup_grace_ms || (missed && s.catchup_policy === 'skip');
+  const grace = missed ? s.catchup_grace_ms : Math.max(s.catchup_grace_ms, tickMs * 2);
+  const skip = now - planned > grace || (missed && s.catchup_policy === 'skip');
   return { planned, next, skip, trigger: missed ? 'catchup' : 'scheduled' };
 }
 
@@ -517,7 +518,7 @@ export class ScheduleManager {
 
   #claim(s, now, manual) {
     const id = s.schedule_id;
-    const slot = manual ? { planned: now, trigger: 'manual' } : dueSlot(s, now);
+    const slot = manual ? { planned: now, trigger: 'manual' } : dueSlot(s, now, this.schedulerTickMs);
     if (!manual) {
       this.#update(id, { next_run_at: slot.next, status: slot.next === null ? 'COMPLETED' : 'ACTIVE' });
       if (slot.skip) return null;

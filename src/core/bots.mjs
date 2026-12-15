@@ -1413,7 +1413,8 @@ export class BotManager {
           summaryText,
           now
         );
-      this.db.prepare('UPDATE bots SET revision = ?, updated_at = ? WHERE bot_id = ?').run(nextRev, now, botRow.bot_id);
+      this.db.prepare('UPDATE bots SET revision = ? WHERE bot_id = ?').run(nextRev, botRow.bot_id);
+      this.#invalidateMemorySessions(botRow.bot_id, now);
       this.#recordCommittedFsTxnInTx(txId, botRow.bot_id, 'memory_mutate', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
@@ -1597,7 +1598,8 @@ export class BotManager {
           `Undo revision ${targetRev.revision_id}`,
           now
         );
-      this.db.prepare('UPDATE bots SET revision = ?, updated_at = ? WHERE bot_id = ?').run(nextRev, now, botRow.bot_id);
+      this.db.prepare('UPDATE bots SET revision = ? WHERE bot_id = ?').run(nextRev, botRow.bot_id);
+      this.#invalidateMemorySessions(botRow.bot_id, now);
       this.#recordCommittedFsTxnInTx(txId, botRow.bot_id, 'memory_undo', now);
       this.db.exec('COMMIT;');
       this.#removeFsTxnJournal(journalPath);
@@ -1618,6 +1620,13 @@ export class BotManager {
   }
 
   // --- Admin-Only USER.md Management ---
+
+  #invalidateMemorySessions(botId, now) {
+    this.db.prepare('UPDATE bots SET session_generation = session_generation + 1, updated_at = ? WHERE bot_id = ?')
+      .run(now, botId);
+    this.db.prepare("UPDATE provider_sessions SET status = 'INVALIDATED', updated_at = ? WHERE member_key = ? AND status = 'ACTIVE'")
+      .run(now, botId);
+  }
 
   getUserMdAdmin() {
     const userMdPath = join(this.paths.dataRoot, 'USER.md');
@@ -1647,7 +1656,21 @@ export class BotManager {
       outLines.push(`## ${sec.title}`, '', sec.body, '');
     }
     const nextContent = outLines.join('\n').trimEnd() + '\n';
-    writeFileAtomicSecure(userMdPath, nextContent, this.paths.dataRoot);
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const bot of this.db.prepare("SELECT * FROM bots WHERE status = 'ACTIVE'").all()) {
+        const sections = this.formatBotSummary(bot).effective_user_sections;
+        if (sections.some(name => name.toLowerCase() === title.toLowerCase())) {
+          this.#invalidateMemorySessions(bot.bot_id, now);
+        }
+      }
+      writeFileAtomicSecure(userMdPath, nextContent, this.paths.dataRoot);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
     return this.getUserMdAdmin();
   }
 

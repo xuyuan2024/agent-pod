@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { buildSafeChildEnv, resolveExecutable } from './base.mjs';
+import { buildSafeChildEnv, execProbe, resolveExecutable } from './base.mjs';
 
 export const SAFE_SESSION_ID_RE = /^(?!-)[A-Za-z0-9._:-]{4,128}$/;
 
@@ -16,7 +16,7 @@ export function formatReadonlyAdvisorPrompt(systemPreamble, prompt) {
   ].filter(Boolean).join('\n\n');
 }
 
-export function probeCliBinary(candidates, { binaryOverride, versionArgs = ['--version'] } = {}) {
+export function probeCliBinary(candidates, { binaryOverride, versionArgs = ['--version'], asyncProbe = false } = {}) {
   let bin = binaryOverride;
   if (!bin) {
     for (const name of candidates) {
@@ -24,27 +24,41 @@ export function probeCliBinary(candidates, { binaryOverride, versionArgs = ['--v
       if (bin) break;
     }
   }
-  let version = null;
-  if (bin) {
-    const probe = spawnSync(bin, versionArgs, {
-      env: buildSafeChildEnv(), encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL',
-      stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 65536,
-    });
-    if (probe.status === 0) version = probe.stdout.trim() || probe.stderr.trim() || null;
-  }
-  return { checkedAt: Date.now(), bin: bin || null, version, available: Boolean(version) };
+  const options = {
+    env: buildSafeChildEnv({ includeProxyEnv: true }), encoding: 'utf8', timeout: 3000,
+    killSignal: 'SIGKILL', maxBuffer: 65536,
+  };
+  const result = probe => {
+    const version = probe?.status === 0 ? probe.stdout.trim() || probe.stderr.trim() || null : null;
+    return { checkedAt: Date.now(), bin: bin || null, version, available: Boolean(version) };
+  };
+  if (!bin) return result(null);
+  return asyncProbe ? execProbe(bin, versionArgs, options).then(result) : result(spawnSync(bin, versionArgs, options));
 }
 
 export class ReadonlyCliAdapter {
   #probe;
+  #refreshPromise;
 
   constructor({ binaryOverride } = {}) {
     this.binaryOverride = binaryOverride;
   }
 
+  async refreshCapabilities() {
+    this.#refreshPromise ??= Promise.resolve(probeCliBinary(this.candidates ?? [this.id], {
+      binaryOverride: this.binaryOverride, asyncProbe: true,
+    })).then(probe => {
+      this.#probe = probe;
+      return this.getCapabilities();
+    }).finally(() => { this.#refreshPromise = null; });
+    return this.#refreshPromise;
+  }
+
   getCapabilities() {
-    if (!this.#probe || Date.now() - this.#probe.checkedAt >= 60000) {
+    if (!this.#probe) {
       this.#probe = probeCliBinary(this.candidates ?? [this.id], { binaryOverride: this.binaryOverride });
+    } else if (Date.now() - this.#probe.checkedAt >= 600_000) {
+      void this.refreshCapabilities();
     }
     const { available, bin, version } = this.#probe;
     return {
@@ -72,7 +86,7 @@ export class ReadonlyCliAdapter {
     const args = this.buildArgs(realCwd);
     if (resumeSessionId) args.push(...this.resumeArgs(resumeSessionId));
     else if (ephemeral) args.push(this.ephemeralFlag);
-    return { cmd: caps.binary_path, args, cwd: realCwd, stdinPrompt: formatReadonlyAdvisorPrompt(systemPreamble, prompt) };
+    return { cmd: caps.binary_path, args, cwd: realCwd, includeProxyEnv: true, stdinPrompt: formatReadonlyAdvisorPrompt(systemPreamble, prompt) };
   }
 
   ephemeralFlag = '--no-session-persistence';
