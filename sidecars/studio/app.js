@@ -177,23 +177,32 @@ function online(t) {
     state.agents.some(a => a.agent_id === t.provider && a.available);
 }
 const glyphs = {
-  antigravity: 'M12 2C13.5 9.5 14.5 10.5 22 12C14.5 13.5 13.5 14.5 12 22C10.5 14.5 9.5 13.5 2 12C9.5 10.5 10.5 9.5 12 2Z',
-  codex: 'M4 6l6 6-6 6M12 18h8',
-  qoder: 'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
-  codebuddy: 'M13 14H8l-5 4V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2M9 17v1a1 1 0 0 0 1 1h7l4 3v-9a2 2 0 0 0-2-2h-2M7 9h5',
-  omp: 'M12 3l10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',
-  opencode: 'M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
-  bot: 'M12 7V3M10 3h4M6 7h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3ZM9 12v3M15 12v3',
-  group: 'M12 8a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM2 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 7M18 14a5 5 0 0 1 4 5v1',
+  antigravity: {
+    fill: true,
+    d: 'M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91',
+  },
+  codex: {
+    fill: true,
+    d: 'M22.282 9.821a6 6 0 0 0-.516-4.91a6.05 6.05 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a6 6 0 0 0-3.998 2.9a6.05 6.05 0 0 0 .743 7.097a5.98 5.98 0 0 0 .51 4.911a6.05 6.05 0 0 0 6.515 2.9A6 6 0 0 0 13.26 24a6.06 6.06 0 0 0 5.772-4.206a6 6 0 0 0 3.997-2.9a6.06 6.06 0 0 0-.747-7.073M13.26 22.43a4.48 4.48 0 0 1-2.876-1.04l.141-.081l4.779-2.758a.8.8 0 0 0 .392-.681v-6.737l2.02 1.168a.07.07 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494M3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085l4.783 2.759a.77.77 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646M2.34 7.896a4.5 4.5 0 0 1 2.366-1.973V11.6a.77.77 0 0 0 .388.677l5.815 3.354l-2.02 1.168a.08.08 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.08.08 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667m2.01-3.023l-.141-.085l-4.774-2.782a.78.78 0 0 0-.785 0L9.409 9.23V6.897a.07.07 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.8.8 0 0 0-.393.681zm1.097-2.365l2.602-1.5l2.607 1.5v2.999l-2.597 1.5l-2.607-1.5Z',
+  },
+  qoder: { d: 'M11.5 4.5a7 7 0 1 0 0 14a7 7 0 0 0 0-14ZM14.5 14.5L19.5 19.5' },
+  codebuddy: { d: 'M8 7L3.5 12L8 17M16 7L20.5 12L16 17M10.2 10.5h.01M13.8 10.5h.01M9.8 14.5a3.2 3.2 0 0 0 4.4 0' },
+  omp: { d: 'M4.5 7.5H19.5M9 7.5V18.5M15 7.5V16a2.5 2.5 0 0 0 2.5 2.5H19' },
+  opencode: { fill: true, evenodd: true, d: 'M5 4h14v16H5V4zm3.5 3.5v9h7v-9h-7z' },
+  bot: { d: 'M12 7V3M10 3h4M6 7h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3ZM9 12v3M15 12v3' },
+  group: { d: 'M12 8a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM2 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 7M18 14a5 5 0 0 1 4 5v1' },
 };
 function avatar(t) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(ns, 'path');
   const kind = t.group_id ? 'group' : t.bot_id ? 'bot' : t.provider;
-  path.setAttribute('d', glyphs[kind] || glyphs.bot);
+  const spec = glyphs[kind] || glyphs.bot;
+  if (spec.fill) svg.classList.add('solid');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', spec.d);
+  if (spec.evenodd) path.setAttribute('fill-rule', 'evenodd');
   svg.append(path);
   const tile = el('span', null, 'avatar');
   tile.append(svg);
