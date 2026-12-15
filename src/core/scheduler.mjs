@@ -161,7 +161,7 @@ function owner(ctx) {
   return ctx.conversationId;
 }
 
-async function defaultDelivery({ conversation_id, message }) {
+export async function sendConversationMessage({ conversation_id, message }) {
   const app = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
   const binary = process.env.AGENTAPI_BIN || resolveExecutable('agentapi') || join(app, 'bin', 'agentapi');
   await execute(binary, ['send-message', conversation_id, message], { timeout: 10000, maxBuffer: 65536 });
@@ -198,7 +198,7 @@ export class ScheduleManager {
 
   constructor(hub, {
     clock = Date.now, schedulerTickMs = 5000, minIntervalMs = MINUTE,
-    conversationDeliveryAdapter = defaultDelivery, resolveAuthorizedCwd,
+    conversationDeliveryAdapter = sendConversationMessage, resolveAuthorizedCwd,
   } = {}) {
     this.hub = hub;
     this.now = typeof clock === 'function' ? clock : () => clock.now();

@@ -54,6 +54,9 @@ function classifyAgentPodAction(toolName, innerArgs) {
     if (action === 'status' || action === 'result') {
       return { requiresTicket: true, expectedAction: 'read_task', targetResourceId: taskId };
     }
+    if (action === 'queue_followup') {
+      return { requiresTicket: true, expectedAction: 'queue_followup_task', targetResourceId: taskId };
+    }
     if (action === 'followup') {
       return { requiresTicket: true, expectedAction: 'followup_task', targetResourceId: taskId };
     }

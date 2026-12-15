@@ -664,7 +664,7 @@ test('P3.2-1: Controlled workspace_write governance (Codex-only capability, Bot 
   }
 });
 
-test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across multiple restarts, rwTmpRoot failure convergence, Git capture error semantics (not_git/error/overflow/timeout/truncated), and v13->v16 + scoped_write downgrade migration', async () => {
+test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across multiple restarts, rwTmpRoot failure convergence, Git capture error semantics (not_git/error/overflow/timeout/truncated), and v13->v17 + scoped_write downgrade migration', async () => {
   const baseDir = realpathSync(mkdtempSync(join(tmpdir(), 'agent-pod-p321-res-')));
   let decoyProc = null;
   try {
@@ -1099,7 +1099,7 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
     mkdirSync(qSub, { recursive: true });
     initGitRepo(qWork);
 
-    // Boot once to initialize v16 schema & paths cleanly, then stop
+    // Boot once to initialize v17 schema & paths cleanly, then stop
     const qInit = new AgentPodHub({ dataDir: qData, enableTestMock: true });
     await qInit.start();
     const qRwTmpRoot = qInit.rwTmpRoot;
@@ -1339,7 +1339,7 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
       try { process.kill(-retryDecoy.pid, 'SIGKILL'); } catch {}
     }
 
-    // 4. Authentic 972f56e v13 -> v16 ALTER-path upgrade + legacy 'scoped_write' Bot fail-closed downgrade (P2-04)!
+    // 4. Authentic 972f56e v13 -> v17 ALTER-path upgrade + legacy 'scoped_write' Bot fail-closed downgrade (P2-04)!
     const v13Data = join(baseDir, 'v13_data');
     const v13Paths = resolveDataPaths(v13Data);
     mkdirSync(v13Paths.runtimeDir, { recursive: true });
@@ -1447,14 +1447,14 @@ test('P3.2-1b (Phase 3.2.1 Resilience): Persistent workspace quarantine across m
     const hubV13 = new AgentPodHub({ dataDir: v13Data, enableTestMock: true });
     await hubV13.start();
     try {
-      assert.equal(hubV13.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '16');
+      assert.equal(hubV13.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '17');
       // Verify genuine ALTER TABLE upgrade kept existing v13 task row with NULL new columns!
       const v13Task = hubV13.db.prepare("SELECT task_id, workspace_baseline_json, workspace_changes_json FROM tasks WHERE task_id = 'tsk_v13_existing'").get();
       assert.equal(v13Task?.task_id, 'tsk_v13_existing');
       assert.equal(v13Task?.workspace_baseline_json, null);
       assert.equal(v13Task?.workspace_changes_json, null);
       const migratedBot = hubV13.db.prepare("SELECT write_policy_max, session_generation FROM bots WHERE bot_id = 'bot_v13_sw'").get();
-      assert.equal(migratedBot.write_policy_max, 'readonly', 'Legacy scoped_write MUST fail-closed downgrade to readonly on v13->v16 migration');
+      assert.equal(migratedBot.write_policy_max, 'readonly', 'Legacy scoped_write MUST fail-closed downgrade to readonly on v13->v17 migration');
       assert.equal(migratedBot.session_generation, 4, 'Legacy scoped_write downgrade MUST bump session_generation');
       const admV13 = new HubRpcClient({ dataDir: v13Data, role: 'admin' });
       const renamed = await admV13.call('bot_update', { bot_id: 'bot_v13_sw', display_name: 'Legacy SW Updated' });

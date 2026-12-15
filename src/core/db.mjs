@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 const SCHEDULER_SCHEMA = `
   CREATE TABLE IF NOT EXISTS authorized_checks (
@@ -225,6 +225,8 @@ export function openStateDb(dbPath) {
       mode TEXT NOT NULL CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
       origin TEXT NOT NULL CHECK (origin IN ('user_request', 'scheduled_job', 'bot_internal', 'system_delivery', 'group_turn', 'local_admin')),
       caller_conversation_id TEXT,
+      notify_on_complete INTEGER NOT NULL DEFAULT 0,
+      queued_followup_json TEXT,
       parent_task_id TEXT,
       root_task_id TEXT,
       hop_depth INTEGER NOT NULL DEFAULT 0,
@@ -692,6 +694,10 @@ function runMigrations(db, prevVersion) {
       if (!taskCols.has('workspace_baseline_json')) db.exec('ALTER TABLE tasks ADD COLUMN workspace_baseline_json TEXT;');
       if (!taskCols.has('workspace_changes_json')) db.exec('ALTER TABLE tasks ADD COLUMN workspace_changes_json TEXT;');
     }
+
+    const taskColumns = getColumnNames(db, 'tasks');
+    if (!taskColumns.has('notify_on_complete')) db.exec('ALTER TABLE tasks ADD COLUMN notify_on_complete INTEGER NOT NULL DEFAULT 0');
+    if (!taskColumns.has('queued_followup_json')) db.exec('ALTER TABLE tasks ADD COLUMN queued_followup_json TEXT');
 
     // Phase 3.2.1 (P0-01): Persistent workspace quarantine records surviving Hub restarts
     db.exec(`

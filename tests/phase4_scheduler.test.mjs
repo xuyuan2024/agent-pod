@@ -89,7 +89,7 @@ test('P4-1: admin-only authorization, script integrity and three-state prechecks
   const path = join(f.cwd, 'check.sh');
   const script = body => writeFileSync(path, '#!/bin/sh\n' + body + '\n', { mode: 0o700 });
   const authorize = (script_path = path) => f.admin('check_authorize', {
-    name: 'monitor', script_path, default_timeout_ms: 1000,
+    name: 'monitor', script_path, default_timeout_ms: 2500,
   });
   script('exit 1');
   const link = path + '.link';
@@ -300,10 +300,12 @@ test('P4-2: cron, one-shot, sleep catch-up, overlap, budget and crash recovery',
 });
 
 function checkMigration(path) {
-  // v16 is additive. Removing exactly its three tables also drops their indexes.
+  // Restore v15 by removing the scheduling tables and completion fields.
   const legacy = openStateDb(path);
   try {
     legacy.exec(`
+      ALTER TABLE tasks DROP COLUMN notify_on_complete;
+      ALTER TABLE tasks DROP COLUMN queued_followup_json;
       DROP TABLE schedule_runs;
       DROP TABLE schedules;
       DROP TABLE authorized_checks;
@@ -314,7 +316,7 @@ function checkMigration(path) {
   } finally { legacy.close(); }
   const db = openStateDb(path);
   try {
-    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '16');
+    assert.equal(db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get().value, '17');
     assert.equal(db.prepare("SELECT display_name FROM bots WHERE bot_id = 'bot_legacy'").get().display_name, 'Existing Bot');
     for (const [type, names] of [
       ['table', ['schedules', 'authorized_checks', 'schedule_runs']],
@@ -1031,8 +1033,11 @@ function checkEarlyV16(path) {
   const read = db => db.prepare("SELECT * FROM schedule_runs WHERE schedule_run_id = 'r'").get();
   let original;
   try {
+    legacy.exec("UPDATE schema_meta SET value = '16' WHERE key = 'schema_version'");
     assert.equal(version(legacy), '16');
     legacy.exec(`
+      ALTER TABLE tasks DROP COLUMN notify_on_complete;
+      ALTER TABLE tasks DROP COLUMN queued_followup_json;
       DROP TABLE schedule_runs;
       CREATE TABLE schedule_runs (
         schedule_run_id TEXT PRIMARY KEY,
@@ -1061,7 +1066,7 @@ function checkEarlyV16(path) {
 
   const db = openStateDb(path);
   try {
-    assert.equal(version(db), '16');
+    assert.equal(version(db), '17');
     assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE name = 'schedule_runs'").get().sql, /'PENDING_DISPATCH'/);
     const migrated = read(db);
     for (const [key, value] of Object.entries(original)) assert.equal(migrated[key], value, key);

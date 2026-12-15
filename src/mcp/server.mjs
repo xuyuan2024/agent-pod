@@ -14,6 +14,11 @@ const hubClient = new HubRpcClient({ role: 'mcp' });
 
 const SCHEDULE_ACTIONS = ['list', 'get', 'create', 'update', 'pause', 'resume', 'delete', 'run_now', 'runs', 'checks_list'];
 
+const ASYNC_OPTIONS = {
+  wait_seconds: { type: 'number', description: 'Inline wait in seconds (0..90). Use 0 for non-blocking dispatch with automatic completion wakeup.' },
+  notify_on_complete: { type: 'boolean', description: 'Wake this conversation if dispatch returns before completion (default true for user requests).' },
+};
+
 const TOOLS = [
   {
     name: 'pod_agents',
@@ -54,7 +59,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Optional short title when creating a new Thread.' },
         cwd: { type: 'string', description: 'Absolute workspace directory within trusted host/admin workspaces.' },
         idempotency_key: { type: 'string', description: 'Optional client idempotency key preventing duplicate runs.' },
-        wait_seconds: { type: 'number', description: 'Seconds to wait inline before returning RUNNING (0..90, default 45).' },
+        ...ASYNC_OPTIONS,
         ephemeral: { type: 'boolean', description: 'If true, avoids persisting underlying provider session file.' },
       },
       required: ['prompt'],
@@ -66,21 +71,21 @@ const TOOLS = [
   {
     name: 'pod_task',
     title: 'Inspect, Read, Follow Up, or Cancel Task',
-    description: 'Queries async task progress ("status"), reads results or paginated full output ("result"), sends a multi-turn follow-up on the task thread ("followup", defaulting strictly to readonly unless write_policy="workspace_write" is explicitly passed for Codex), or cancels running processes ("cancel").',
+    description: 'Queries async task progress ("status"), reads results or paginated full output ("result"), sends a multi-turn follow-up on the task thread ("followup", defaulting strictly to readonly unless write_policy="workspace_write" is explicitly passed for Codex), appends instructions for one automatic next turn ("queue_followup"), or cancels running processes ("cancel").',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'result', 'followup', 'cancel'] },
+        action: { type: 'string', enum: ['status', 'result', 'followup', 'queue_followup', 'cancel'] },
         task_id: { type: 'string' },
         run_id: { type: 'string', description: 'Optional specific TaskRun ID for paginated full text read.' },
         offset: { type: 'number', description: 'Character offset when reading paginated full output.' },
-        prompt: { type: 'string', description: 'Follow-up prompt when action="followup".' },
+        prompt: { type: 'string', description: 'Follow-up prompt for followup or queue_followup.' },
         write_policy: {
           type: 'string',
           enum: ['readonly', 'workspace_write'],
-          description: 'Optional write policy when action="followup" (always defaults to "readonly"; set "workspace_write" explicitly to continue editing code in the fixed Codex Coder Thread).',
+          description: 'Optional write policy for followup or queue_followup (always defaults to "readonly"; set "workspace_write" explicitly to continue editing code in the fixed Codex Coder Thread).',
         },
-        wait_seconds: { type: 'number', description: 'Optional wait time in seconds (0..90) when polling status/result or followup.' },
+        ...ASYNC_OPTIONS,
         idempotency_key: { type: 'string' },
       },
       required: ['action', 'task_id'],
@@ -309,7 +314,7 @@ const TOOLS = [
         cwd: { type: 'string', description: 'Authorized workspace directory for read-only inspection.' },
         title: { type: 'string', description: 'Optional title when opening a new Group Thread.' },
         idempotency_key: { type: 'string', description: 'Optional client idempotency key.' },
-        wait_seconds: { type: 'number', description: 'Seconds to wait inline (0..90, default 45).' },
+        ...ASYNC_OPTIONS,
       },
       required: ['message'],
     },
@@ -515,6 +520,7 @@ async function handleToolCall(name, args) {
       if (action === 'cancel') {
         return await hubClient.call('cancel_task', args);
       }
+      if (action === 'queue_followup') return await hubClient.call('queue_followup_task', args);
       if (action === 'followup') {
         return await hubClient.call('followup_task', args);
       }

@@ -1,5 +1,5 @@
 import net from 'node:net';
-import { ScheduleManager } from './scheduler.mjs';
+import { ScheduleManager, sendConversationMessage } from './scheduler.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -87,6 +87,7 @@ const VALID_TICKET_ACTIONS = new Set([
   ...SCHEDULE_RPCS.keys(),
   'submit_task',
   'followup_task',
+  'queue_followup_task',
   'cancel_task',
   'create_thread',
   'read_task',
@@ -133,6 +134,7 @@ const MUTATING_TICKET_ACTIONS = new Set([
   'schedule_run_now',
   'submit_task',
   'followup_task',
+  'queue_followup_task',
   'cancel_task',
   'create_thread',
   'bot_create',
@@ -329,6 +331,22 @@ function execFileAsync(bin, args, opts = {}) {
   });
 }
 
+async function wakeConversation({ conversation_id, message }) {
+  if (conversation_id.startsWith('-')) throw new Error('Invalid conversation ID');
+  const { ANTIGRAVITY_LS_ADDRESS: address, ANTIGRAVITY_CSRF_TOKEN: csrf } = process.env;
+  if (address && csrf) {
+    const response = await fetch(`http://${address}/product.v1.ConversationService/GetConversation`, {
+      method: 'POST', signal: AbortSignal.timeout(5000), redirect: 'error',
+      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf },
+      body: JSON.stringify({ conversationId: conversation_id }),
+    });
+    if (!response.ok) throw new Error(`GetConversation failed (${response.status})`);
+    const data = await response.json();
+    if ((data.conversation ?? data).annotations?.archived === true) return { skipped: true };
+  }
+  await sendConversationMessage({ conversation_id, message });
+}
+
 function parsePorcelainZStatus(rawStdout) {
   const tokens = String(rawStdout || '').split('\0');
   const parsed = [];
@@ -428,6 +446,7 @@ export class AgentPodHub {
     schedulerTickMs,
     minScheduleIntervalMs,
     conversationDeliveryAdapter,
+    taskWakeupAdapter,
   } = {}) {
     this.paths = resolveDataPaths(dataDir);
     this.lock = new ExclusiveHubLock(this.paths.lockDbPath);
@@ -513,6 +532,8 @@ export class AgentPodHub {
     this.eventCursors = new Map(); // run_id -> incremental byte cursor
     this.pendingFailedRuns = new Map(); // run_id -> retryable failure spec if DB encountered transient error
     this.progressPoller = null;
+    this.taskWakeupAdapter = taskWakeupAdapter ?? (enableTestMock ? null : wakeConversation);
+    this.pendingWakeups = new Set();
     this.botManager = new BotManager(this);
     this.groupManager = new GroupManager(this);
     this.scheduleManager = new ScheduleManager(this, {
@@ -597,6 +618,7 @@ export class AgentPodHub {
       this.server = null;
     }
     await this.scheduleManager.stop();
+    while (this.pendingWakeups.size) await Promise.allSettled([...this.pendingWakeups]);
     if (existsSync(this.paths.socketPath)) {
       try { unlinkSync(this.paths.socketPath); } catch {}
     }
@@ -2686,11 +2708,116 @@ export class AgentPodHub {
     return nextStatus;
   }
 
+  #armTaskWakeupIfRunning(snapshot, params, ctx) {
+    const notify = params.notify_on_complete === undefined
+      ? ctx.callerRole === 'mcp_server' && ctx.origin === 'user_request'
+      : Boolean(params.notify_on_complete);
+    if (notify && ctx.conversationId && snapshot.task_id && snapshot.dispatched !== false &&
+        !TERMINAL_TASK_STATES.has(snapshot.db_status ?? snapshot.status)) {
+      const row = this.db.prepare(`
+        UPDATE tasks SET notify_on_complete = 1 WHERE task_id = ? AND caller_conversation_id = ?
+          AND status <> 'CANCELLED' AND error_message IS NOT 'Cancelled by user or controller' RETURNING status
+      `).get(snapshot.task_id, ctx.conversationId);
+      if (row && TERMINAL_TASK_STATES.has(row.status)) this.#trackCompletion(snapshot.task_id, row.status);
+    }
+    return snapshot;
+  }
+
+  #taskTransaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  #trackCompletion(taskId, status) {
+    if (!this.server?.listening) return;
+    const pending = this.#onInteractiveTaskSettled(taskId, status)
+      .catch(error => console.error('Task completion hook failed', taskId, error));
+    this.pendingWakeups.add(pending);
+    pending.finally(() => this.pendingWakeups.delete(pending));
+  }
+
+  async #onInteractiveTaskSettled(taskId, status) {
+    const task = this.#taskTransaction(() => {
+      const row = this.db.prepare(`
+        SELECT task_id, thread_id, status, prompt, mode, caller_conversation_id, queued_followup_json, notify_on_complete FROM tasks
+        WHERE task_id = ? AND (notify_on_complete = 1 OR queued_followup_json IS NOT NULL)
+      `).get(taskId);
+      if (row) this.db.prepare('UPDATE tasks SET queued_followup_json = NULL, notify_on_complete = 0 WHERE task_id = ?').run(taskId);
+      return row;
+    });
+    if (!task || status === 'CANCELLED') return;
+    let failure = '';
+    if (task.queued_followup_json) {
+      // The supervisor releases its thread and provider locks after notifying waiters.
+      await new Promise(resolve => setImmediate(resolve));
+      try {
+        const q = JSON.parse(task.queued_followup_json);
+        const prompt = this.#withFallbackContext(task, q.prompts.join('\n\n'));
+        const next = await this.followupTask({
+          task_id: taskId, prompt, write_policy: q.write_policy,
+          wait_seconds: 0, notify_on_complete: true,
+        }, {
+          callerRole: q.caller_role, conversationId: q.conversation_id, trustedWorkspaceRoots: q.trusted_workspace_roots,
+          origin: q.caller_role === 'mcp_server' ? 'user_request' : 'local_admin',
+        });
+        if (!TERMINAL_TASK_STATES.has(next.status) || next.status === 'CANCELLED') return;
+        // An inline result from an automatic turn has no waiting caller.
+        if (next.status === 'FAILED') throw new Error(next.error_message || 'Follow-up failed');
+        return this.#sendTaskWakeup(next.task_id, next.status, next.mode, q.conversation_id);
+      } catch (error) {
+        failure = `\n追加任务启动失败：${error.message.slice(0, 400)}`;
+      }
+    }
+    if (task.notify_on_complete) return this.#sendTaskWakeup(taskId, status, task.mode, task.caller_conversation_id, failure);
+  }
+
+  #withFallbackContext(task, prompt) {
+    const session = this.db.prepare("SELECT 1 FROM provider_sessions WHERE thread_id = ? AND status = 'ACTIVE' LIMIT 1")
+      .get(task.thread_id);
+    if (session) return prompt;
+    return `[Context from previous turn]\nOriginal request: ${task.prompt}\n` +
+      `Previous result: ${this.#taskPreview(task.task_id) || task.status}\n\n[User follow-up]\n${prompt}`;
+  }
+
+  #taskPreview(taskId) {
+    const runs = this.db.prepare(`
+      SELECT bot_slug, status, substr(coalesce(result_text, error_message), 1, 1200) AS preview FROM task_runs
+      WHERE task_id = ? ORDER BY (status = 'SUCCEEDED') DESC, round_num DESC, rowid DESC
+    `).all(taskId);
+    if (runs.length <= 1) return runs[0]?.preview;
+    const perRun = Math.floor(1200 / runs.length) - 1;
+    return runs.map(r => `${r.bot_slug}: ${r.preview || r.status}`.slice(0, perRun)).join('\n').slice(0, 1200);
+  }
+
+  async #sendTaskWakeup(taskId, status, mode, conversation_id, failure = '') {
+    if (!conversation_id || !this.taskWakeupAdapter) return;
+    const message = `[Agent Pod 任务完成] task_id=${taskId} status=${status} mode=${mode}${failure}\n` +
+      `结果摘要（如需全文请调用 pod_task(action="result", task_id="${taskId}")）：\n${this.#taskPreview(taskId) || status}`;
+    let error = null;
+    try {
+      const sent = await this.taskWakeupAdapter({ conversation_id, task_id: taskId, mode, status, message });
+      if (sent?.skipped) return;
+      if (sent === false || sent?.ok === false) error = sent?.error || 'Wakeup failed';
+    } catch (err) { error = err.message; }
+    this.db.prepare(`
+      UPDATE delivery_outbox SET channel = 'conversation_notify', status = ?, last_error = ?,
+        attempt_count = attempt_count + 1, updated_at = ? WHERE delivery_id = ?
+    `).run(error ? 'FAILED' : 'SENT', error, Date.now(), 'dlv_' + taskId);
+  }
+
   #notifyWaitersIfTerminal(taskId, status) {
     if (status && TERMINAL_TASK_STATES.has(status)) {
       this.scheduleManager.onTaskSettled(taskId, status, { triggerDelivery: Boolean(this.server?.listening) }).catch(error => {
         console.error('Scheduler settlement failed for task', taskId, error);
       });
+      this.#trackCompletion(taskId, status);
       const waiters = this.taskWaiters.get(taskId);
       if (waiters) {
         this.taskWaiters.delete(taskId);
@@ -3252,6 +3379,48 @@ export class AgentPodHub {
     return snap;
   }
 
+  async queueFollowupTask({ task_id, prompt, write_policy = 'readonly' }, ctx) {
+    if (typeof task_id !== 'string' || !task_id || typeof prompt !== 'string' || !prompt.trim()) {
+      throw Object.assign(new Error('Task ID and prompt required'), { code: 'INVALID_PARAMS' });
+    }
+    if (!['readonly', 'workspace_write'].includes(write_policy)) {
+      throw Object.assign(new Error('Invalid follow-up write policy'), { code: 'FORBIDDEN_WRITE_POLICY' });
+    }
+    const queued = this.#taskTransaction(() => {
+      const task = this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(task_id);
+      if (!task) throw Object.assign(new Error('Task not found'), { code: 'TASK_NOT_FOUND' });
+      this.#assertConversationOwnership(task.caller_conversation_id, ctx, `Task ${task_id}`);
+      this.#assertThreadNotMixedOwnership(task.thread_id, ctx);
+      if (task.status === 'CANCELLED' || task.error_message === 'Cancelled by user or controller') {
+        throw Object.assign(new Error('Task cancelled'), { code: 'TASK_CANCELLED' });
+      }
+      if (TERMINAL_TASK_STATES.has(task.status)) {
+        prompt = this.#withFallbackContext(task, prompt.trim());
+        return null;
+      }
+      const data = JSON.parse(task.queued_followup_json || 'null') ?? {
+        prompts: [], write_policy, caller_role: ctx.callerRole, conversation_id: ctx.conversationId ?? null,
+        trusted_workspace_roots: ctx.trustedWorkspaceRoots || [],
+      };
+      if (data.prompts.length && data.write_policy !== write_policy) {
+        throw Object.assign(new Error('Cannot mix readonly and workspace_write in the same queued follow-up'), {
+          code: 'CONFLICTING_WRITE_POLICY',
+        });
+      }
+      if (task.group_id && write_policy !== 'readonly') {
+        throw Object.assign(new Error('Group follow-ups must be readonly'), { code: 'FORBIDDEN_WRITE_POLICY' });
+      }
+      data.prompts.push(prompt.trim());
+      this.db.prepare(`
+        UPDATE tasks SET queued_followup_json = ?, notify_on_complete = max(notify_on_complete, ?) WHERE task_id = ?
+      `).run(JSON.stringify(data), Number(Boolean(ctx.conversationId)), task_id);
+      return { queued: true, task_id, queued_count: data.prompts.length, write_policy: data.write_policy, status: task.status };
+    });
+    if (queued) return queued;
+    const task = await this.followupTask({ task_id, prompt, write_policy, wait_seconds: 0, notify_on_complete: true }, ctx);
+    return { queued: false, dispatched_immediately: true, task };
+  }
+
   async followupTask(params, ctx) {
     const parentTaskId = params.task_id;
     if (!parentTaskId || typeof parentTaskId !== 'string') {
@@ -3281,8 +3450,9 @@ export class AgentPodHub {
         { code: 'FORBIDDEN_WRITE_POLICY' }
       );
     }
-    return await this.#executeTaskSubmission(
+    return await this.submitTask(
       {
+        notify_on_complete: params.notify_on_complete,
         prompt,
         thread_id: parentTask.thread_id,
         mode: 'single',
@@ -3841,10 +4011,10 @@ export class AgentPodHub {
       }
       params = { ...params, write_policy: 'readonly', ephemeral: true };
     }
-    if (params.group_id || params.group_slug) {
-      return await this.#submitGroupStructuredTask(params, ctx);
-    }
-    return await this.#executeTaskSubmission(params, ctx);
+    const snapshot = params.group_id || params.group_slug
+      ? await this.#submitGroupStructuredTask(params, ctx)
+      : await this.#executeTaskSubmission(params, ctx);
+    return this.#armTaskWakeupIfRunning(snapshot, params, ctx);
   }
 
   /**
@@ -4259,6 +4429,10 @@ export class AgentPodHub {
    * and bounded Bot-to-Bot `@mention` auto-relay (`max_auto_turns` hard circuit breaker).
    */
   async sendGroupMessage(params, ctx) {
+    return this.#armTaskWakeupIfRunning(await this.#sendGroupMessage(params, ctx), params, ctx);
+  }
+
+  async #sendGroupMessage(params, ctx) {
     if (ctx.origin === 'system_delivery') {
       throw Object.assign(new Error('FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY'), {
         code: 'FORBIDDEN_SYSTEM_DELIVERY_REENTRANCY',
@@ -5905,7 +6079,7 @@ export class AgentPodHub {
           .run(JSON.stringify(st), cancelStartNow, targetTask.task_id);
       }
       this.db
-        .prepare("UPDATE tasks SET error_message = 'Cancelled by user or controller', updated_at = ? WHERE task_id = ? AND status NOT IN ('SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED')")
+        .prepare("UPDATE tasks SET queued_followup_json = NULL, notify_on_complete = 0, error_message = 'Cancelled by user or controller', updated_at = ? WHERE task_id = ? AND status NOT IN ('SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED')")
         .run(cancelStartNow, targetTask.task_id);
       this.db.exec('COMMIT;');
     } catch (err) {
@@ -6449,6 +6623,8 @@ export class AgentPodHub {
           return this.getWorkbenchOverview(adminCtx);
         case 'submit_task':
           return await this.submitTask(params, adminCtx);
+        case 'queue_followup_task':
+          return await this.queueFollowupTask(params, adminCtx);
         case 'followup_task':
           return await this.followupTask(params, adminCtx);
         case 'cancel_task':
@@ -6560,6 +6736,10 @@ export class AgentPodHub {
         case 'submit_task': {
           const ctx = this.#buildAuthorizedContext('mcp_server', 'submit_task', null, params);
           return await this.submitTask(params, ctx);
+        }
+        case 'queue_followup_task': {
+          const ctx = this.#buildAuthorizedContext('mcp_server', method, params.task_id, params);
+          return await this.queueFollowupTask(params, ctx);
         }
         case 'followup_task': {
           const ctx = this.#buildAuthorizedContext('mcp_server', 'followup_task', params.task_id, params);
