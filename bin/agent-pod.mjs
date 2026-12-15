@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { resolve } from 'node:path';
 import { AgentPodHub } from '../src/core/hub.mjs';
 import { HubRpcClient } from '../src/mcp/client.mjs';
 
@@ -47,6 +48,41 @@ if (subcmd === 'hub') {
     console.log(JSON.stringify(res, null, 2));
   } else {
     console.error('Usage: agent-pod.mjs bots <list|grant-user-sections <bot_id|slug> [sections...]>');
+    process.exit(2);
+  }
+} else if (subcmd === 'checks') {
+  const [action = 'list', name, scriptPath, ...description] = rest;
+  const client = new HubRpcClient({ role: 'admin' });
+  let result;
+  if (action === 'list') {
+    result = await client.call('check_list', {});
+  } else if (action === 'authorize' && name && scriptPath) {
+    result = await client.call('check_authorize', {
+      name, script_path: resolve(scriptPath), description: description.join(' '),
+    });
+  } else if (action === 'revoke' && name && (
+    (rest.length === 2 && !name.startsWith('--')) ||
+    (rest.length === 3 && ['--id', '--name'].includes(name) && scriptPath)
+  )) {
+    const value = rest[2] ?? name;
+    const byId = name === '--id' || (name !== '--name' && value.startsWith('chk_'));
+    const target = byId ? { check_id: value } : { name: value };
+    result = await client.call('check_revoke', target);
+  } else {
+    console.error('Usage: agent-pod.mjs checks <list|authorize <name> <script_path> [description...]|revoke <check_id_or_name|--id id|--name name>>');
+    process.exit(2);
+  }
+  console.log(JSON.stringify(result, null, 2));
+} else if (subcmd === 'schedules') {
+  const [action = 'list', schedule_id] = rest;
+  const client = new HubRpcClient({ role: 'admin' });
+  if (action === 'list') {
+    console.log(JSON.stringify(await client.call('schedule_list', {}), null, 2));
+  } else if (['pause', 'resume', 'run-now'].includes(action) && schedule_id) {
+    const method = action === 'run-now' ? 'schedule_run_now' : `schedule_${action}`;
+    console.log(JSON.stringify(await client.call(method, { schedule_id }), null, 2));
+  } else {
+    console.error('Usage: agent-pod.mjs schedules <list|pause <id>|resume <id>|run-now <id>>');
     process.exit(2);
   }
 } else if (subcmd === 'groups') {
@@ -98,6 +134,6 @@ if (subcmd === 'hub') {
     }
   }
 } else {
-  console.error('Usage: agent-pod.mjs <hub|status|workspaces|bots|groups|user-md|cancel <task_id>|wait <task_id>>');
+  console.error('Usage: agent-pod.mjs <hub|status|workspaces|bots|groups|checks|schedules|user-md|cancel <task_id>|wait <task_id>>');
   process.exit(2);
 }

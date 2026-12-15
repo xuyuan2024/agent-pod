@@ -12,6 +12,8 @@ const MAX_JSONRPC_ID_BYTES = 128;
 
 const hubClient = new HubRpcClient({ role: 'mcp' });
 
+const SCHEDULE_ACTIONS = ['list', 'get', 'create', 'update', 'pause', 'resume', 'delete', 'run_now', 'runs', 'checks_list'];
+
 const TOOLS = [
   {
     name: 'pod_agents',
@@ -197,6 +199,42 @@ const TOOLS = [
         timeout_ms: { type: 'number' },
       },
       required: ['question'],
+    },
+  },
+  {
+    name: 'pod_schedule_manage',
+    title: 'Manage scheduled tasks',
+    description: 'Schedule isolated read-only Bot or Group tasks. Create with name, prompt, cwd, target and schedule_kind plus interval_ms, cron_expr or run_at. Use checks_list for authorized prechecks. Other actions except list require schedule_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: SCHEDULE_ACTIONS },
+        schedule_id: { type: 'string' },
+        name: { type: 'string' },
+        prompt: { type: 'string' },
+        cwd: { type: 'string' },
+        target_kind: { type: 'string', enum: ['bot', 'group'] },
+        target_slug: { type: 'string' },
+        target_bot_id: { type: 'string' },
+        target_group_id: { type: 'string' },
+        mode: { type: 'string', enum: ['single', 'independent', 'lead', 'debate'] },
+        schedule_kind: { type: 'string', enum: ['interval', 'cron', 'once'] },
+        interval_ms: { type: 'integer' },
+        cron_expr: { type: 'string' },
+        run_at: { type: 'integer', description: 'Unix time in milliseconds' },
+        catchup_policy: { type: 'string', enum: ['latest_only', 'skip'] },
+        catchup_grace_ms: { type: 'integer' },
+        max_runs_per_hour: { type: 'integer', minimum: 1, maximum: 60 },
+        check_id: { type: ['string', 'null'], description: 'Set to null to remove a precheck.' },
+        check_name: { type: 'string' },
+        delivery_channel: { type: 'string', enum: ['inbox_only', 'conversation_notify'] },
+        delivery_conversation_id: { type: 'string' },
+        include_archived: { type: 'boolean' },
+        include_revoked: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        offset: { type: 'integer', minimum: 0 },
+      },
+      required: ['action'],
     },
   },
   {
@@ -521,6 +559,12 @@ async function handleToolCall(name, args) {
 
     case 'pod_bot_ask':
       return await hubClient.call('bot_ask', args);
+
+    case 'pod_schedule_manage': {
+      if (!SCHEDULE_ACTIONS.includes(args.action)) throw new Error(`Unsupported pod_schedule_manage action: ${args.action}`);
+      const method = args.action === 'checks_list' ? 'check_list' : `schedule_${args.action}`;
+      return await hubClient.call(method, args);
+    }
 
     case 'pod_group_manage': {
       const actionMap = {

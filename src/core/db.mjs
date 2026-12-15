@@ -1,7 +1,80 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
+
+const SCHEDULER_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS authorized_checks (
+    check_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    script_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    default_timeout_ms INTEGER NOT NULL DEFAULT 10000 CHECK (default_timeout_ms BETWEEN 1000 AND 60000),
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
+    authorized_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PAUSED', 'COMPLETED', 'ARCHIVED')),
+    owner_conversation_id TEXT,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('bot', 'group')),
+    target_bot_id TEXT,
+    target_group_id TEXT,
+    target_slug TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'independent' CHECK (mode IN ('single', 'independent', 'lead', 'debate', 'conversation')),
+    prompt TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    schedule_kind TEXT NOT NULL CHECK (schedule_kind IN ('interval', 'cron', 'once')),
+    interval_ms INTEGER,
+    cron_expr TEXT,
+    run_at INTEGER,
+    catchup_policy TEXT NOT NULL DEFAULT 'latest_only' CHECK (catchup_policy IN ('skip', 'latest_only')),
+    catchup_grace_ms INTEGER NOT NULL DEFAULT 3600000,
+    check_id TEXT REFERENCES authorized_checks(check_id),
+    delivery_channel TEXT NOT NULL DEFAULT 'inbox_only' CHECK (delivery_channel IN ('inbox_only', 'conversation_notify')),
+    delivery_conversation_id TEXT,
+    max_runs_per_hour INTEGER NOT NULL DEFAULT 12 CHECK (max_runs_per_hour BETWEEN 1 AND 60),
+    next_run_at INTEGER,
+    last_slot_key TEXT,
+    last_fired_at INTEGER,
+    last_status TEXT,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(status, next_run_at);
+  CREATE INDEX IF NOT EXISTS idx_schedules_owner ON schedules(owner_conversation_id, status);
+
+  CREATE TABLE IF NOT EXISTS schedule_runs (
+    schedule_run_id TEXT PRIMARY KEY,
+    schedule_id TEXT NOT NULL REFERENCES schedules(schedule_id) ON DELETE CASCADE,
+    slot_key TEXT NOT NULL,
+    planned_at INTEGER NOT NULL,
+    triggered_at INTEGER NOT NULL,
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('scheduled', 'catchup', 'manual')),
+    status TEXT NOT NULL CHECK (status IN ('RUNNING_PRECHECK', 'PENDING_DISPATCH', 'SKIPPED_NO_CHANGE', 'PRECHECK_ERROR', 'DISPATCHED', 'SUCCEEDED', 'FAILED', 'SKIPPED_BUDGET', 'SKIPPED_OVERLAP', 'SKIPPED_INVALID_TARGET')),
+    precheck_exit_code INTEGER,
+    precheck_output_preview TEXT,
+    dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+    next_dispatch_at INTEGER,
+    snapshot_name TEXT,
+    snapshot_target_slug TEXT,
+    snapshot_config_sha256 TEXT,
+    task_id TEXT REFERENCES tasks(task_id) ON DELETE SET NULL,
+    inbox_id TEXT,
+    delivery_id TEXT,
+    error_message TEXT,
+    finished_at INTEGER,
+    UNIQUE (schedule_id, slot_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_schedule_runs_task ON schedule_runs(task_id) WHERE task_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, triggered_at DESC);
+`;
 
 function getColumnNames(db, tableName) {
   return new Set(db.prepare(`PRAGMA table_info('${tableName}')`).all().map((c) => c.name));
@@ -444,6 +517,8 @@ export function openStateDb(dbPath) {
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (thread_id, member_key)
     );
+
+    ${SCHEDULER_SCHEMA}
   `);
 
   runMigrations(db, prevVersion);
@@ -831,6 +906,28 @@ function runMigrations(db, prevVersion) {
         )
         WHERE owner_conversation_id IS NULL;
       `);
+    }
+
+    if (prevVersion < 16) db.exec(SCHEDULER_SCHEMA);
+    // Early v16 databases need a table rebuild to widen the run status CHECK.
+    if (!getColumnNames(db, 'schedule_runs').has('dispatch_attempts')) {
+      db.exec(`
+        ALTER TABLE schedule_runs RENAME TO schedule_runs_legacy;
+        DROP INDEX IF EXISTS idx_schedule_runs_task;
+        DROP INDEX IF EXISTS idx_schedule_runs_sched;
+        ${SCHEDULER_SCHEMA}
+        INSERT INTO schedule_runs
+          (schedule_run_id, schedule_id, slot_key, planned_at, triggered_at, trigger_kind, status,
+           precheck_exit_code, precheck_output_preview, task_id, inbox_id, delivery_id, error_message, finished_at)
+        SELECT schedule_run_id, schedule_id, slot_key, planned_at, triggered_at, trigger_kind, status,
+               precheck_exit_code, precheck_output_preview, task_id, inbox_id, delivery_id, error_message, finished_at
+        FROM schedule_runs_legacy;
+        DROP TABLE schedule_runs_legacy;
+      `);
+    }
+
+    if (!getColumnNames(db, 'schedule_runs').has('snapshot_config_sha256')) {
+      db.exec('ALTER TABLE schedule_runs ADD COLUMN snapshot_config_sha256 TEXT;');
     }
 
     const fkViolations = db.prepare('PRAGMA foreign_key_check').all();

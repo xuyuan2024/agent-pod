@@ -26,3 +26,7 @@ Agent Pod runs a single-writer background Hub (`Agent Pod Hub` Sidecar) connecte
    - Call `pod_bot_ask` to ask another Bot a scoped question via an ephemeral read-only turn. The Hub physically withholds `SOUL.md`, `MEMORY.md`, and `USER.md` (injecting only explicit `public_summary`), and enforces atomic SQLite ancestor-chain cycle detection, `MAX_HOPS=3`, root budget limits, and `bot_ask_audit` logging.
 7. **Read-Only Workbench**:
    - Call `pod_workbench` (`action="overview"`) to open the strictly read-only right-hand Aux Pane / Global view showing tasks, threads, Bots, Groups, pinned items, and inbox.
+8. **Phase 4 scheduling**
+   - Use `pod_schedule_manage` to `create` an isolated, read-only Bot or Group task with `schedule_kind` set to `once`, `interval`, or `cron`. Delivery defaults to `inbox_only`. Use `list`, `get`, `update`, `pause`, `resume`, `run_now`, `runs`, or `delete` to manage schedules and inspect history.
+   - Only a local admin can authorize a precheck with `bin/agent-pod.mjs checks authorize <name> <script_path> [description...]`. Reauthorize after script changes to refresh the SHA-256 digest. Use `checks_list` to select a `check_id`. Exit code `0` runs the task, `10` skips it because nothing changed, and any other code fails the precheck.
+   - Opt-in `conversation_notify` uses at-least-once delivery with up to three attempts. A crash can leave delivery unconfirmed, so retries may duplicate a notification. If the final attempt was interrupted, check the inbox for the authoritative task result and the delivery alert.

@@ -16,7 +16,7 @@ export function renderWorkbenchHtml() {
       font-size: 13px;
     }
     .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; border-bottom: 1px solid var(--color-border-primary, rgba(128,128,128,0.2)); padding-bottom: 10px; }
-    .tabs { display: flex; gap: 6px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
     .tab { padding: 5px 11px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; background: transparent; color: inherit; font-size: 12.5px; }
     .tab.active { background: var(--color-background-secondary, rgba(128,128,128,0.14)); border-color: var(--color-border-primary, rgba(128,128,128,0.25)); font-weight: 600; }
     .card { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--color-border-secondary, rgba(128,128,128,0.18)); background: var(--color-background-secondary, #f7f8fa); margin-bottom: 10px; }
@@ -38,6 +38,7 @@ export function renderWorkbenchHtml() {
         <button class="tab active" data-tab="tasks">任务进度</button>
         <button class="tab" data-tab="threads">对话线程</button>
         <button class="tab" data-tab="bots">Bots 与清单</button>
+        <button class="tab" data-tab="schedules">定时任务</button>
         <button class="tab" data-tab="agents">引擎与收件箱</button>
       </div>
       <button id="refresh-btn" class="sm">刷新</button>
@@ -244,6 +245,29 @@ export function renderWorkbenchHtml() {
             c.textContent = th.title + ' (' + th.thread_id + ' · ' + th.owner_slug + ')';
             root.appendChild(c);
           }
+        } else if (activeTab === 'schedules') {
+          function section(title, rows, describe) {
+            const heading = document.createElement('div');
+            heading.className = 'sec-hdr';
+            heading.textContent = title + ' (' + rows.length + ')';
+            root.appendChild(heading);
+            for (const row of rows) {
+              const card = document.createElement('div');
+              card.className = 'card';
+              card.textContent = row.name + ' · ' + row.status;
+              const detail = document.createElement('div');
+              detail.className = 'mono';
+              detail.textContent = describe(row);
+              card.appendChild(detail);
+              root.appendChild(card);
+            }
+          }
+          section('定时任务', overviewData.schedules || [], (s) => {
+            const next = s.next_run_at == null ? '—' : new Date(s.next_run_at).toLocaleString();
+            return s.target_slug + ' · ' + s.schedule_kind + ' · 下次执行 ' + next + ' · ' + s.schedule_id;
+          });
+          section('已授权预检', overviewData.authorized_checks || [], (check) =>
+            [check.description, check.check_id].filter(Boolean).join(' · '));
         } else if (activeTab === 'bots') {
           const botsTitle = document.createElement('div');
           botsTitle.className = 'sec-hdr';

@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { ScheduleManager } from './scheduler.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -69,7 +70,21 @@ const THREAD_PAGE_BYTE_BUDGET = 128 * 1024;
 const TERMINAL_TASK_STATES = new Set(['SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
 const TERMINAL_RUN_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
 
+const SCHEDULE_RPCS = new Map([
+  ['check_list', 'listChecks'],
+  ['schedule_list', 'listSchedules'],
+  ['schedule_get', 'getSchedule'],
+  ['schedule_create', 'createSchedule'],
+  ['schedule_update', 'updateSchedule'],
+  ['schedule_pause', 'pauseSchedule'],
+  ['schedule_resume', 'resumeSchedule'],
+  ['schedule_delete', 'deleteSchedule'],
+  ['schedule_run_now', 'runScheduleNow'],
+  ['schedule_runs', 'listScheduleRuns'],
+]);
+
 const VALID_TICKET_ACTIONS = new Set([
+  ...SCHEDULE_RPCS.keys(),
   'submit_task',
   'followup_task',
   'cancel_task',
@@ -110,6 +125,12 @@ const VALID_TICKET_ACTIONS = new Set([
 ]);
 
 const MUTATING_TICKET_ACTIONS = new Set([
+  'schedule_create',
+  'schedule_update',
+  'schedule_pause',
+  'schedule_resume',
+  'schedule_delete',
+  'schedule_run_now',
   'submit_task',
   'followup_task',
   'cancel_task',
@@ -403,6 +424,10 @@ export class AgentPodHub {
     enableTestMock = process.env.AGENT_POD_ENABLE_TEST_MOCK === '1',
     rwTmpRoot = null,
     gitCaptureOptions = null,
+    clock,
+    schedulerTickMs,
+    minScheduleIntervalMs,
+    conversationDeliveryAdapter,
   } = {}) {
     this.paths = resolveDataPaths(dataDir);
     this.lock = new ExclusiveHubLock(this.paths.lockDbPath);
@@ -490,6 +515,10 @@ export class AgentPodHub {
     this.progressPoller = null;
     this.botManager = new BotManager(this);
     this.groupManager = new GroupManager(this);
+    this.scheduleManager = new ScheduleManager(this, {
+      clock, schedulerTickMs, minIntervalMs: minScheduleIntervalMs, conversationDeliveryAdapter,
+      resolveAuthorizedCwd: (cwd, ctx) => this.#resolveAuthorizedCwd(cwd, ctx),
+    });
   }
 
   async start() {
@@ -528,6 +557,7 @@ export class AgentPodHub {
           resolve();
         });
       });
+      this.scheduleManager.start();
     } catch (bootErr) {
       await this.stop().catch(() => {});
       throw bootErr;
@@ -566,6 +596,7 @@ export class AgentPodHub {
       await new Promise((r) => this.server.close(() => r()));
       this.server = null;
     }
+    await this.scheduleManager.stop();
     if (existsSync(this.paths.socketPath)) {
       try { unlinkSync(this.paths.socketPath); } catch {}
     }
@@ -993,6 +1024,7 @@ export class AgentPodHub {
         }
       } catch {}
     }
+    await this.scheduleManager.reconcileOnStartup();
   }
 
   #recordWorkspaceQuarantineInTx({
@@ -2656,6 +2688,9 @@ export class AgentPodHub {
 
   #notifyWaitersIfTerminal(taskId, status) {
     if (status && TERMINAL_TASK_STATES.has(status)) {
+      this.scheduleManager.onTaskSettled(taskId, status, { triggerDelivery: Boolean(this.server?.listening) }).catch(error => {
+        console.error('Scheduler settlement failed for task', taskId, error);
+      });
       const waiters = this.taskWaiters.get(taskId);
       if (waiters) {
         this.taskWaiters.delete(taskId);
@@ -3790,6 +3825,22 @@ export class AgentPodHub {
   }
 
   async submitTask(params, ctx) {
+    // Direct admin submissions can omit the origin normally supplied by RPC dispatch.
+    if (ctx.callerRole === 'local_admin' && ctx.origin === undefined && params.origin === 'scheduled_job') {
+      ctx = { ...ctx, origin: 'scheduled_job' };
+    }
+    if (ctx.origin === 'scheduled_job') {
+      if (params.write_policy !== undefined && params.write_policy !== 'readonly') {
+        throw Object.assign(new Error('Scheduled jobs must execute strictly readonly'), { code: 'FORBIDDEN_WRITE_POLICY' });
+      }
+      if (params.thread_id) {
+        throw Object.assign(new Error('Scheduled jobs must run in an isolated ephemeral thread (thread_id forbidden)'), { code: 'INVALID_PARAMS' });
+      }
+      if (params.ephemeral === false) {
+        throw Object.assign(new Error('Scheduled jobs must run with ephemeral isolation'), { code: 'INVALID_PARAMS' });
+      }
+      params = { ...params, write_policy: 'readonly', ephemeral: true };
+    }
     if (params.group_id || params.group_slug) {
       return await this.#submitGroupStructuredTask(params, ctx);
     }
@@ -5138,7 +5189,7 @@ export class AgentPodHub {
           thread.thread_id,
           mode,
           effectiveTaskOrigin,
-          ctx.conversationId,
+          ctx.conversationId ?? null,
           parentTaskId,
           rootTaskId,
           hopDepth,
@@ -6241,6 +6292,11 @@ export class AgentPodHub {
       agents,
       bots,
       groups,
+      schedules: this.scheduleManager.listSchedules({ limit: 30 }, ctx).schedules.map(
+        ({ name, status, target_slug, schedule_kind, next_run_at, schedule_id }) =>
+          ({ name, status, target_slug, schedule_kind, next_run_at, schedule_id })
+      ),
+      authorized_checks: this.scheduleManager.listChecks({ limit: 30 }, ctx).checks,
       pinned_items: pinnedItems,
       recent_tasks: tasks,
       recent_threads: threads,
@@ -6346,6 +6402,13 @@ export class AgentPodHub {
       return this.listAgents();
     }
 
+    const scheduleMethod = SCHEDULE_RPCS.get(method);
+    if (scheduleMethod && (callerRole === 'local_admin' || callerRole === 'mcp_server')) {
+      const unbound = ['check_list', 'schedule_list', 'schedule_create'].includes(method);
+      const ctx = this.#buildAuthorizedContext(callerRole, method, unbound ? null : params.schedule_id, params);
+      return this.scheduleManager[scheduleMethod](params, ctx);
+    }
+
     // 3. Admin-only methods (direct CLI / test harness holding hub.admin.token)
     if (method === 'mark_system_delivery') {
       if (callerRole !== 'local_admin') {
@@ -6361,6 +6424,12 @@ export class AgentPodHub {
     if (callerRole === 'local_admin') {
       const adminCtx = this.#buildAuthorizedContext('local_admin', method, null, params);
       switch (method) {
+        case 'check_authorize':
+          return this.scheduleManager.authorizeCheck(params, adminCtx);
+        case 'check_revoke':
+          return this.scheduleManager.revokeCheck(params, adminCtx);
+        case 'scheduler_tick':
+          return this.scheduleManager.tick();
         case 'get_task':
         case 'read_task':
           if (params.wait_seconds && Number(params.wait_seconds) > 0) {

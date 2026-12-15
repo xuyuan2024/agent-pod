@@ -118,6 +118,18 @@ function classifyAgentPodAction(toolName, innerArgs) {
       : (innerArgs?.target_slug ? String(innerArgs.target_slug) : '');
     return { requiresTicket: true, expectedAction: 'bot_ask', targetResourceId: targetId };
   }
+  if (toolName === 'pod_schedule_manage') {
+    const action = innerArgs?.action;
+    if (!['list', 'get', 'create', 'update', 'pause', 'resume', 'delete', 'run_now', 'runs', 'checks_list'].includes(action)) {
+      return { invalid: true, reason: `Unsupported pod_schedule_manage action: ${String(action)}` };
+    }
+    const unbound = ['list', 'create', 'checks_list'].includes(action);
+    return {
+      requiresTicket: true,
+      expectedAction: action === 'checks_list' ? 'check_list' : `schedule_${action}`,
+      targetResourceId: unbound ? null : String(innerArgs.schedule_id || ''),
+    };
+  }
   if (toolName === 'pod_group_manage') {
     const action = innerArgs?.action;
     const groupTarget = innerArgs?.group_id
