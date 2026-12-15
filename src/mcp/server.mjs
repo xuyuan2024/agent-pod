@@ -19,11 +19,13 @@ const ASYNC_OPTIONS = {
   notify_on_complete: { type: 'boolean', description: 'Wake this conversation if dispatch returns before completion (default true for user requests).' },
 };
 
+const ADVISORS = 'Only @codex supports workspace_write. @omp, @qoder, @codebuddy and @opencode use CLI read-only controls without verified Seatbelt isolation.';
+
 const TOOLS = [
   {
     name: 'pod_agents',
     title: 'List Agent Pod Engines',
-    description: 'Lists local CLI engines (e.g. codex) with their verified Seatbelt read/write isolation mode, native session storage status, and capabilities.',
+    description: 'Lists installed and missing CLI engines, session support and isolation capabilities. ' + ADVISORS,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -32,7 +34,7 @@ const TOOLS = [
   {
     name: 'pod_submit',
     title: 'Submit Async Consultation, Bot, or Group Task',
-    description: 'Submits a read-only consultation, controlled Codex workspace_write coding task, single Bot task, or structured Bot Group collaboration ("independent", "lead" 2-stage synthesis, or "debate" multi-round cross-critique). Defaults strictly to write_policy="readonly"; workspace_write requires explicit request, single Codex target, authorized workspace, and exclusive workspace write lock.',
+    description: 'Submits a read-only consultation, controlled Codex workspace_write coding task, single Bot task, or structured Bot Group collaboration ("independent", "lead" 2-stage synthesis, or "debate" multi-round cross-critique). Defaults strictly to write_policy="readonly"; workspace_write requires explicit request, single Codex target, authorized workspace, and exclusive workspace write lock. ' + ADVISORS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -118,7 +120,7 @@ const TOOLS = [
   {
     name: 'pod_bot_manage',
     title: 'Manage Persistent Bots, Protected Memory, Pinned Items, and Inbox',
-    description: 'Creates, lists, inspects, and updates persistent Bots (immutable bot_id, SOUL.md, explicit public_summary, admin-granted USER.md narrowing), manages 3-layer write-protected MEMORY.md (append/forget/revisions/undo with human-edit conflict preservation), manages conversation-scoped pinned_items (TODOs/watchlists), and reads/acknowledges Bot Inbox entries.',
+    description: 'Creates, lists, inspects, and updates persistent Bots (immutable bot_id, SOUL.md, explicit public_summary, admin-granted USER.md narrowing), manages 3-layer write-protected MEMORY.md (append/forget/revisions/undo with human-edit conflict preservation), manages conversation-scoped pinned_items (TODOs/watchlists), and reads/acknowledges Bot Inbox entries. ' + ADVISORS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -148,7 +150,7 @@ const TOOLS = [
         slug: { type: 'string', description: 'Bot slug such as @investor or @researcher.' },
         rename_slug: { type: 'string' },
         display_name: { type: 'string' },
-        provider: { type: 'string', description: 'Underlying engine (default "codex").' },
+        provider: { type: 'string', description: 'CLI provider for a persistent Bot. Choose codex (default), omp, qoder, codebuddy or opencode.' },
         soul: { type: 'string', description: 'SOUL.md persona & instructions (private to owner).' },
         public_summary: { type: 'string', description: 'Explicit non-sensitive shareable summary visible during cross-Bot pod_bot_ask consultations.' },
         expected_soul_sha256: { type: 'string' },

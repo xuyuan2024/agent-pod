@@ -33,6 +33,11 @@ import {
   verifyUiReadToken,
 } from './crypto.mjs';
 import { CodexAdapter } from './adapters/codex.mjs';
+import { ReadonlyCliAdapter } from './adapters/stream_json.mjs';
+import { OmpAdapter } from './adapters/omp.mjs';
+import { QoderAdapter } from './adapters/qoder.mjs';
+import { CodeBuddyAdapter } from './adapters/codebuddy.mjs';
+import { OpenCodeAdapter } from './adapters/opencode.mjs';
 import { MockAdapter } from './adapters/mock.mjs';
 import { BotManager, MAX_BOT_ASK_HOPS, MAX_BOT_ASKS_PER_ROOT } from './bots.mjs';
 import {
@@ -446,6 +451,7 @@ export class AgentPodHub {
     schedulerTickMs,
     minScheduleIntervalMs,
     conversationDeliveryAdapter,
+    adapterOverrides = {},
     taskWakeupAdapter,
   } = {}) {
     this.paths = resolveDataPaths(dataDir);
@@ -481,6 +487,19 @@ export class AgentPodHub {
         },
       ],
     ]);
+    for (const adapter of [
+      new OmpAdapter(adapterOverrides.omp),
+      new QoderAdapter(adapterOverrides.qoder),
+      new CodeBuddyAdapter(adapterOverrides.codebuddy),
+      new OpenCodeAdapter(adapterOverrides.opencode),
+    ]) {
+      this.adapters.set(adapter.id, adapter);
+      const slug = `@${adapter.id}`;
+      this.builtinBots.set(slug, {
+        slug, name: adapter.displayName, provider: adapter.id, write_policy_max: 'readonly',
+        soul: 'Review the workspace independently and report concrete findings with file references.',
+      });
+    }
     if (enableTestMock) {
       this.builtinBots.set('@mock', {
         slug: '@mock',
@@ -703,6 +722,7 @@ export class AgentPodHub {
         if (ev.stage) parsed.stage = ev.stage;
         if (ev.isToolCall) parsed.toolCalls += 1;
         if (typeof ev.agentMessage === 'string') parsed.lastMessage = ev.agentMessage;
+        if (typeof ev.agentMessageAppend === 'string') parsed.lastMessage = (parsed.lastMessage ?? '') + ev.agentMessageAppend;
         if (ev.turnCompleted) parsed.sawTurnCompleted = true;
         if (ev.turnFailed) parsed.sawTurnFailed = true;
         if (ev.errorText && parsed.errors.length < MAX_CURSOR_ERRORS) {
@@ -1462,6 +1482,7 @@ export class AgentPodHub {
             if (ev.stage) cursor.stage = ev.stage;
             if (ev.isToolCall) cursor.toolCalls += 1;
             if (typeof ev.agentMessage === 'string') cursor.lastMessage = ev.agentMessage;
+            if (typeof ev.agentMessageAppend === 'string') cursor.lastMessage = (cursor.lastMessage ?? '') + ev.agentMessageAppend;
             if (ev.errorText && cursor.errors.length < MAX_CURSOR_ERRORS) {
               cursor.errors.push(String(ev.errorText).slice(0, 400));
             }
@@ -1579,7 +1600,8 @@ export class AgentPodHub {
       errMsg = `Untrusted completion rejected: ${integrityError || 'events digest mismatch'}`;
     } else if (parsed.sawTurnFailed || !parsed.sawTurnCompleted) {
       finalStatus = 'FAILED';
-      errMsg = 'Provider exited 0 without a valid turn.completed event';
+      const detail = parsed.sawTurnFailed && (parsed.errors || []).join('; ');
+      errMsg = detail || 'Provider exited 0 without a valid turn.completed event';
     } else if (!finalResultText || !finalResultText.trim()) {
       finalStatus = 'FAILED';
       errMsg = 'Provider completed turn with empty final response';
@@ -3564,7 +3586,7 @@ export class AgentPodHub {
     const caps = adapter?.getCapabilities();
     if (!adapter || !caps?.available) {
       throw Object.assign(
-        new Error(`PROVIDER_UNAVAILABLE: provider "${targetBot.provider}" is missing or failed Seatbelt isolation verification`),
+        new Error(`PROVIDER_UNAVAILABLE: provider "${targetBot.provider}" is missing or failed its availability check`),
         { code: 'PROVIDER_UNAVAILABLE' }
       );
     }
@@ -5126,10 +5148,13 @@ export class AgentPodHub {
       }
       seenMemberKeys.add(bot.member_key);
       const adapter = this.adapters.get(bot.provider);
+      if (writePolicy === 'workspace_write' && adapter instanceof ReadonlyCliAdapter) {
+        throw Object.assign(new Error(`Provider "${bot.provider}" only supports readonly`), { code: 'FORBIDDEN_WRITE_POLICY' });
+      }
       const caps = adapter?.getCapabilities();
       if (!adapter || !caps?.available) {
         throw Object.assign(
-          new Error(`PROVIDER_UNAVAILABLE: provider "${bot.provider}" is missing or failed Seatbelt isolation verification`),
+          new Error(`PROVIDER_UNAVAILABLE: provider "${bot.provider}" is missing or failed its availability check`),
           { code: 'PROVIDER_UNAVAILABLE' }
         );
       }

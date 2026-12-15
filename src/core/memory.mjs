@@ -19,6 +19,10 @@ import { sha256Hex } from './crypto.mjs';
 export const BOT_SLUG_RE = /^@[a-z][a-z0-9_-]{1,31}$/;
 export const BUILTIN_RESERVED_SLUGS = new Set([
   '@codex',
+  '@omp',
+  '@qoder',
+  '@codebuddy',
+  '@opencode',
   '@mock',
   '@mock2',
   '@mock_fail',
@@ -892,6 +896,10 @@ export function buildCrossBotAskPreamble({ bot, crossBotContext = null }) {
 
 export const RESERVED_GROUP_SLUGS = new Set([
   '@codex',
+  '@omp',
+  '@qoder',
+  '@codebuddy',
+  '@opencode',
   '@mock',
   '@mock2',
   '@mock_fail',
