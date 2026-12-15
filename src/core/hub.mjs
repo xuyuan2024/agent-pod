@@ -33,6 +33,7 @@ import {
   mintUiReadToken,
   verifyUiReadToken,
 } from './crypto.mjs';
+import { AntigravityAdapter } from './adapters/antigravity.mjs';
 import { CodexAdapter } from './adapters/codex.mjs';
 import { ReadonlyCliAdapter } from './adapters/stream_json.mjs';
 import { OmpAdapter } from './adapters/omp.mjs';
@@ -470,7 +471,14 @@ export class AgentPodHub {
     this.uiCapKey = null;
 
     this.adapters = new Map();
-    this.adapters.set('codex', new CodexAdapter({ dataRoot: this.paths.dataRoot }));
+    for (const adapter of [
+      new AntigravityAdapter(adapterOverrides.antigravity),
+      new CodexAdapter({ dataRoot: this.paths.dataRoot }),
+      new QoderAdapter(adapterOverrides.qoder),
+      new CodeBuddyAdapter(adapterOverrides.codebuddy),
+      new OmpAdapter(adapterOverrides.omp),
+      new OpenCodeAdapter(adapterOverrides.opencode),
+    ]) this.adapters.set(adapter.id, adapter);
     if (enableTestMock) {
       this.adapters.set('mock', new MockAdapter({ idOverride: 'mock', allowWorkspaceWrite: false }));
       this.adapters.set('mock2', new MockAdapter({ idOverride: 'mock2', allowWorkspaceWrite: false }));
@@ -491,13 +499,8 @@ export class AgentPodHub {
         },
       ],
     ]);
-    for (const adapter of [
-      new OmpAdapter(adapterOverrides.omp),
-      new QoderAdapter(adapterOverrides.qoder),
-      new CodeBuddyAdapter(adapterOverrides.codebuddy),
-      new OpenCodeAdapter(adapterOverrides.opencode),
-    ]) {
-      this.adapters.set(adapter.id, adapter);
+    for (const adapter of this.adapters.values()) {
+      if (!(adapter instanceof ReadonlyCliAdapter)) continue;
       const slug = `@${adapter.id}`;
       this.builtinBots.set(slug, {
         slug, name: adapter.displayName, provider: adapter.id, write_policy_max: 'readonly',

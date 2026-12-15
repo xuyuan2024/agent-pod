@@ -1,6 +1,6 @@
 ---
 name: agent-pod
-description: Orchestrate local CLI advisors (@codex, @qoder, @codebuddy, @omp, @opencode) with Orca-style non-blocking dispatch, auto-wakeup, and queue_followup, controlled Codex workspace_write coding, persistent personal Bots with 3-layer protected Markdown memory and TODO items, multi-Bot Groups (independent, lead, debate, and continuous @mention chat), privacy-preserving cross-Bot consultations, autonomous schedules with SHA-256 prechecks, and the read-only Workbench. Activate whenever the user asks to consult or code with Codex, Qoder, CodeBuddy, OMP, or OpenCode, or manages Agent Pod Bots, Groups, schedules, memory, inbox, tasks, or threads.
+description: Orchestrate local CLI advisors (@antigravity, @codex, @qoder, @codebuddy, @omp, @opencode) with Orca-style non-blocking dispatch, auto-wakeup, and queue_followup, controlled Codex workspace_write coding, persistent personal Bots with 3-layer protected Markdown memory and TODO items, multi-Bot Groups (independent, lead, debate, and continuous @mention chat), privacy-preserving cross-Bot consultations, autonomous schedules with SHA-256 prechecks, and the read-only Workbench. Activate whenever the user asks to consult or code with Antigravity, Codex, Qoder, CodeBuddy, OMP, or OpenCode, or manages Agent Pod Bots, Groups, schedules, memory, inbox, tasks, or threads.
 ---
 
 # Agent Pod Usage Guide
@@ -12,6 +12,7 @@ Agent Pod runs a single-writer background Hub (`Agent Pod Hub` Sidecar) connecte
 ## Core Workflow
 
 1. **Check available engines**: Call `pod_agents` to check availability and isolation. Only `@codex` supports `workspace_write`. The read-only advisors `@omp`, `@qoder`, `@codebuddy`, and `@opencode` use CLI controls without verified Seatbelt isolation.
+   - Use `@antigravity` or Bot provider `antigravity` for Gemini via `agy` in read-only plan mode with `--sandbox`. Native conversations can resume and may persist even for independent tasks. Set `AGENT_POD_ANTIGRAVITY_MODEL` to override the model.
    - For parallel opinions, use `pod_submit` with `mode: "independent"` and `members: ["@codex", "@qoder", "@codebuddy", "@omp"]`.
    - Create a persistent Bot with any installed provider using its name without `@`, for example `pod_bot_manage(action="create", slug="@research", provider="qoder")`.
 2. **Submit an independent review, controlled Codex coding task, Bot task, or structured Group collaboration**:

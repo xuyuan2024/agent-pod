@@ -18,6 +18,7 @@ import { sha256Hex } from './crypto.mjs';
 
 export const BOT_SLUG_RE = /^@[a-z][a-z0-9_-]{1,31}$/;
 export const BUILTIN_RESERVED_SLUGS = new Set([
+  '@antigravity',
   '@codex',
   '@omp',
   '@qoder',
@@ -895,6 +896,7 @@ export function buildCrossBotAskPreamble({ bot, crossBotContext = null }) {
 // --- Phase 3: Persistent Bot Group Filesystem, Mention Parser & Shared Context ---
 
 export const RESERVED_GROUP_SLUGS = new Set([
+  '@antigravity',
   '@codex',
   '@omp',
   '@qoder',

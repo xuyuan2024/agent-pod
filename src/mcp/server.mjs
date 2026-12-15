@@ -19,7 +19,7 @@ const ASYNC_OPTIONS = {
   notify_on_complete: { type: 'boolean', description: 'Wake this conversation if dispatch returns before completion (default true for user requests).' },
 };
 
-const ADVISORS = 'Only @codex supports workspace_write. @omp, @qoder, @codebuddy and @opencode use CLI read-only controls without verified Seatbelt isolation.';
+const ADVISORS = 'Only @codex supports workspace_write. @antigravity uses agy plan mode with sandboxing and native session persistence. @omp, @qoder, @codebuddy and @opencode use CLI read-only controls without verified Seatbelt isolation.';
 
 const TOOLS = [
   {
@@ -150,7 +150,7 @@ const TOOLS = [
         slug: { type: 'string', description: 'Bot slug such as @investor or @researcher.' },
         rename_slug: { type: 'string' },
         display_name: { type: 'string' },
-        provider: { type: 'string', description: 'CLI provider for a persistent Bot. Choose codex (default), omp, qoder, codebuddy or opencode.' },
+        provider: { type: 'string', description: 'CLI provider for a persistent Bot. Choose codex (default), antigravity, omp, qoder, codebuddy or opencode.' },
         soul: { type: 'string', description: 'SOUL.md persona & instructions (private to owner).' },
         public_summary: { type: 'string', description: 'Explicit non-sensitive shareable summary visible during cross-Bot pod_bot_ask consultations.' },
         expected_soul_sha256: { type: 'string' },

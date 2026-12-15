@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AntigravityAdapter } from '../src/core/adapters/antigravity.mjs';
+import { BUILTIN_RESERVED_SLUGS, normalizeGroupSlug } from '../src/core/memory.mjs';
 import { AgentPodHub } from '../src/core/hub.mjs';
 import { HubRpcClient } from '../src/mcp/client.mjs';
 
@@ -209,4 +211,48 @@ test('P5-2: live local read-only advisors', async t => {
       assert.equal(run.result_preview.trim(), token);
     });
   }
+});
+
+test('P6.1: Antigravity plan invocation, session continuity and streaming results', () => {
+  // Node stands in for agy for the local --version probe only.
+  const adapter = new AntigravityAdapter({ binaryOverride: process.execPath });
+  const caps = adapter.getCapabilities();
+  assert.deepEqual(caps.supported_write_policies, ['readonly']);
+  assert.equal(caps.supports_resume, true);
+  assert.equal(caps.supports_ephemeral, false);
+  assert.equal(caps.supports_tool_allowlist, false);
+  assert.equal(caps.isolation_mode, 'cli_plan_sandbox');
+  assert.ok(BUILTIN_RESERVED_SLUGS.has('@antigravity'));
+  assert.throws(() => normalizeGroupSlug('@antigravity'), { code: 'RESERVED_GROUP_SLUG' });
+
+  const id = 'a6f2c578-bff9-497e-8e74-a91f6f85b838';
+  const params = { cwd: process.cwd(), prompt: 'Review this', systemPreamble: 'Be concise.' };
+  const invoke = extra => adapter.buildInvocation({ ...params, ...extra });
+  assert.throws(() => invoke({ writePolicy: 'workspace_write' }), { code: 'FORBIDDEN_WRITE_POLICY' });
+  assert.throws(() => invoke({ resumeSessionId: '--bad' }), { code: 'INVALID_PARAMS' });
+  const base = ['--output-format', 'stream-json', '--mode', 'plan', '--sandbox'];
+  const model = process.env.AGENT_POD_ANTIGRAVITY_MODEL?.trim();
+  if (model) base.push('--model', model);
+  const first = invoke({ ephemeral: true });
+  assert.equal(first.stdinPrompt, '');
+  assert.equal(first.includeProxyEnv, true);
+  assert.deepEqual(first.args.slice(0, -1), [...base, '-p']);
+  assert.match(first.args.at(-1), /Do not call agent-pod tools\.[\s\S]*Be concise\.[\s\S]*Review this$/);
+  assert.deepEqual(invoke({ resumeSessionId: id }).args, [...base, '--resume', id, '-p', first.args.at(-1)]);
+
+  const parse = event => adapter.parseEventLine(JSON.stringify(event));
+  const init = parse({ event: 'init', conversation_id: id });
+  assert.equal(init.providerSessionId, id);
+  assert.equal(init.stage, 'session_initialized');
+  const step = step_type => parse({ event: 'step_update', step_update: { step_type, state: 'ACTIVE', text_delta: 'Part' } });
+  assert.equal(step('agent_response').agentMessageAppend, 'Part');
+  assert.equal(step('read_file').isToolCall, true);
+  assert.ok(!step('user_input').isToolCall && !step('system_message').isToolCall);
+  const done = parse({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: 'Full reply' } });
+  assert.equal(done.providerSessionId, id);
+  assert.equal(done.turnCompleted, true);
+  assert.equal(done.agentMessage, 'Full reply');
+  const failed = parse({ event: 'result', result: { status: 'FAILED', error: 'Unavailable' } });
+  assert.equal(failed.turnFailed, true);
+  assert.equal(failed.errorText, 'Unavailable');
 });

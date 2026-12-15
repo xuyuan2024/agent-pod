@@ -5,7 +5,7 @@ const $ = selector => document.querySelector(selector);
 const panel = $('#panel'), draft = $('#draft'), timeline = $('#timeline'), picker = $('#threads');
 const routes = { mention: '提及触发', lead: '组长接收', broadcast: '全员广播', passive: '仅记录' };
 const priorities = { normal: '普通', high: '高', urgent: '紧急', low: '低' };
-const engines = { codex: 'Codex', qoder: 'Qoder', codebuddy: 'CodeBuddy', omp: 'OMP', opencode: 'OpenCode' };
+const engines = { antigravity: 'Antigravity', codex: 'Codex', qoder: 'Qoder', codebuddy: 'CodeBuddy', omp: 'OMP', opencode: 'OpenCode' };
 const tools = { todo: 'TODO', inbox: '收件箱', schedules: '定时任务' };
 const active = t => ['RUNNING', 'QUEUED', 'SPAWNING', 'RECOVERING'].includes(t.status);
 const stamp = ms => new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -117,10 +117,10 @@ async function refresh() {
     const data = await request('/api/state' + query);
     if (seq !== revision) return;
     state = data;
-    const advisors = state.agents.map(a => ({
+    state.engines = state.agents.map(a => ({
       slug: '@' + a.agent_id, provider: a.agent_id, display_name: engines[a.agent_id] || a.agent_id,
     }));
-    state.targets = [...state.bots, ...advisors, ...state.groups];
+    state.targets = [...state.bots, ...state.engines, ...state.groups];
     if (!tool && !target) {
       const first = state.targets.find(online) || state.targets[0];
       if (first) choose(first);
@@ -174,16 +174,16 @@ function online(t) {
 function avatar(t) {
   const icon = el('span', t.group_id ? '#' : Array.from(label(t).replace(/^@/, ''))[0]?.toUpperCase(), 'avatar');
   const hue = [...t.slug].reduce((n, c) => n * 31 + c.codePointAt(0), 0) % 360;
-  icon.style.setProperty('--hue', 'hsl(' + hue + ' 54% 51%)');
+  icon.style.setProperty('--pod-hue', String(hue));
   const dot = el('i', null, online(t) ? 'online' : '');
   dot.title = online(t) ? '引擎可用' : '引擎不可用';
   icon.append(dot);
   return icon;
 }
 function renderNav() {
-  for (const id of ['bots', 'groups']) {
-    const entries = state.targets.filter(t => Boolean(t.group_id) === (id === 'groups'));
-    const buttons = entries.map(t => {
+  const hints = { bots: '暂无个人 Bot，点 ＋ 新建创建长期助手', groups: '暂无群聊', engines: '暂无引擎' };
+  for (const id of ['bots', 'groups', 'engines']) {
+    const buttons = state[id].map(t => {
       const btn = button('', () => { choose(t); return refresh(); }, !tool && key(t) === key(target) ? 'selected' : '');
       btn.title = t.slug;
       btn.append(avatar(t), el('span', label(t), 'name'));
@@ -193,7 +193,7 @@ function renderNav() {
       if (t.group_id) btn.append(el('small', t.member_count + ' 人', 'end'));
       return btn;
     });
-    $('#' + id).replaceChildren(...(buttons.length ? buttons : [el('p', '还没有群聊', 'empty')]));
+    $('#' + id).replaceChildren(...(buttons.length ? buttons : [el('p', hints[id], 'nav-hint')]));
   }
   const counts = {
     todo: state.open_items_count, inbox: state.unread_inbox_count,
@@ -201,7 +201,9 @@ function renderNav() {
   };
   for (const btn of document.querySelectorAll('[data-view]')) {
     btn.classList.toggle('selected', tool === btn.dataset.view);
-    btn.querySelector('span').textContent = counts[btn.dataset.view];
+    const badge = btn.querySelector('span');
+    badge.textContent = counts[btn.dataset.view];
+    badge.classList.toggle('unread', btn.dataset.view === 'inbox' && counts.inbox > 0);
   }
 }
 function threadsFor(t) {
