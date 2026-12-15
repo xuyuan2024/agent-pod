@@ -336,12 +336,6 @@ const TOOLS = [
     },
     _meta: {
       ui: { resourceUri: WORKBENCH_URI, visibility: ['model', 'app'] },
-      'com.google.antigravity/ui': {
-        entrypoints: [
-          { type: 'aux_pane', title: 'Agent Pod' },
-          { type: 'global', title: 'Agent Pod' },
-        ],
-      },
     },
   },
   // App-only tools: STRICTLY READ-ONLY observability (zero write/cancel endpoints!)
