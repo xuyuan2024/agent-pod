@@ -1,25 +1,30 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { createStudioApi } from './api.mjs';
+import { createStudioApi, getUiVersion } from './api.mjs';
 
 const headers = { 'Cache-Control': 'no-store' };
 const json = 'application/json; charset=utf-8';
 const assets = new Map([
-  ['/', ['index.html', 'text/html']],
   ['/styles.css', ['styles.css', 'text/css']],
   ['/app.js', ['app.js', 'text/javascript']],
 ].map(([path, [file, type]]) => [path, {
   file, contentType: type + '; charset=utf-8',
 }]));
 
+function renderIndex() {
+  const version = getUiVersion();
+  return readFileSync(new URL('index.html', import.meta.url), 'utf8')
+    .replace('/styles.css', `/styles.css?v=${version}`)
+    .replace('/app.js', `/app.js?v=${version}`);
+}
+
 async function startSidecar() {
   const { SidecarApp, Response } = await import('sidecar_sdk');
   const app = new SidecarApp();
   const api = createStudioApi();
-  app.page('/', () => readFileSync(new URL('index.html', import.meta.url), 'utf8'));
+  app.page('/', renderIndex);
   for (const [path, { file, contentType }] of assets) {
-    if (path === '/') continue;
     app.api(path, () => new Response(readFileSync(new URL(file, import.meta.url), 'utf8'), { contentType, headers }), 'GET');
   }
   for (const route of api.routes) {
@@ -62,6 +67,7 @@ export function createStandaloneServer(options = {}) {
       }
       const { pathname, searchParams } = new URL(req.url, 'http://127.0.0.1');
       if (req.method === 'GET') {
+        if (pathname === '/') return send(200, renderIndex(), 'text/html; charset=utf-8');
         const asset = assets.get(pathname);
         if (asset) return send(200, readFileSync(new URL(asset.file, import.meta.url), 'utf8'), asset.contentType);
         if (pathname === '/preload.js') return send(200, '// Studio standalone preload', 'text/javascript; charset=utf-8');

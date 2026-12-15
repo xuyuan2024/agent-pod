@@ -164,7 +164,11 @@ test('Phase 6 Studio over loopback HTTP and Hub RPC', async t => {
     assert.ok((await api('state')).ok);
   });
 
-  await t.test('6. Static assets have no-store headers', async () => {
+  await t.test('6. Static assets use the live UI version and no-store headers', async () => {
+    const { ui_version } = await api('state');
+    assert.ok(ui_version);
+    const html = await (await fetch(base + '/')).text();
+    for (const asset of ['/styles.css', '/app.js']) assert.ok(html.includes(asset + '?v=' + ui_version));
     for (const [path, marker] of [['/', 'Agent Pod Studio'], ['/styles.css', ':root'], ['/app.js', '/api/state'], ['/preload.js', 'preload']]) {
       const response = await fetch(base + path);
       assert.equal(response.status, 200);

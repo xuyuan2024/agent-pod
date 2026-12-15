@@ -1,6 +1,7 @@
 {
   "name": "agent-pod",
   "displayName": "Agent Pod",
+  "logo": "assets/logo.svg",
   "version": "0.1.0",
   "description": "Personal AI Team & Async Multi-CLI Hub for Antigravity: orchestrate Codex, Qoder, CodeBuddy, OMP, and OpenCode with Orca-style non-blocking auto-wakeup, persistent Bots, Groups, and scheduled prechecks.",
   "suggestedPrompts": [

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Agent Pod</title>
+  <defs>
+    <linearGradient id="slate" x2="0" y2="1">
+      <stop stop-color="#323640"/>
+      <stop offset="1" stop-color="#131417"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="126" height="126" rx="30" fill="url(#slate)"/>
+  <g transform="rotate(-35 64 64)" fill="none" stroke="#f4f4f5" stroke-width="7">
+    <rect x="34" y="24" width="60" height="80" rx="30"/>
+    <ellipse cx="64" cy="64" rx="48" ry="17"/>
+  </g>
+</svg>

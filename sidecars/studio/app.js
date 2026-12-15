@@ -13,6 +13,7 @@ const label = target => target.display_name || target.slug;
 const key = target => target.group_id || target.bot_id || target.slug;
 const identity = target => target.group_id ? { group_id: target.group_id } : { bot_id: target.bot_id };
 const drafts = new Map(), selectedThreads = new Map();
+let seenUiVersion = '';
 let state, target, tool, threadId = '', conversation, hostUri = '', workspace = '';
 let pollTimer, toastTimer, revision = 0, selection = 0, sending = false, messageKey = '', listKey = '';
 
@@ -93,6 +94,10 @@ async function request(path, data) {
   });
   const result = await res.json();
   if (!result.ok) throw new Error(result.error || result.code || '请求失败');
+  if (result.ui_version) {
+    if (seenUiVersion && seenUiVersion !== result.ui_version) location.reload();
+    seenUiVersion = result.ui_version;
+  }
   return result;
 }
 async function mutate(path, data) {
@@ -171,14 +176,28 @@ function online(t) {
   return t.group_id ? t.members.some(m => m.status === 'ACTIVE' && online(m)) :
     state.agents.some(a => a.agent_id === t.provider && a.available);
 }
+const glyphs = {
+  antigravity: 'M12 2C13.5 9.5 14.5 10.5 22 12C14.5 13.5 13.5 14.5 12 22C10.5 14.5 9.5 13.5 2 12C9.5 10.5 10.5 9.5 12 2Z',
+  codex: 'M4 6l6 6-6 6M12 18h8',
+  qoder: 'M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16',
+  codebuddy: 'M13 14H8l-5 4V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2M9 17v1a1 1 0 0 0 1 1h7l4 3v-9a2 2 0 0 0-2-2h-2M7 9h5',
+  omp: 'M12 3l10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',
+  opencode: 'M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
+  bot: 'M12 7V3M10 3h4M6 7h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3ZM9 12v3M15 12v3',
+  group: 'M12 8a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM2 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1M16 5a3.5 3.5 0 0 1 0 7M18 14a5 5 0 0 1 4 5v1',
+};
 function avatar(t) {
-  const icon = el('span', t.group_id ? '#' : Array.from(label(t).replace(/^@/, ''))[0]?.toUpperCase(), 'avatar');
-  const hue = [...t.slug].reduce((n, c) => n * 31 + c.codePointAt(0), 0) % 360;
-  icon.style.setProperty('--pod-hue', String(hue));
-  const dot = el('i', null, online(t) ? 'online' : '');
-  dot.title = online(t) ? '引擎可用' : '引擎不可用';
-  icon.append(dot);
-  return icon;
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  const kind = t.group_id ? 'group' : t.bot_id ? 'bot' : t.provider;
+  path.setAttribute('d', glyphs[kind] || glyphs.bot);
+  svg.append(path);
+  const tile = el('span', null, 'avatar');
+  tile.append(svg);
+  return tile;
 }
 function renderNav() {
   const hints = { bots: '暂无个人 Bot，点 ＋ 新建创建长期助手', groups: '暂无群聊', engines: '暂无引擎' };
@@ -191,6 +210,10 @@ function renderNav() {
         task.runs.some(run => run.bot_slug === t.slug && active(run)));
       if (running) btn.append(el('span', null, 'pulse end'));
       if (t.group_id) btn.append(el('small', t.member_count + ' 人', 'end'));
+      if (!online(t)) {
+        btn.classList.add('offline');
+        btn.append(tag('离线'));
+      }
       return btn;
     });
     $('#' + id).replaceChildren(...(buttons.length ? buttons : [el('p', hints[id], 'nav-hint')]));

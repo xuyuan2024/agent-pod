@@ -8,6 +8,11 @@ import { HubRpcClient } from '../../src/mcp/client.mjs';
 const active = task => ['RUNNING', 'QUEUED', 'SPAWNING', 'RECOVERING'].includes(task.status);
 const background = { wait_seconds: 0, notify_on_complete: false, write_policy: 'readonly' };
 
+export function getUiVersion() {
+  return ['index.html', 'styles.css', 'app.js']
+    .map(file => statSync(new URL(file, import.meta.url)).mtimeMs).join('-');
+}
+
 function requireParam(condition, message) {
   if (!condition) throw Object.assign(new Error(message), { code: 'INVALID_PARAMS' });
 }
@@ -56,6 +61,7 @@ export function createStudioApi({ dataDir, defaultCwd } = {}) {
     ]);
     const { agents, bots, groups, threads, tasks, inbox, items, schedules, trusted_workspaces } = Object.assign({}, ...parts);
     return {
+      ui_version: getUiVersion(),
       agents, bots, groups, threads, tasks, inbox, items, schedules, trusted_workspaces,
       default_cwd: await resolveWorkspaceCwd(params.cwd, params.host_workspace_uri, trusted_workspaces),
       running_tasks: tasks.filter(active),
