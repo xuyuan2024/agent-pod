@@ -135,11 +135,9 @@ test('Phase 6 Studio over loopback HTTP and Hub RPC', async t => {
     assert.equal(state.schedules[0].schedule_id, schedule_id);
     assert.equal(state.open_items_count, 1);
     assert.equal(state.items[0].item_id, item.item_id);
-    assert.ok(state.unread_inbox_count > 0);
-    await api('inbox/read', { inbox_id: state.inbox[0].inbox_id });
-    assert.equal((await api('state')).unread_inbox_count, state.unread_inbox_count - 1);
-    await api('inbox/read', { ack_all: true });
-    assert.equal((await api('state')).unread_inbox_count, 0);
+    assert.equal(state.unread_inbox_count, 0);
+    assert.deepEqual(state.inbox, []);
+    assert.ok((await admin.call('inbox_list')).inbox.some(i => i.task_id && !i.unread));
     await api('item', { action: 'update', item_id: item.item_id, status: 'DONE' });
     assert.equal((await api('state')).open_items_count, 0);
     await api('item', { action: 'delete', item_id: item.item_id });
@@ -147,10 +145,21 @@ test('Phase 6 Studio over loopback HTTP and Hub RPC', async t => {
     for (const [action, expected] of [['pause', 'PAUSED'], ['resume', 'ACTIVE']]) {
       assert.equal((await api('schedule/action', { action, schedule_id })).schedule.status, expected);
     }
+    const { run } = await api('schedule/action', { action: 'run_now', schedule_id });
+    await finish(run.task_id);
+    const reports = await api('state');
+    assert.ok(reports.unread_inbox_count > 0);
+    const report = reports.inbox.find(i => i.task_id === run.task_id);
+    assert.equal(report.unread, 1);
+    await api('inbox/read', { inbox_id: report.inbox_id });
+    assert.equal((await api('state')).inbox.find(i => i.task_id === run.task_id).unread, 0);
     await finish((await api('schedule/action', { action: 'run_now', schedule_id })).run.task_id);
+    await api('inbox/read', { ack_all: true });
+    assert.equal((await api('state')).unread_inbox_count, 0);
     const slow = await api('chat/send', { ...bot, message: '__SLEEP_MS=10000__ Cancel me' });
     assert.ok((await api('state')).running_tasks.some(task => task.task_id === slow.task_id));
     assert.equal((await api('task/cancel', { task_id: slow.task_id })).status, 'CANCELLED');
+    assert.ok(!(await api('state')).inbox.some(i => i.task_id === slow.task_id));
     const missing = await request('/api/thread?thread_id=missing');
     assert.equal(missing.ok, false);
     assert.equal(missing.code, 'THREAD_NOT_FOUND');

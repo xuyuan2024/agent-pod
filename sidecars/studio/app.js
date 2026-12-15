@@ -225,6 +225,7 @@ function renderNav() {
   for (const btn of document.querySelectorAll('[data-view]')) {
     btn.classList.toggle('selected', tool === btn.dataset.view);
     const badge = btn.querySelector('span');
+    badge.hidden = !counts[btn.dataset.view];
     badge.textContent = counts[btn.dataset.view];
     badge.classList.toggle('unread', btn.dataset.view === 'inbox' && counts.inbox > 0);
   }

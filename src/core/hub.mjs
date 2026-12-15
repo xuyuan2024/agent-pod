@@ -2710,11 +2710,13 @@ export class AgentPodHub {
         .replace(/\s+/g, ' ')
         .slice(0, 220);
       const severity = nextStatus === 'SUCCEEDED' ? 'info' : 'action_required';
+      const routine = ['user_request', 'local_admin'].includes(task.origin) &&
+        ['SUCCEEDED', 'CANCELLED'].includes(nextStatus);
       this.db
         .prepare(`
           INSERT OR IGNORE INTO bot_inbox
             (inbox_id, bot_slug, owner_conversation_id, task_id, thread_id, severity, unread, title, summary, detail_markdown, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, '', ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
         `)
         .run(
           `ibx_${task.task_id}`,
@@ -2723,6 +2725,7 @@ export class AgentPodHub {
           task.task_id,
           task.thread_id,
           severity,
+          routine ? 0 : 1,
           `[${nextStatus}] ${task.prompt.replace(/\s+/g, ' ').slice(0, 72)}`,
           firstPreview,
           now

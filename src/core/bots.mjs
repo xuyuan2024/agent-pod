@@ -1822,7 +1822,7 @@ export class BotManager {
 
   // --- Conversation-Scoped Bot Inbox Queries & Mark-Read ---
 
-  listInbox({ unread_only = false, limit = 30 } = {}, ctx) {
+  listInbox({ unread_only = false, notifications_only = false, limit = 30 } = {}, ctx) {
     const cap = Math.min(Math.max(1, Number(limit) || 30), 100);
     const filters = [];
     const vals = [];
@@ -1835,6 +1835,13 @@ export class BotManager {
     }
     if (unread_only) {
       filters.push('unread = 1');
+    } else if (notifications_only) {
+      // Exclude read interactive archives before LIMIT. Scheduled reports share their title prefix.
+      filters.push(`NOT EXISTS (
+        SELECT 1 FROM tasks t WHERE t.task_id = bot_inbox.task_id AND bot_inbox.unread = 0
+          AND bot_inbox.inbox_id = 'ibx_' || t.task_id AND t.origin IN ('user_request', 'local_admin')
+          AND t.status IN ('SUCCEEDED', 'CANCELLED')
+      )`);
     }
     const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
     const items = this.db

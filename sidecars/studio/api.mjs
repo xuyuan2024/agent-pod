@@ -55,7 +55,7 @@ export function createStudioApi({ dataDir, defaultCwd } = {}) {
   async function state(params) {
     const parts = await Promise.all([
       call('list_agents'), call('bot_list'), call('group_list'), call('list_threads', { limit: 80 }),
-      call('list_tasks', { limit: 40 }), call('inbox_list', { limit: 50 }),
+      call('list_tasks', { limit: 40 }), call('inbox_list', { limit: 50, notifications_only: true }),
       call('item_list', { status: 'ALL', limit: 100 }), call('schedule_list', { limit: 50 }),
       call('list_trusted_workspaces'),
     ]);
