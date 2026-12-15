@@ -1,6 +1,6 @@
 ---
 name: agent-pod
-description: Consult and manage external local CLI advisors (such as @codex) in read-only mode, create and run persistent personal Bots with 3-layer protected Markdown memory and pinned TODO items, collaborate with multi-Bot Groups (independent panel, lead synthesis, multi-round debate, and continuous @mention group chat), run privacy-preserving cross-Bot consultations, track async review tasks, continue multi-turn logical Threads, and open the Agent Pod Workbench. Activate when the user asks to have Codex review a plan, code, or document, wants a second opinion, or manages Agent Pod Bots, Groups, memory, inbox, tasks, or threads.
+description: Orchestrate local CLI advisors (@codex, @qoder, @codebuddy, @omp, @opencode) with Orca-style non-blocking dispatch, auto-wakeup, and queue_followup, controlled Codex workspace_write coding, persistent personal Bots with 3-layer protected Markdown memory and TODO items, multi-Bot Groups (independent, lead, debate, and continuous @mention chat), privacy-preserving cross-Bot consultations, autonomous schedules with SHA-256 prechecks, and the read-only Workbench. Activate whenever the user asks to consult or code with Codex, Qoder, CodeBuddy, OMP, or OpenCode, or manages Agent Pod Bots, Groups, schedules, memory, inbox, tasks, or threads.
 ---
 
 # Agent Pod Usage Guide
