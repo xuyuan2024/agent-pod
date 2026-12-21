@@ -74,6 +74,18 @@ const MAX_CONCURRENT_ACTIVE_RUNS = 8;
 const SNAPSHOT_PREVIEW_BYTE_BUDGET = 128 * 1024;
 const THREAD_PAGE_BYTE_BUDGET = 128 * 1024;
 
+export const MIN_TASK_TIMEOUT_MS = 5_000;
+export const DEFAULT_TASK_TIMEOUT_MS = 600_000;
+export const MAX_TASK_TIMEOUT_MS = 1_800_000;
+export const DEFAULT_BOT_ASK_TIMEOUT_MS = 180_000;
+export const MAX_BOT_ASK_TIMEOUT_MS = 600_000;
+
+export function normalizeTaskTimeoutMs(raw, fallback = DEFAULT_TASK_TIMEOUT_MS, max = MAX_TASK_TIMEOUT_MS) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(MIN_TASK_TIMEOUT_MS, Math.floor(n))) : fallback;
+}
+
 const TERMINAL_TASK_STATES = new Set(['SUCCEEDED', 'PARTIAL', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
 const TERMINAL_RUN_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
 
@@ -1601,7 +1613,8 @@ export class AgentPodHub {
       errMsg = 'Cancelled by user or controller';
     } else if (validReceipt.timed_out) {
       finalStatus = 'FAILED';
-      errMsg = 'Execution timed out';
+      const limitSec = Number(validReceipt.timeout_ms) > 0 ? Math.round(Number(validReceipt.timeout_ms) / 1000) : null;
+      errMsg = limitSec ? `Execution timed out (limit ${limitSec}s)` : 'Execution timed out';
     } else if (validReceipt.events_overflow) {
       finalStatus = 'FAILED';
       errMsg = validReceipt.events_write_error || 'Events output exceeded 8 MiB hard cap';
@@ -2179,7 +2192,7 @@ export class AgentPodHub {
       conversationId: state.caller_conversation_id ?? task.caller_conversation_id ?? null,
       origin: state.origin || task.origin || 'group_turn',
     };
-    const timeoutMs = Number(state.timeout_ms || 240000);
+    const timeoutMs = normalizeTaskTimeoutMs(state.timeout_ms);
     const writePolicy = state.write_policy || 'readonly';
 
     // Helper: build verified round contributions text
@@ -2818,7 +2831,7 @@ export class AgentPodHub {
         try {
           const q = JSON.parse(task.queued_followup_json);
           const next = await this.followupTask({
-            task_id: taskId, prompt: q.prompts.join('\n\n'), write_policy: q.write_policy,
+            task_id: taskId, prompt: q.prompts.join('\n\n'), write_policy: q.write_policy, timeout_ms: q.timeout_ms,
             wait_seconds: 0, notify_on_complete: true, idempotency_key: 'queued:' + taskId,
           }, {
             callerRole: q.caller_role, conversationId: q.conversation_id, trustedWorkspaceRoots: q.trusted_workspace_roots,
@@ -3515,7 +3528,7 @@ export class AgentPodHub {
     return snap;
   }
 
-  async queueFollowupTask({ task_id, prompt, write_policy = 'readonly' }, ctx) {
+  async queueFollowupTask({ task_id, prompt, write_policy = 'readonly', timeout_ms }, ctx) {
     if (typeof task_id !== 'string' || !task_id || typeof prompt !== 'string' || !prompt.trim()) {
       throw Object.assign(new Error('Task ID and prompt required'), { code: 'INVALID_PARAMS' });
     }
@@ -3544,13 +3557,16 @@ export class AgentPodHub {
         throw Object.assign(new Error('Group follow-ups must be readonly'), { code: 'FORBIDDEN_WRITE_POLICY' });
       }
       data.prompts.push(prompt.trim());
+      if (timeout_ms !== undefined && timeout_ms !== null) {
+        data.timeout_ms = Math.max(data.timeout_ms ?? 0, normalizeTaskTimeoutMs(timeout_ms));
+      }
       this.db.prepare(`
         UPDATE tasks SET queued_followup_json = ?, notify_on_complete = max(notify_on_complete, ?) WHERE task_id = ?
       `).run(JSON.stringify(data), Number(Boolean(ctx.conversationId)), task_id);
       return { queued: true, task_id, queued_count: data.prompts.length, write_policy: data.write_policy, status: task.status };
     });
     if (queued) return queued;
-    const task = await this.followupTask({ task_id, prompt, write_policy, wait_seconds: 0, notify_on_complete: true }, ctx);
+    const task = await this.followupTask({ task_id, prompt, write_policy, timeout_ms, wait_seconds: 0, notify_on_complete: true }, ctx);
     return { queued: false, dispatched_immediately: true, task };
   }
 
@@ -3578,6 +3594,7 @@ export class AgentPodHub {
       }
       return this.sendGroupMessage({
         group_id: parentTask.group_id, thread_id: parentTask.thread_id, message: prompt, cwd: parentTask.cwd,
+        timeout_ms: params.timeout_ms,
         wait_seconds: params.wait_seconds, notify_on_complete: params.notify_on_complete, idempotency_key: params.idempotency_key,
       }, ctx);
     }
@@ -3590,6 +3607,7 @@ export class AgentPodHub {
       {
         notify_on_complete: params.notify_on_complete,
         prompt: this.#withFallbackContext(parentTask, prompt),
+        timeout_ms: params.timeout_ms,
         thread_id: parentTask.thread_id,
         mode: 'single',
         members: members.length > 0 ? members : ['@codex'],
@@ -3739,7 +3757,7 @@ export class AgentPodHub {
       }
     }
 
-    const boundedTimeout = Math.min(Math.max(5000, Number(params.timeout_ms) || 60000), 120000);
+    const boundedTimeout = normalizeTaskTimeoutMs(params.timeout_ms, DEFAULT_BOT_ASK_TIMEOUT_MS, MAX_BOT_ASK_TIMEOUT_MS);
     const boundedWait = Math.min(Math.max(0, Number(params.wait_seconds ?? 45)), 90);
     const rawParentTaskId = params.parent_task_id ? String(params.parent_task_id).trim() : null;
 
@@ -4196,7 +4214,7 @@ export class AgentPodHub {
     }
 
     const cwd = this.#resolveAuthorizedCwd(params.cwd, ctx);
-    const timeoutMs = Math.min(Math.max(5000, Number(params.timeout_ms) || 240000), 600000);
+    const timeoutMs = normalizeTaskTimeoutMs(params.timeout_ms);
     const allMembers = this.groupManager.listGroupMemberRows(groupRow.group_id);
 
     let selectedMembers;
@@ -4733,7 +4751,7 @@ export class AgentPodHub {
     const effectiveMaxAutoTurns = rawMaxAutoTurns !== null
       ? rawMaxAutoTurns
       : Number(groupRow.max_auto_turns ?? 3);
-    const timeoutMs = Math.min(Math.max(5000, Number(params.timeout_ms) || 240000), 600000);
+    const timeoutMs = normalizeTaskTimeoutMs(params.timeout_ms);
 
     const allMembers = this.groupManager.listGroupMemberRows(groupRow.group_id);
     const memberByLowerSlug = new Map(allMembers.map((m) => [m.slug.toLowerCase(), m]));
@@ -5248,7 +5266,7 @@ export class AgentPodHub {
     }
 
     const ephemeral = Boolean(params.ephemeral) || (mode === 'independent' && !params.keep_session && !params.thread_id);
-    const timeoutMs = Math.min(Math.max(5000, Number(params.timeout_ms) || 240000), 600000);
+    const timeoutMs = normalizeTaskTimeoutMs(params.timeout_ms);
 
     // P1-07: Resolve & canonicalize ALL members to immutable member_key FIRST before duplicate & idempotency checks!
     const memberBots = [];

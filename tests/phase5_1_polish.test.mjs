@@ -6,8 +6,19 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 import { buildSafeChildEnv } from '../src/core/adapters/base.mjs';
 import { QoderAdapter } from '../src/core/adapters/qoder.mjs';
-import { AgentPodHub, wakeConversation } from '../src/core/hub.mjs';
+import {
+  AgentPodHub,
+  DEFAULT_BOT_ASK_TIMEOUT_MS,
+  DEFAULT_TASK_TIMEOUT_MS,
+  MAX_BOT_ASK_TIMEOUT_MS,
+  MAX_TASK_TIMEOUT_MS,
+  MIN_TASK_TIMEOUT_MS,
+  normalizeTaskTimeoutMs,
+  wakeConversation,
+} from '../src/core/hub.mjs';
 import { HubRpcClient } from '../src/mcp/client.mjs';
+import { TOOLS } from '../src/mcp/server.mjs';
+import { renderTaskCardHtml } from '../src/mcp/ui/task_card.mjs';
 import { renderWorkbenchHtml } from '../src/mcp/ui/workbench.mjs';
 
 function temp(t, cleanup) {
@@ -332,4 +343,74 @@ test('P5.1-6: busy conversations defer without consuming attempts and drain one 
   assert.ok(message.includes(ids[0]) && message.indexOf(ids[0]) < message.indexOf(ids[1]));
   assert.match(message, /first result[\s\S]*second result[\s\S]*pod_task\(action="result"/);
   assert.deepEqual(states(), [['SENT', 1], ['SENT', 1]]);
+});
+
+test('P5.1-7: task timeout defaults to 10m, clamps up to 30m, forwards on followups, and preserves partial preview', { timeout: 20000 }, async t => {
+  assert.equal(DEFAULT_TASK_TIMEOUT_MS, 600_000);
+  assert.equal(MAX_TASK_TIMEOUT_MS, 1_800_000);
+  assert.equal(normalizeTaskTimeoutMs(undefined), 600_000);
+  assert.equal(normalizeTaskTimeoutMs(null), 600_000);
+  assert.equal(normalizeTaskTimeoutMs(''), 600_000);
+  assert.equal(normalizeTaskTimeoutMs(true), 600_000);
+  assert.equal(normalizeTaskTimeoutMs(0), 600_000);
+  assert.equal(normalizeTaskTimeoutMs(-50), 600_000);
+  assert.equal(normalizeTaskTimeoutMs(1000), MIN_TASK_TIMEOUT_MS);
+  assert.equal(normalizeTaskTimeoutMs('900000.9'), 900_000);
+  assert.equal(normalizeTaskTimeoutMs(9_999_999), MAX_TASK_TIMEOUT_MS);
+  assert.equal(normalizeTaskTimeoutMs(undefined, DEFAULT_BOT_ASK_TIMEOUT_MS, MAX_BOT_ASK_TIMEOUT_MS), 180_000);
+  assert.equal(normalizeTaskTimeoutMs(999_999, DEFAULT_BOT_ASK_TIMEOUT_MS, MAX_BOT_ASK_TIMEOUT_MS), 600_000);
+
+  for (const name of ['pod_submit', 'pod_task', 'pod_send', 'pod_bot_ask']) {
+    const tool = TOOLS.find(t => t.name === name);
+    assert.ok(tool?.inputSchema?.properties?.timeout_ms, `${name} should expose timeout_ms`);
+  }
+
+  // Verify task card appends Chinese partial-output hint when timed out with preview text.
+  const cardHtml = renderTaskCardHtml();
+  assert.match(cardHtml, /已达超时上限被中止，以下为超时前已输出内容/);
+
+  const f = await fixture(t);
+  const receiptOf = taskId => {
+    const run = f.one('SELECT receipt_path FROM task_runs WHERE task_id = ?', taskId);
+    return JSON.parse(readFileSync(run.receipt_path, 'utf8'));
+  };
+
+  // Default timeout on normal submit is 600000ms (10 min).
+  const base = await f.submit({ prompt: 'Quick check' });
+  assert.equal(base.status, 'SUCCEEDED');
+  assert.equal(receiptOf(base.task_id).timeout_ms, 600_000);
+
+  // followup_task forwards explicit timeout_ms.
+  const followed = await f.call('followup_task', {
+    task_id: base.task_id, prompt: 'Follow up', timeout_ms: 900_000, wait_seconds: 10,
+  });
+  assert.equal(followed.status, 'SUCCEEDED');
+  assert.equal(receiptOf(followed.task_id).timeout_ms, 900_000);
+
+  // queue_followup_task preserves the max timeout_ms across queued turns.
+  const ctx = { callerRole: 'local_admin', conversationId: null, origin: 'local_admin' };
+  const parent = await f.hub.submitTask({
+    cwd: f.cwd, members: ['@mock'], mode: 'single', prompt: '__SLEEP_MS=250__', wait_seconds: 0,
+  }, ctx);
+  const q1 = await f.hub.queueFollowupTask({ task_id: parent.task_id, prompt: 'First add-on', timeout_ms: 720_000 }, ctx);
+  const q2 = await f.hub.queueFollowupTask({ task_id: parent.task_id, prompt: 'Second add-on', timeout_ms: 1_200_000 }, ctx);
+  assert.equal(q1.queued, true);
+  assert.equal(q2.queued, true);
+  await f.finish(parent.task_id);
+  const child = f.one('SELECT task_id FROM tasks WHERE thread_id = ? AND task_id <> ?', parent.thread_id, parent.task_id);
+  assert.ok(child, 'Queued follow-up task was not dispatched');
+  await f.finish(child.task_id);
+  assert.equal(receiptOf(child.task_id).timeout_ms, 1_200_000);
+
+  // A run that emits output before exceeding timeout_ms fails with limit info and preserves preview.
+  const slow = await f.submit({
+    mode: 'independent',
+    prompt: '__FORGE_SUCCESS__ __SLEEP_MS=8000__',
+    timeout_ms: 5_000,
+    wait_seconds: 10,
+  });
+  assert.equal(slow.status, 'FAILED');
+  assert.equal(slow.runs[0].error_message, 'Execution timed out (limit 5s)');
+  assert.match(slow.runs[0].result_preview, /__COMPLETED_OK__/);
+  assert.equal(receiptOf(slow.task_id).timeout_ms, 5_000);
 });

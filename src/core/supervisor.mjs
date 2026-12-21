@@ -97,7 +97,7 @@ const {
   eventsPath,
   receiptPath,
   receiptHmacKey,
-  timeoutMs = 240000,
+  timeoutMs = 600000,
 } = spec;
 
 mkdirSync(runTmpDir, { recursive: true, mode: 0o700 });
@@ -156,6 +156,7 @@ try {
     signal: null,
     spawn_error: String(spawnErr?.message || spawnErr),
     timed_out: false,
+    timeout_ms: timeoutMs,
     cancelled,
     events_overflow: false,
     stdout_lines: 0,
@@ -317,6 +318,7 @@ const unsignedReceipt = {
   signal: exitResult.signal,
   spawn_error: exitResult.spawnError,
   timed_out: timedOut,
+  timeout_ms: timeoutMs,
   cancelled,
   events_overflow: eventsOverflow,
   stdout_lines: stdoutLineCount,

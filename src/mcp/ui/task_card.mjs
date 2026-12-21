@@ -132,6 +132,9 @@ export function renderTaskCardHtml() {
             errEl.style.color = '#dc2626';
             errEl.style.fontSize = '12px';
             errEl.textContent = r.error_message;
+            if (r.error_message.startsWith('Execution timed out') && r.result_preview?.trim()) {
+              errEl.textContent += ' · 已达超时上限被中止，以下为超时前已输出内容';
+            }
             card.appendChild(errEl);
           }
           if (r.result_preview) {

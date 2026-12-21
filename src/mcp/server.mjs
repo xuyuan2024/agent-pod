@@ -15,13 +15,14 @@ const hubClient = new HubRpcClient({ role: 'mcp' });
 const SCHEDULE_ACTIONS = ['list', 'get', 'create', 'update', 'pause', 'resume', 'delete', 'run_now', 'runs', 'checks_list'];
 
 const ASYNC_OPTIONS = {
+  timeout_ms: { type: 'number', description: 'Optional per-run timeout in milliseconds (5000..1800000; default 600000 = 10 min).' },
   wait_seconds: { type: 'number', description: 'Inline wait in seconds (0..90). Use 0 for non-blocking dispatch with automatic completion wakeup.' },
   notify_on_complete: { type: 'boolean', description: 'Wake this conversation if dispatch returns before completion (default true for user requests).' },
 };
 
 const ADVISORS = 'Only @codex supports workspace_write. @antigravity uses agy plan mode with sandboxing and native session persistence. @omp, @qoder, @codebuddy and @opencode use CLI read-only controls without verified Seatbelt isolation.';
 
-const TOOLS = [
+export const TOOLS = [
   {
     name: 'pod_agents',
     title: 'List Agent Pod Engines',
@@ -203,7 +204,7 @@ const TOOLS = [
         cwd: { type: 'string', description: 'Authorized workspace directory.' },
         idempotency_key: { type: 'string' },
         wait_seconds: { type: 'number' },
-        timeout_ms: { type: 'number' },
+        timeout_ms: { type: 'number', description: 'Optional per-run timeout in milliseconds (5000..600000; default 180000 = 3 min).' },
       },
       required: ['question'],
     },
