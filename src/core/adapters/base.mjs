@@ -318,9 +318,31 @@ function findOpencodeNativeExe(scriptPath, arch, existsSyncFn, statSyncFn) {
   return null;
 }
 
+export function resolveNodeRuntime({
+  platform = process.platform,
+  nodeExecPath = null,
+  isElectron = Boolean(process.versions?.electron),
+  env = process.env,
+  pathDirs = null,
+  homedirFn = homedir,
+  resolveExecutableFn = resolveExecutable,
+} = {}) {
+  if (nodeExecPath) return nodeExecPath;
+  if (isElectron) {
+    const standalone = resolveExecutableFn('node', { platform, env, pathDirs, homedirFn });
+    if (standalone) return standalone;
+  }
+  return process.execPath;
+}
+
 export function resolveSpawnCommand(binaryPath, args = [], {
   platform = process.platform,
-  nodeExecPath = process.execPath,
+  nodeExecPath = null,
+  isElectron = Boolean(process.versions?.electron),
+  env = process.env,
+  pathDirs = null,
+  homedirFn = homedir,
+  resolveExecutableFn = resolveExecutable,
   arch = process.arch,
   existsSyncFn = existsSync,
   readFileSyncFn = readFileSync,
@@ -360,7 +382,9 @@ export function resolveSpawnCommand(binaryPath, args = [], {
         return { cmd: nativeOpencode, args: argList };
       }
       const localNode = join(shimDir, 'node.exe');
-      const nodeBin = isFileSafe(localNode, existsSyncFn, statSyncFn) ? localNode : nodeExecPath;
+      const nodeBin = isFileSafe(localNode, existsSyncFn, statSyncFn)
+        ? localNode
+        : resolveNodeRuntime({ platform, nodeExecPath, isElectron, env, pathDirs, homedirFn, resolveExecutableFn });
       return { cmd: nodeBin, args: [...nodeFlags, target, ...argList] };
     }
   }

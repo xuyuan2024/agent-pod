@@ -4,6 +4,38 @@ import { ReadonlyCliAdapter, isSafeSessionId } from './stream_json.mjs';
 
 const WIN11_24H2_BUILD = 26100;
 const WIN32_MAX_ARGV_PROMPT_CHARS = 20_000;
+const WIN32_MAX_CMDLINE_CHARS = 24_000;
+
+// Estimate Windows CreateProcessW / CommandLineToArgvW serialized length for one argument.
+function estimateWinArgLength(arg) {
+  const s = String(arg ?? '');
+  if (s.length > 0 && !/[\s"]/.test(s)) return s.length;
+  let len = 2; // surrounding quotes
+  let bs = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      bs++;
+    } else if (ch === '"') {
+      len += bs * 2 + 2; // double preceding backslashes + escaped quote
+      bs = 0;
+    } else {
+      len += bs + 1;
+      bs = 0;
+    }
+  }
+  len += bs * 2; // double trailing backslashes before closing quote
+  return len;
+}
+
+export function estimateWinCommandLineLength(argv) {
+  if (!Array.isArray(argv) || argv.length === 0) return 0;
+  let total = argv.length - 1; // spaces separating arguments
+  for (const arg of argv) {
+    total += estimateWinArgLength(arg);
+  }
+  return total;
+}
 
 export class AntigravityAdapter extends ReadonlyCliAdapter {
   id = 'antigravity';
@@ -43,13 +75,20 @@ export class AntigravityAdapter extends ReadonlyCliAdapter {
 
   buildInvocation(params) {
     // Reuse the read-only policy and session checks. agy takes its prompt on argv,
-    // except on Windows when the prompt exceeds safe CreateProcessW command-line length.
+    // except on Windows when the serialized CreateProcessW command line would risk
+    // exceeding the 32,767-char Win32 limit.
     const invocation = super.buildInvocation({
       ...params, ephemeral: false,
       systemPreamble: ['Do not call agent-pod tools.', params.systemPreamble].filter(Boolean).join('\n\n'),
     });
     const promptText = invocation.stdinPrompt;
-    if (this._platform === 'win32' && promptText.length > WIN32_MAX_ARGV_PROMPT_CHARS) {
+    const serializedWinLen = this._platform === 'win32'
+      ? estimateWinCommandLineLength([invocation.cmd, ...invocation.args, '-p', promptText])
+      : 0;
+    if (
+      this._platform === 'win32' &&
+      (promptText.length > WIN32_MAX_ARGV_PROMPT_CHARS || serializedWinLen > WIN32_MAX_CMDLINE_CHARS)
+    ) {
       invocation.args.push('--input-format', 'stream-json');
       const ndjson = JSON.stringify({ event: 'user', message: { content: promptText } }) + '\n';
       return { ...invocation, stdinPrompt: ndjson };

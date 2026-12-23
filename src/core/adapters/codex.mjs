@@ -370,10 +370,14 @@ export class CodexAdapter {
   getCapabilities() {
     const probe = this.#probeBinary();
     const isWin = this.#platform === 'win32';
+    const isWin11Modern = isWin && isWindowsBuildAtLeast(WIN11_24H2_BUILD, this.#releaseStr);
     const ready = Boolean(probe.bin && probe.flagsVerified && probe.seatbeltReadIsolationVerified);
     const rwReady = Boolean(ready && probe.seatbeltWorkspaceWriteVerified);
 
-    if (isWin && !ready && probe.bin && probe.flagsVerified) {
+    // Graceful CLI sandbox fallback is restricted strictly to Win 10 / pre-24H2 Win 11
+    // when OS read-isolation is unavailable. Win 11 24H2+ (mxc) and partial read-only
+    // isolation (readIso && !writeIso) stay fail-closed.
+    if (isWin && !isWin11Modern && !ready && probe.bin && probe.flagsVerified) {
       return {
         agent_id: this.id,
         available: true,
@@ -438,9 +442,10 @@ export class CodexAdapter {
       throw new Error(`CodexAdapter supports writePolicy="readonly" or "workspace_write" (got "${writePolicy}")`);
     }
     const isWin = this.#platform === 'win32';
+    const isWin11Modern = isWin && isWindowsBuildAtLeast(WIN11_24H2_BUILD, this.#releaseStr);
     const probe = this.#probeBinary();
     const strictReady = Boolean(probe.bin && probe.flagsVerified && probe.seatbeltReadIsolationVerified);
-    const degradedWinReady = Boolean(isWin && !strictReady && probe.bin && probe.flagsVerified);
+    const degradedWinReady = Boolean(isWin && !isWin11Modern && !strictReady && probe.bin && probe.flagsVerified);
 
     if (!strictReady && !degradedWinReady) {
       throw new Error('Codex CLI binary missing or failed mandatory Seatbelt read/write isolation verification');

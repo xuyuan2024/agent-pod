@@ -6,18 +6,15 @@ import { delimiter, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const MIN_MAJOR = 22;
-const MIN_MINOR = 5;
+const MIN_MINOR = 13;
 
-function parseNodeVersion(raw) {
-  const match = String(raw || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
-  if (!match) return null;
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
-}
-
-function isSupportedVersion(raw) {
-  const parsed = parseNodeVersion(raw);
-  if (!parsed) return false;
-  return parsed.major > MIN_MAJOR || (parsed.major === MIN_MAJOR && parsed.minor >= MIN_MINOR);
+async function canImportSqliteInProcess() {
+  try {
+    await import('node:sqlite');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function collectNodeCandidates() {
@@ -75,14 +72,15 @@ function buildCleanNodeEnv() {
 
 function findSupportedNode() {
   const probeEnv = buildCleanNodeEnv();
+  const probeScript = 'import("node:sqlite").then(()=>process.stdout.write(process.versions.electron?"":"OK")).catch(()=>process.exit(1))';
   for (const candidate of collectNodeCandidates()) {
-    const res = spawnSync(candidate, ['-p', 'process.versions.electron ? "" : process.versions.node'], {
+    const res = spawnSync(candidate, ['--no-warnings', '-e', probeScript], {
       encoding: 'utf8',
       env: probeEnv,
       timeout: 3000,
       windowsHide: true,
     });
-    if (res.status === 0 && isSupportedVersion(res.stdout)) {
+    if (res.status === 0 && res.stdout.trim() === 'OK') {
       return candidate;
     }
   }
@@ -98,18 +96,19 @@ if (!targetArg) {
 const resolvedTarget = resolve(targetArg);
 const isElectronHost = Boolean(process.versions.electron || process.env.ELECTRON_RUN_AS_NODE);
 
-if (!isElectronHost && isSupportedVersion(process.versions.node)) {
+if (!isElectronHost && await canImportSqliteInProcess()) {
   process.argv = [process.execPath, resolvedTarget, ...restArgs];
   await import(pathToFileURL(resolvedTarget).href);
 } else {
   const nodeBin = findSupportedNode();
-  if (!nodeBin && isSupportedVersion(process.versions.node)) {
-    // Fallback when no standalone Node >= 22.5 is installed but bundled Electron Node meets the version requirement.
+  if (!nodeBin && await canImportSqliteInProcess()) {
+    // Fallback when no standalone Node with unflagged node:sqlite is installed,
+    // but the bundled Electron Node runtime can import node:sqlite cleanly.
     process.argv = [process.execPath, resolvedTarget, ...restArgs];
     await import(pathToFileURL(resolvedTarget).href);
   } else if (!nodeBin) {
     console.error(
-      `agent-pod: Node.js >= ${MIN_MAJOR}.${MIN_MINOR}.0 (required for built-in node:sqlite) not found (running ${process.versions.node}).`
+      `agent-pod: Node.js >= ${MIN_MAJOR}.${MIN_MINOR}.0 (with unflagged built-in node:sqlite) not found (running ${process.versions.node}).`
     );
     process.exit(1);
   } else {

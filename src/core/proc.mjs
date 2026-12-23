@@ -126,20 +126,31 @@ export function terminatePid(pid, signal = 'SIGTERM') {
 }
 
 export async function terminateProcessTree(pidOrPgid, graceMs = 1500) {
-  if (!Number.isInteger(pidOrPgid) || pidOrPgid <= 0) return;
+  if (!Number.isInteger(pidOrPgid) || pidOrPgid <= 0) return { ok: true };
   if (IS_WIN) {
-    await new Promise((resolve) => {
+    const taskkillRes = await new Promise((resolve) => {
       execFile(
         'taskkill',
         ['/PID', String(pidOrPgid), '/T', '/F'],
         { timeout: Math.max(3000, graceMs), windowsHide: true },
-        () => resolve()
+        (err, stdout, stderr) => resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') })
       );
     });
+    if (!taskkillRes.err) {
+      return { ok: true };
+    }
+    const stderrLower = taskkillRes.stderr.toLowerCase();
+    const alreadyGone =
+      !isPidAlive(pidOrPgid) &&
+      (taskkillRes.err.code === 128 || stderrLower.includes('not found') || stderrLower.includes('no running instance'));
+    if (alreadyGone) {
+      return { ok: true };
+    }
     if (isPidAlive(pidOrPgid)) {
       terminatePid(pidOrPgid, 'SIGKILL');
     }
-    return;
+    const reason = (taskkillRes.stderr.trim() || String(taskkillRes.err.message || taskkillRes.err)).slice(0, 300);
+    return { ok: false, error: `taskkill failed (descendant cleanup unverified): ${reason}` };
   }
 
   try {
@@ -147,12 +158,15 @@ export async function terminateProcessTree(pidOrPgid, graceMs = 1500) {
   } catch {}
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
-    if (!isPgidAlive(pidOrPgid)) return;
+    if (!isPgidAlive(pidOrPgid)) return { ok: true };
     await new Promise((r) => setTimeout(r, 80));
   }
   try {
     process.kill(-pidOrPgid, 'SIGKILL');
   } catch {}
+  await new Promise((r) => setTimeout(r, 50));
+  const alive = isPgidAlive(pidOrPgid);
+  return alive ? { ok: false, error: `PGID ${pidOrPgid} remained alive after SIGKILL` } : { ok: true };
 }
 
 export function getCancelPipePath(attemptId) {

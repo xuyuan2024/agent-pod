@@ -281,6 +281,8 @@ async function fenceWorkerProcesses({
   const pgCheck = verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart);
   const canKillPgid = pgCheck.state === 'VERIFIED_ALIVE';
 
+  let treeKillFailure = null;
+
   if (IS_WIN) {
     if (canKillSup && attemptId) {
       await signalWinCancelPipe(attemptId, 800);
@@ -294,7 +296,10 @@ async function fenceWorkerProcesses({
         await new Promise((r) => setTimeout(r, 100));
       }
       if (canKillPgid && verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart).state === 'VERIFIED_ALIVE') {
-        await terminateProcessTree(workerPgid, 500);
+        const killRes = await terminateProcessTree(workerPgid, 500);
+        if (!killRes?.ok) {
+          treeKillFailure = killRes?.error || 'Win32 terminateProcessTree failed';
+        }
       }
       if (canKillSup && isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart)) {
         terminatePid(supervisorPid, 'SIGKILL');
@@ -330,6 +335,13 @@ async function fenceWorkerProcesses({
 
   const finalPg = verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart);
   const finalSupAlive = isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart);
+  if (treeKillFailure) {
+    return {
+      fenced: false,
+      unverifiedAlive: true,
+      reason: treeKillFailure,
+    };
+  }
   if (finalPg.state === 'UNVERIFIED_ALIVE') {
     return { fenced: false, unverifiedAlive: true, reason: finalPg.reason };
   }
@@ -5869,13 +5881,20 @@ export class AgentPodHub {
           ? this.db.prepare('SELECT owner_type, group_id FROM threads WHERE thread_id = ?').get(threadId)
           : null;
         const isGroupThread = Boolean(threadRowForPreamble?.group_id || threadRowForPreamble?.owner_type === 'group');
+        const adapterCaps = adapter.getCapabilities();
+        const hasWriteSandbox = Boolean(adapterCaps?.supports_workspace_write_sandbox);
+        const hasReadSandbox = Boolean(adapterCaps?.supports_readonly_sandbox);
         const sandboxIso = IS_WIN ? 'OS sandbox isolation' : 'Seatbelt isolation';
         const sandboxLabel = IS_WIN ? 'OS sandbox' : 'OS Seatbelt';
+        const rwTurnPolicyText = hasWriteSandbox
+          ? `[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under ${sandboxIso} (.git, ~, dataRoot, and network remain kernel-denied).]`
+          : `[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under CLI sandbox mode without verified OS kernel isolation; stay strictly within the authorized workspace.]`;
+        const roTurnPolicyText = hasReadSandbox
+          ? `[RUNTIME TURN POLICY: write_policy="readonly" — ${sandboxLabel} enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]`
+          : `[RUNTIME TURN POLICY: write_policy="readonly" — CLI read-only mode is active on this turn without verified OS kernel isolation; do not modify workspace or external files.]`;
         const effectivePreamble = resumeSessionId
           ? (!isGroupThread && bot.write_policy_max === 'workspace_write'
-              ? (writePolicy === 'workspace_write'
-                  ? `[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under ${sandboxIso} (.git, ~, dataRoot, and network remain kernel-denied).]`
-                  : `[RUNTIME TURN POLICY: write_policy="readonly" — ${sandboxLabel} enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]`)
+              ? (writePolicy === 'workspace_write' ? rwTurnPolicyText : roTurnPolicyText)
               : '')
           : ((writePolicy === 'workspace_write' && bot.soul_rw) ? bot.soul_rw : bot.soul);
 

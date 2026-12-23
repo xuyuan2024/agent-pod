@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { pathCompareKey } from './platform.mjs';
 
 /**
  * PGID-leader startup barrier for external CLI workers (P1-05):
@@ -54,7 +55,9 @@ process.on('message', (spec) => {
   const childEnv = { ...process.env };
   delete childEnv.NODE_CHANNEL_FD;
   delete childEnv.NODE_CHANNEL_SERIALIZATION_MODE;
-  delete childEnv.ELECTRON_RUN_AS_NODE;
+  if (pathCompareKey(spec.cmd) !== pathCompareKey(process.execPath)) {
+    delete childEnv.ELECTRON_RUN_AS_NODE;
+  }
 
   try {
     child = spawn(spec.cmd, spec.args, {

@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  IS_WIN,
   isSubpathOrEqual,
   isWindowsPipePath,
   isWindowsReservedBasename,
@@ -16,13 +17,16 @@ import {
 import {
   buildSafeChildEnv,
   resolveExecutable,
+  resolveNodeRuntime,
   resolveSpawnCommand,
 } from '../src/core/adapters/base.mjs';
 import {
   CodexAdapter,
   buildWorkspaceFilesystemToml,
 } from '../src/core/adapters/codex.mjs';
-import { AntigravityAdapter } from '../src/core/adapters/antigravity.mjs';
+import { AntigravityAdapter, estimateWinCommandLineLength } from '../src/core/adapters/antigravity.mjs';
+import { terminateProcessTree, isPidAlive } from '../src/core/proc.mjs';
+import { normalizeBotSlug, normalizeGroupSlug } from '../src/core/memory.mjs';
 import { createStudioApi } from '../sidecars/studio/api.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -145,6 +149,26 @@ test('adapters/base.mjs: Win32 buildSafeChildEnv, resolveExecutable, and resolve
     () => resolveSpawnCommand(badShim, ['a'], { platform: 'win32' }),
     (err) => err?.code === 'UNSUPPORTED_CMD_SHIM'
   );
+
+  // P2-5: resolveNodeRuntime prefers standalone node over Electron when isElectron is true
+  const standaloneNodeDir = makeTempDir(t, 'pod-win-node-');
+  const emptyDir = makeTempDir(t, 'pod-win-empty-');
+  const standaloneNodeExe = join(standaloneNodeDir, 'node.exe');
+  writeFileSync(standaloneNodeExe, 'MZ', 'utf8');
+  assert.equal(
+    resolveNodeRuntime({ platform: 'win32', isElectron: true, pathDirs: [standaloneNodeDir] }),
+    standaloneNodeExe
+  );
+  assert.equal(
+    resolveNodeRuntime({ platform: 'win32', isElectron: true, pathDirs: [emptyDir] }),
+    process.execPath
+  );
+  const electronUnwrapped = resolveSpawnCommand(npmShim, ['--version'], {
+    platform: 'win32',
+    isElectron: true,
+    pathDirs: [standaloneNodeDir],
+  });
+  assert.equal(electronUnwrapped.cmd, standaloneNodeExe);
 });
 
 test('adapters/codex.mjs & antigravity.mjs: Win32 tmpdir in homedir, Win 10 degraded Codex, and Antigravity fallback', (t) => {
@@ -198,7 +222,35 @@ echo "sandbox unsupported on win10" >&2; exit 1
   const rwInv = codexWin10.buildInvocation({ prompt: 'edit', cwd: fakeWork, writePolicy: 'workspace_write' });
   assert.equal(rwInv.args.includes('--sandbox') && rwInv.args.includes('workspace-write'), true);
 
-  // Antigravity Win 10 vs Win 11 24H2 + >20k-char NDJSON stdin fallback
+  // P1-2: Win 11 24H2+ stays strictly fail-closed when read isolation fails
+  const codexWin11Fail = new CodexAdapter({ platform: 'win32', releaseStr: '10.0.26100', binaryOverride: fakeCodex });
+  const win11Caps = codexWin11Fail.getCapabilities();
+  assert.equal(win11Caps.available, false);
+  assert.equal(win11Caps.isolation_mode, 'unverified_disabled');
+  assert.throws(() => codexWin11Fail.buildInvocation({ prompt: 'inspect', cwd: fakeWork, writePolicy: 'readonly' }));
+
+  // P1-2: Win 10 with readIso && !writeIso stays readonly-only (no silent degraded workspace_write)
+  const fakeCodexRoOnly = makeFakeExecutable(root, 'fake-codex-ro', `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.99.0"; exit 0; fi
+if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
+  echo "--config --ignore-user-config --ignore-rules --disable --ephemeral --json"; exit 0
+fi
+if [ "$1" = "sandbox" ] && [ "$2" = "--help" ]; then echo "windows"; exit 0; fi
+case "$*" in
+  *"-P pod_ro"*"pub.txt"*) echo "OK"; exit 0 ;;
+  *"-P pod_ro"*) echo "Access is denied" >&2; exit 1 ;;
+  *) echo "pod_rw denied" >&2; exit 1 ;;
+esac
+`);
+  const codexWin10Ro = new CodexAdapter({ platform: 'win32', releaseStr: '10.0.19045', binaryOverride: fakeCodexRoOnly });
+  const roOnlyCaps = codexWin10Ro.getCapabilities();
+  assert.equal(roOnlyCaps.available, true);
+  assert.equal(roOnlyCaps.seatbelt_read_isolation_verified, true);
+  assert.equal(roOnlyCaps.seatbelt_workspace_write_verified, false);
+  assert.deepEqual(roOnlyCaps.supported_write_policies, ['readonly']);
+  assert.throws(() => codexWin10Ro.buildInvocation({ prompt: 'edit', cwd: fakeWork, writePolicy: 'workspace_write' }));
+
+  // Antigravity Win 10 vs Win 11 24H2 + >20k-char & quote-heavy P2-7 NDJSON stdin fallback
   const fakeAgy = makeFakeExecutable(root, 'fake-agy', '#!/bin/sh\necho "agy 1.2.3"\n');
   const agyWin10 = new AntigravityAdapter({ binaryOverride: fakeAgy, platform: 'win32', releaseStr: '10.0.19045' });
   assert.equal(agyWin10.getCapabilities().isolation_mode, 'cli_plan_mode_win10');
@@ -213,6 +265,14 @@ echo "sandbox unsupported on win10" >&2; exit 1
   const parsedNdjson = JSON.parse(longInv.stdinPrompt.trim());
   assert.equal(parsedNdjson.event, 'user');
   assert.equal(parsedNdjson.message.content.includes(longPrompt), true);
+
+  const quoteHeavyPrompt = '"'.repeat(14_000);
+  assert.equal(quoteHeavyPrompt.length < 20_000, true);
+  assert.equal(estimateWinCommandLineLength(['agy.exe', '-p', quoteHeavyPrompt]) > 24_000, true);
+  const quoteInv = agyWin10.buildInvocation({ prompt: quoteHeavyPrompt, cwd: fakeWork });
+  assert.equal(quoteInv.args.includes('--input-format') && quoteInv.args.includes('stream-json'), true);
+  assert.equal(quoteInv.args.includes('-p'), false);
+  assert.equal(JSON.parse(quoteInv.stdinPrompt.trim()).message.content.includes(quoteHeavyPrompt), true);
 
   const agyWin11 = new AntigravityAdapter({ binaryOverride: fakeAgy, platform: 'win32', releaseStr: '10.0.26100' });
   assert.equal(agyWin11.getCapabilities().isolation_mode, 'cli_plan_sandbox');
@@ -299,7 +359,13 @@ test('sidecars/studio/api.mjs & app.js: %3A URI, .gemini case-insensitive block,
   assert.equal(basenameOf('/Users/alice/repo/'), 'repo');
 });
 
-test('bin/run-node.mjs: in-process execution and argv preservation', async (t) => {
+test('bin/run-node.mjs: node:sqlite capability probe, docs >= 22.13, in-process execution, and argv preservation', async (t) => {
+  const runnerSrc = readFileSync(join(REPO_ROOT, 'bin/run-node.mjs'), 'utf8');
+  assert.match(runnerSrc, /await import\(['"]node:sqlite['"]\)/);
+  assert.match(runnerSrc, /import\("node:sqlite"\)/);
+  assert.match(readFileSync(join(REPO_ROOT, 'README.md'), 'utf8'), /Node\.js >= 22\.13\.0/);
+  assert.match(readFileSync(join(REPO_ROOT, 'skills/agent-pod/SKILL.md'), 'utf8'), /Node\.js >= 22\.13\.0/);
+
   const root = makeTempDir(t, 'pod-win-runner-');
   const probeScript = join(root, 'probe.mjs');
   writeFileSync(
@@ -322,4 +388,53 @@ test('bin/run-node.mjs: in-process execution and argv preservation', async (t) =
   assert.equal(res.argv[0], process.execPath);
   assert.equal(res.argv[1], probeScript);
   assert.deepEqual(res.argv.slice(2), ['--flag', 'value with spaces']);
+});
+
+test('Codex review regressions: proc.mjs { ok } contract, memory.mjs macOS @aux slugs, and mcp/server.mjs stdout drain on EOF', async () => {
+  // P1-3: terminateProcessTree returns { ok: boolean }
+  const noopRes = await terminateProcessTree(0);
+  assert.equal(typeof noopRes, 'object');
+  assert.equal(noopRes.ok, true);
+
+  const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' });
+  assert.equal(isPidAlive(sleeper.pid), true);
+  const killRes = await terminateProcessTree(sleeper.pid, 500);
+  assert.equal(killRes.ok, true);
+  assert.equal(isPidAlive(sleeper.pid), false);
+
+  // P2-6: on macOS (!IS_WIN), reserved Windows device names like @aux remain valid slugs
+  if (!IS_WIN) {
+    assert.equal(normalizeBotSlug('@aux'), '@aux');
+    assert.equal(normalizeGroupSlug('@aux'), '@aux');
+  }
+
+  // P2-4: 100 tools/list requests + immediate stdin EOF with delayed reader must drain all 100 untruncated responses
+  const mcp = spawn(process.execPath, [join(REPO_ROOT, 'src/mcp/server.mjs')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  mcp.stdout.pause();
+  const payload = Array.from({ length: 100 }, (_, i) =>
+    JSON.stringify({ jsonrpc: '2.0', id: i + 1, method: 'tools/list', params: {} })
+  ).join('\n') + '\n';
+  mcp.stdin.end(payload);
+
+  await new Promise((r) => setTimeout(r, 120));
+  const { status, stdout, stderr } = await new Promise((res, rej) => {
+    const chunks = [];
+    let err = '';
+    mcp.stdout.on('data', (d) => chunks.push(d));
+    mcp.stderr.on('data', (d) => { err += d.toString('utf8'); });
+    mcp.on('error', rej);
+    mcp.on('close', (code) => res({ status: code, stdout: Buffer.concat(chunks).toString('utf8'), stderr: err }));
+    mcp.stdout.resume();
+  });
+  assert.equal(status, 0, stderr);
+  const lines = stdout.trim().split('\n');
+  assert.equal(lines.length, 100);
+  const ids = lines.map((line) => {
+    const msg = JSON.parse(line);
+    assert.equal(Array.isArray(msg.result?.tools), true);
+    return msg.id;
+  });
+  assert.deepEqual(ids, Array.from({ length: 100 }, (_, i) => i + 1));
 });

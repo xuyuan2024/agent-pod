@@ -13,7 +13,7 @@ Native Personal AI Team, Multi-Agent Logical Threads, and Async Read-Only Adviso
 
 ## Windows 10/11 Setup
 
-- **Prerequisites**: Install **Node.js >= 22.5.0** (on system `PATH`, required for built-in `node:sqlite`) and **Git for Windows**.
+- **Prerequisites**: Install **Node.js >= 22.13.0** (on system `PATH`, required for unflagged built-in `node:sqlite`) and **Git for Windows**.
 - **Install Plugin**: Run `agy plugin install ./agent-pod` (or register the parent folder in `%USERPROFILE%\.gemini\config\plugins.json` with `include_only: ["agent-pod"]`, or copy into `%USERPROFILE%\.gemini\config\plugins\agent-pod\`). Avoid NTFS junctions (`mklink /J`).
 - **Admin CLI**: Invoke with `node bin/agent-pod.mjs <status|workspaces|bots|groups|checks|schedules|user-md|cancel|wait>` (data root defaults to `%USERPROFILE%\PersonalBots`).
 - **Codex Sandbox Parity**: Windows 11 24H2+ supports native OS container sandboxing (`mxc`); on Windows 10 without admin `elevated` setup, `@codex` degrades transparently to CLI `--sandbox` mode without private-data read-deny.

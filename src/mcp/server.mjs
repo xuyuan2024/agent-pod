@@ -627,20 +627,9 @@ async function handleToolCall(name, args) {
 function startStdioServer() {
   process.stdout.on('error', () => process.exit(0));
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let inFlight = 0;
-  let stdinClosed = false;
-  const maybeExit = () => {
-    if (stdinClosed && inFlight === 0) process.exit(0);
-  };
-  rl.on('close', () => {
-    stdinClosed = true;
-    maybeExit();
-  });
 
   rl.on('line', async (line) => {
-    inFlight += 1;
-    try {
-      if (!line.trim()) return;
+    if (!line.trim()) return;
     let msg;
     try {
       msg = JSON.parse(line);
@@ -757,15 +746,11 @@ function startStdioServer() {
       return;
     }
 
-      sendJsonRpc({
-        jsonrpc: '2.0',
-        id: idCheck.id,
-        error: { code: -32601, message: `Method not found: ${msg.method}` },
-      });
-    } finally {
-      inFlight -= 1;
-      maybeExit();
-    }
+    sendJsonRpc({
+      jsonrpc: '2.0',
+      id: idCheck.id,
+      error: { code: -32601, message: `Method not found: ${msg.method}` },
+    });
   });
 }
 

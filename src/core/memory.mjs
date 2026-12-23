@@ -65,7 +65,7 @@ export function normalizeBotSlug(rawSlug) {
       { code: 'INVALID_BOT_SLUG' }
     );
   }
-  if (isWindowsReservedBasename(normalized.slice(1))) {
+  if (IS_WIN && isWindowsReservedBasename(normalized.slice(1))) {
     throw Object.assign(
       new Error(`INVALID_BOT_SLUG: "${normalized}" uses a reserved Windows device name`),
       { code: 'INVALID_BOT_SLUG' }
@@ -945,7 +945,7 @@ export function normalizeGroupSlug(raw) {
       { code: 'RESERVED_GROUP_SLUG' }
     );
   }
-  if (isWindowsReservedBasename(withAt.slice(1))) {
+  if (IS_WIN && isWindowsReservedBasename(withAt.slice(1))) {
     throw Object.assign(
       new Error(`INVALID_GROUP_SLUG: "${withAt}" uses a reserved Windows device name`),
       { code: 'INVALID_GROUP_SLUG' }

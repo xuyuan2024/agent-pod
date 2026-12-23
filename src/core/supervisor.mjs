@@ -283,20 +283,37 @@ gate.stderr.on('data', (chunk) => {
 });
 
 const exitResult = await new Promise((resolve) => {
+  let done = false;
+  const finish = (res) => {
+    if (done) return;
+    done = true;
+    resolve(res);
+  };
   gate.on('error', (err) => {
-    resolve({ code: -1, signal: null, spawnError: String(err?.message || err) });
+    finish({ code: -1, signal: null, spawnError: String(err?.message || err) });
   });
-  gate.on('close', (code, signal) => {
-    resolve({ code: code ?? -1, signal: signal || null, spawnError: null });
+  gate.on('exit', (code, signal) => {
+    finish({ code: code ?? -1, signal: signal || null, spawnError: null });
   });
 });
 
 clearTimeout(timeoutTimer);
 if (!stdoutClosed) {
-  await stdoutEndPromise;
+  let drainTimer;
+  await Promise.race([
+    stdoutEndPromise,
+    new Promise((resolve) => {
+      drainTimer = setTimeout(resolve, 1500);
+    }),
+  ]);
+  clearTimeout(drainTimer);
+  if (!stdoutClosed) {
+    try { gate.stdout.destroy(); } catch {}
+    try { gate.stderr.destroy(); } catch {}
+  }
 }
 
-if (isPgidAlive(workerPgid)) {
+if (isPgidAlive(workerPgid) || !stdoutClosed) {
   await terminateProcessTree(workerPgid, 500);
 }
 

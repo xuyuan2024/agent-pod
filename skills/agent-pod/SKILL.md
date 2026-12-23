@@ -7,7 +7,7 @@ description: Orchestrate local CLI advisors (@antigravity, @codex, @qoder, @code
 
 When the user asks to open the foreground Bot or Group chat panel, show the clickable [Agent Pod](sidecar://agent-pod/studio/) pill.
 
-Agent Pod runs a single-writer background Hub (`Agent Pod Hub` Sidecar) connected via `agent-pod_hub` MCP tools.
+Agent Pod runs a single-writer background Hub (`Agent Pod Hub` Sidecar; requires Node.js >= 22.13.0 for unflagged built-in `node:sqlite`) connected via `agent-pod_hub` MCP tools.
 
 ## Core Workflow
 
