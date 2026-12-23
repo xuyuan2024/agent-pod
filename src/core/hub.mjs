@@ -488,10 +488,12 @@ export class AgentPodHub {
     conversationDeliveryAdapter,
     adapterOverrides = {},
     taskWakeupAdapter,
+    fenceWorkerProcessesAdapter = fenceWorkerProcesses,
     wakeupPollMs = 2000,
   } = {}) {
     this.paths = resolveDataPaths(dataDir);
     this.lock = new ExclusiveHubLock(this.paths.lockDbPath);
+    this.fenceWorkerProcesses = fenceWorkerProcessesAdapter || fenceWorkerProcesses;
     this.db = null;
     this.server = null;
 
@@ -895,7 +897,7 @@ export class AgentPodHub {
     for (const q of persistedQuarantines) {
       const hasProcessIdentity = Boolean((q.supervisor_pid && q.supervisor_pid > 1) || (q.worker_pgid && q.worker_pgid > 1));
       let qFence = hasProcessIdentity
-        ? await fenceWorkerProcesses({
+        ? await this.fenceWorkerProcesses({
             supervisorPid: q.supervisor_pid || null,
             supervisorLstart: q.supervisor_lstart || null,
             workerPgid: q.worker_pgid || null,
@@ -907,6 +909,7 @@ export class AgentPodHub {
             unverifiedAlive: true,
             reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN (manual admin verification required)',
           };
+      this.#persistUnverifiedCleanupReasonIfNeeded(q, qFence);
       if (!qFence.unverifiedAlive && this.#hasPersistedUnverifiedCleanup(q)) {
         qFence = {
           fenced: false,
@@ -995,7 +998,7 @@ export class AgentPodHub {
             unverifiedAlive: true,
             reason: 'Residual workspace_write run lacks persisted supervisor_pid/worker_pgid and signed receipt; process state is UNKNOWN',
           }
-        : await fenceWorkerProcesses({
+        : await this.fenceWorkerProcesses({
             supervisorPid: supPid,
             supervisorLstart: supLstart,
             workerPgid: pgid,
@@ -1186,6 +1189,21 @@ export class AgentPodHub {
     if (canonTmp) this.quarantinedRunTmpDirs.add(pathCompareKey(canonTmp));
   }
 
+  #persistUnverifiedCleanupReasonIfNeeded(q, fenceRes) {
+    const newReason = String(fenceRes?.reason || '');
+    if (
+      fenceRes?.unverifiedAlive &&
+      newReason.startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]') &&
+      !String(q?.reason || '').startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]')
+    ) {
+      const persisted = newReason.slice(0, 400);
+      this.db
+        .prepare("UPDATE workspace_quarantines SET reason = ? WHERE quarantine_id = ? AND status = 'ACTIVE'")
+        .run(persisted, q.quarantine_id);
+      q.reason = persisted;
+    }
+  }
+
   #hasPersistedUnverifiedCleanup(q) {
     if (!q) return false;
     if (String(q.reason || '').startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]')) {
@@ -1249,7 +1267,7 @@ export class AgentPodHub {
     for (const q of targets) {
       const hasProcessIdentity = Boolean((q.supervisor_pid && q.supervisor_pid > 1) || (q.worker_pgid && q.worker_pgid > 1));
       let fenceRes = hasProcessIdentity
-        ? await fenceWorkerProcesses({
+        ? await this.fenceWorkerProcesses({
             supervisorPid: q.supervisor_pid || null,
             supervisorLstart: q.supervisor_lstart || null,
             workerPgid: q.worker_pgid || null,
@@ -1261,6 +1279,7 @@ export class AgentPodHub {
             unverifiedAlive: true,
             reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN',
           };
+      this.#persistUnverifiedCleanupReasonIfNeeded(q, fenceRes);
       if (!fenceRes.unverifiedAlive && this.#hasPersistedUnverifiedCleanup(q)) {
         fenceRes = {
           fenced: false,
@@ -6176,7 +6195,7 @@ export class AgentPodHub {
 
     // Fence surviving worker PGID BEFORE committing terminal state or releasing mutex locks!
     if (!verified.validReceipt || !verified.integrityOk || pgBefore.state !== 'DEAD' || supervisorCleanupFailed) {
-      fenceRes = await fenceWorkerProcesses({
+      fenceRes = await this.fenceWorkerProcesses({
         supervisorPid: supPid,
         supervisorLstart: supLstart,
         workerPgid: pgid,
@@ -6380,7 +6399,7 @@ export class AgentPodHub {
           const pgid = freshRun.worker_pgid || meta?.worker_pgid || null;
           const workerLstart = meta?.worker_lstart || null;
 
-          const fenceRes = await fenceWorkerProcesses({
+          const fenceRes = await this.fenceWorkerProcesses({
             supervisorPid: supPid,
             supervisorLstart: supLstart,
             workerPgid: pgid,

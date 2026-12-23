@@ -535,3 +535,71 @@ test('P1-3: signed receipt with cleanup_failed=true interrupts workspace_write r
   assert.equal(quarCleared?.release_reason, 'admin_force_clear');
   assert.equal(hub2.activeWorkspaceWriteLocks.size, 0);
 });
+
+test('P1-3 edge: unprefixed quarantine (no receipt) persists newly discovered [UNVERIFIED_DESCENDANT_CLEANUP] across recovery & non-forced clear', async (t) => {
+  const root = makeTempDir(t, 'pod-win-p13-edge-');
+  const dataDir = join(root, 'data');
+  const workDir1 = join(root, 'work1');
+  const workDir2 = join(root, 'work2');
+  mkdirSync(workDir1, { recursive: true });
+  mkdirSync(workDir2, { recursive: true });
+
+  const hub1 = new AgentPodHub({
+    dataDir,
+    enableTestMock: true,
+    fenceWorkerProcessesAdapter: async ({ attemptId }) => ({
+      fenced: false,
+      unverifiedAlive: true,
+      reason: `[UNVERIFIED_DESCENDANT_CLEANUP] taskkill failed for ${attemptId}`,
+    }),
+  });
+  await hub1.start();
+  let hub1Stopped = false;
+  t.after(async () => { if (!hub1Stopped) await hub1.stop(); });
+
+  const now = Date.now();
+  // 1) Recovery path: unprefixed ACTIVE quarantine (no receipt) discovers unverified descendant cleanup
+  hub1.db.prepare(
+    "INSERT INTO workspace_quarantines (quarantine_id, cwd, task_id, run_id, attempt_id, worker_pgid, reason, status, created_at) VALUES ('quar_rec_1', ?, 'tsk_rec_1', 'run_rec_1', 'att_rec_1', 999999, 'Initial orphan fence', 'ACTIVE', ?)"
+  ).run(workDir1, now);
+
+  await hub1.recoverInFlightTasks();
+  const recRow = hub1.db.prepare("SELECT status, reason FROM workspace_quarantines WHERE quarantine_id = 'quar_rec_1'").get();
+  assert.equal(recRow?.status, 'ACTIVE');
+  assert.equal(recRow?.reason.startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]'), true);
+
+  // 2) Non-forced clear path: unprefixed ACTIVE quarantine (no receipt) discovers unverified descendant cleanup
+  hub1.db.prepare(
+    "INSERT INTO workspace_quarantines (quarantine_id, cwd, task_id, run_id, attempt_id, worker_pgid, reason, status, created_at) VALUES ('quar_clr_1', ?, 'tsk_clr_1', 'run_clr_1', 'att_clr_1', 999998, 'Initial clear fence', 'ACTIVE', ?)"
+  ).run(workDir2, now);
+
+  await assert.rejects(
+    () => hub1.clearWorkspaceQuarantine({ quarantine_id: 'quar_clr_1', force: false }),
+    (err) => err?.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
+  );
+  const clrRow = hub1.db.prepare("SELECT status, reason FROM workspace_quarantines WHERE quarantine_id = 'quar_clr_1'").get();
+  assert.equal(clrRow?.status, 'ACTIVE');
+  assert.equal(clrRow?.reason.startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]'), true);
+
+  // 3) Restart with default real fenceWorkerProcesses (sees dead PIDs 999999/999998): BOTH must stay ACTIVE & locked!
+  await hub1.stop();
+  hub1Stopped = true;
+
+  const hub2 = new AgentPodHub({ dataDir, enableTestMock: true });
+  await hub2.start();
+  t.after(() => hub2.stop());
+
+  assert.equal(hub2.db.prepare("SELECT status FROM workspace_quarantines WHERE quarantine_id = 'quar_rec_1'").get()?.status, 'ACTIVE');
+  assert.equal(hub2.db.prepare("SELECT status FROM workspace_quarantines WHERE quarantine_id = 'quar_clr_1'").get()?.status, 'ACTIVE');
+  assert.equal(hub2.activeWorkspaceWriteLocks.get(pathCompareKey(workDir1)), 'run_rec_1');
+  assert.equal(hub2.activeWorkspaceWriteLocks.get(pathCompareKey(workDir2)), 'run_clr_1');
+
+  await assert.rejects(
+    () => hub2.clearWorkspaceQuarantine({ quarantine_id: 'quar_rec_1', force: false }),
+    (err) => err?.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
+  );
+  await assert.rejects(
+    () => hub2.clearWorkspaceQuarantine({ quarantine_id: 'quar_clr_1', force: false }),
+    (err) => err?.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
+  );
+});
