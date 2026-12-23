@@ -27,6 +27,8 @@ import {
 import { AntigravityAdapter, estimateWinCommandLineLength } from '../src/core/adapters/antigravity.mjs';
 import { terminateProcessTree, isPidAlive } from '../src/core/proc.mjs';
 import { normalizeBotSlug, normalizeGroupSlug } from '../src/core/memory.mjs';
+import { signSupervisorReceipt, sha256Hex } from '../src/core/crypto.mjs';
+import { AgentPodHub } from '../src/core/hub.mjs';
 import { createStudioApi } from '../sidecars/studio/api.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -150,14 +152,21 @@ test('adapters/base.mjs: Win32 buildSafeChildEnv, resolveExecutable, and resolve
     (err) => err?.code === 'UNSUPPORTED_CMD_SHIM'
   );
 
-  // P2-5: resolveNodeRuntime prefers standalone node over Electron when isElectron is true
+  // P2-5: resolveNodeRuntime skips earlier node.cmd/node.bat and selects standalone node.exe (or falls back to execPath)
+  const shimOnlyNodeDir = makeTempDir(t, 'pod-win-node-cmd-');
   const standaloneNodeDir = makeTempDir(t, 'pod-win-node-');
   const emptyDir = makeTempDir(t, 'pod-win-empty-');
+  writeFileSync(join(shimOnlyNodeDir, 'node.cmd'), '@echo off\r\n', 'utf8');
+  writeFileSync(join(shimOnlyNodeDir, 'node.bat'), '@echo off\r\n', 'utf8');
   const standaloneNodeExe = join(standaloneNodeDir, 'node.exe');
   writeFileSync(standaloneNodeExe, 'MZ', 'utf8');
   assert.equal(
-    resolveNodeRuntime({ platform: 'win32', isElectron: true, pathDirs: [standaloneNodeDir] }),
+    resolveNodeRuntime({ platform: 'win32', isElectron: true, pathDirs: [shimOnlyNodeDir, standaloneNodeDir] }),
     standaloneNodeExe
+  );
+  assert.equal(
+    resolveNodeRuntime({ platform: 'win32', isElectron: true, pathDirs: [shimOnlyNodeDir] }),
+    process.execPath
   );
   assert.equal(
     resolveNodeRuntime({ platform: 'win32', isElectron: true, pathDirs: [emptyDir] }),
@@ -166,7 +175,7 @@ test('adapters/base.mjs: Win32 buildSafeChildEnv, resolveExecutable, and resolve
   const electronUnwrapped = resolveSpawnCommand(npmShim, ['--version'], {
     platform: 'win32',
     isElectron: true,
-    pathDirs: [standaloneNodeDir],
+    pathDirs: [shimOnlyNodeDir, standaloneNodeDir],
   });
   assert.equal(electronUnwrapped.cmd, standaloneNodeExe);
 });
@@ -437,4 +446,67 @@ test('Codex review regressions: proc.mjs { ok } contract, memory.mjs macOS @aux 
     return msg.id;
   });
   assert.deepEqual(ids, Array.from({ length: 100 }, (_, i) => i + 1));
+});
+
+test('P1-3: signed receipt with cleanup_failed=true interrupts workspace_write run, invalidates session, and activates quarantine', async (t) => {
+  const root = makeTempDir(t, 'pod-win-p13-');
+  const dataDir = join(root, 'data');
+  const workDir = join(root, 'work');
+  mkdirSync(workDir, { recursive: true });
+
+  const hub = new AgentPodHub({ dataDir, enableTestMock: true });
+  await hub.start();
+  t.after(() => hub.stop());
+
+  const runDir = join(hub.paths.runsDir, 'run_p13_cleanup');
+  mkdirSync(runDir, { recursive: true });
+  const eventsPath = join(runDir, 'events.jsonl');
+  const receiptPath = join(runDir, 'receipt.json');
+  const eventsBuf = Buffer.from(JSON.stringify({ type: 'turn.completed' }) + '\n', 'utf8');
+  writeFileSync(eventsPath, eventsBuf);
+
+  const signedReceipt = signSupervisorReceipt(hub.receiptKey, {
+    task_id: 'tsk_p13_cleanup',
+    run_id: 'run_p13_cleanup',
+    attempt_id: 'att_p13_cleanup',
+    provider: 'mock_rw',
+    status: 'SUCCEEDED',
+    exit_code: 0,
+    signal: null,
+    events_sha256: sha256Hex(eventsBuf),
+    events_bytes: eventsBuf.length,
+    events_overflow: false,
+    events_write_error: null,
+    cleanup_failed: true,
+    cleanup_error: 'taskkill failed (exit 1)',
+    finished_at: Date.now(),
+  });
+  writeFileSync(receiptPath, JSON.stringify(signedReceipt), 'utf8');
+
+  const now = Date.now();
+  hub.db.prepare(
+    "INSERT INTO threads (thread_id, title, owner_type, owner_slug, default_cwd, status, created_at, updated_at) VALUES ('thr_p13', 'P13', 'adhoc', '@mock_rw', ?, 'ACTIVE', ?, ?)"
+  ).run(workDir, now, now);
+  hub.db.prepare(
+    "INSERT INTO provider_sessions (binding_id, thread_id, member_key, bot_slug, provider, provider_session_id, status, created_at, updated_at) VALUES ('bnd_p13', 'thr_p13', '@mock_rw', '@mock_rw', 'mock_rw', 'sess_p13_active', 'ACTIVE', ?, ?)"
+  ).run(now, now);
+  hub.db.prepare(
+    "INSERT INTO tasks (task_id, thread_id, mode, origin, request_hash, prompt, cwd, write_policy, status, created_at, updated_at) VALUES ('tsk_p13_cleanup', 'thr_p13', 'single', 'local_admin', 'hp13', 'edit file', ?, 'workspace_write', 'RUNNING', ?, ?)"
+  ).run(workDir, now, now);
+  hub.db.prepare(
+    "INSERT INTO task_runs (run_id, task_id, round_num, bot_slug, provider, attempt_id, status, supervisor_pid, worker_pgid, receipt_path, events_path, updated_at) VALUES ('run_p13_cleanup', 'tsk_p13_cleanup', 1, '@mock_rw', 'mock_rw', 'att_p13_cleanup', 'RUNNING', 999999, 999999, ?, ?, ?)"
+  ).run(receiptPath, eventsPath, now);
+
+  await hub.recoverInFlightTasks();
+
+  const runRow = hub.db.prepare("SELECT status, error_message FROM task_runs WHERE run_id = 'run_p13_cleanup'").get();
+  assert.equal(runRow?.status, 'INTERRUPTED');
+  assert.match(String(runRow?.error_message || ''), /taskkill failed \(exit 1\)/);
+
+  const sessRow = hub.db.prepare("SELECT status FROM provider_sessions WHERE binding_id = 'bnd_p13'").get();
+  assert.equal(sessRow?.status, 'INVALIDATED');
+
+  const quarRow = hub.db.prepare("SELECT status, reason FROM workspace_quarantines WHERE run_id = 'run_p13_cleanup'").get();
+  assert.equal(quarRow?.status, 'ACTIVE');
+  assert.match(String(quarRow?.reason || ''), /taskkill failed \(exit 1\)/);
 });

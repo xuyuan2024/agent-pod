@@ -329,8 +329,11 @@ export function resolveNodeRuntime({
 } = {}) {
   if (nodeExecPath) return nodeExecPath;
   if (isElectron) {
-    const standalone = resolveExecutableFn('node', { platform, env, pathDirs, homedirFn });
-    if (standalone) return standalone;
+    const nodeName = platform === 'win32' ? 'node.exe' : 'node';
+    const standalone = resolveExecutableFn(nodeName, { platform, env, pathDirs, homedirFn });
+    if (standalone && (platform !== 'win32' || /\.exe$/i.test(standalone))) {
+      return standalone;
+    }
   }
   return process.execPath;
 }

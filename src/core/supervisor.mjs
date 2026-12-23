@@ -26,8 +26,31 @@ function writeJsonAtomic(filePath, obj) {
 let cancelled = false;
 let timedOut = false;
 let eventsOverflow = false;
+let cleanupFailed = false;
+let cleanupError = null;
 let workerPgid = null;
 let cancelServer = null;
+const pendingCleanups = [];
+
+function runTrackedTerminate(pgid, graceMs) {
+  if (!pgid || pgid <= 0) return Promise.resolve({ ok: true });
+  const p = terminateProcessTree(pgid, graceMs)
+    .then((res) => {
+      if (res && !res.ok) {
+        cleanupFailed = true;
+        cleanupError = cleanupError || res.error || 'Process tree cleanup failed';
+      }
+      return res;
+    })
+    .catch((err) => {
+      const msg = String(err?.message || err);
+      cleanupFailed = true;
+      cleanupError = cleanupError || msg;
+      return { ok: false, error: msg };
+    });
+  pendingCleanups.push(p);
+  return p;
+}
 
 function closeCancelServer() {
   if (!cancelServer) return;
@@ -40,7 +63,7 @@ const handleAbortSignal = async () => {
   if (cancelled) return;
   cancelled = true;
   if (workerPgid) {
-    await terminateProcessTree(workerPgid, 1200);
+    await runTrackedTerminate(workerPgid, 1200);
   }
 };
 process.on('SIGTERM', handleAbortSignal);
@@ -150,6 +173,8 @@ try {
     timeout_ms: timeoutMs,
     cancelled,
     events_overflow: false,
+    cleanup_failed: false,
+    cleanup_error: null,
     stdout_lines: 0,
     events_bytes: 0,
     events_sha256: eventsHasher.digest('hex'),
@@ -206,7 +231,7 @@ if (cancelled || abortBeforeGate || !workerPgid || !workerLstart) {
 
 const timeoutTimer = setTimeout(async () => {
   timedOut = true;
-  await terminateProcessTree(workerPgid, 1200);
+  await runTrackedTerminate(workerPgid, 1200);
 }, timeoutMs);
 
 const stdoutDecoder = new StringDecoder('utf8');
@@ -219,7 +244,7 @@ function handleEventLine(rawLine) {
   if (Buffer.byteLength(line, 'utf8') > MAX_SINGLE_EVENT_LINE_BYTES) {
     eventsOverflow = true;
     eventsWriteError = `Single event line exceeded ${MAX_SINGLE_EVENT_LINE_BYTES} bytes`;
-    void terminateProcessTree(workerPgid, 400);
+    void runTrackedTerminate(workerPgid, 400);
     return;
   }
   stdoutLineCount += 1;
@@ -228,7 +253,7 @@ function handleEventLine(rawLine) {
   if (eventsBytes + lineBytes > MAX_EVENTS_FILE_BYTES) {
     eventsOverflow = true;
     eventsWriteError = `Events stream exceeded ${MAX_EVENTS_FILE_BYTES} bytes hard cap`;
-    void terminateProcessTree(workerPgid, 400);
+    void runTrackedTerminate(workerPgid, 400);
     return;
   }
   try {
@@ -258,7 +283,7 @@ const stdoutEndPromise = new Promise((resolve) => {
       eventsOverflow = true;
       eventsWriteError = `Single event line exceeded ${MAX_SINGLE_EVENT_LINE_BYTES} bytes`;
       stdoutLineBuf = '';
-      void terminateProcessTree(workerPgid, 400);
+      void runTrackedTerminate(workerPgid, 400);
     }
   });
   gate.stdout.once('end', () => {
@@ -314,7 +339,15 @@ if (!stdoutClosed) {
 }
 
 if (isPgidAlive(workerPgid) || !stdoutClosed) {
-  await terminateProcessTree(workerPgid, 500);
+  await runTrackedTerminate(workerPgid, 500);
+  if (IS_WIN && !stdoutClosed) {
+    cleanupFailed = true;
+    cleanupError = cleanupError || 'Inherited stdout pipe remained open after worker exit (surviving descendant suspected)';
+  }
+}
+
+if (pendingCleanups.length > 0) {
+  await Promise.allSettled(pendingCleanups);
 }
 
 const unsignedReceipt = {
@@ -332,6 +365,8 @@ const unsignedReceipt = {
   timeout_ms: timeoutMs,
   cancelled,
   events_overflow: eventsOverflow,
+  cleanup_failed: cleanupFailed,
+  cleanup_error: cleanupError,
   stdout_lines: stdoutLineCount,
   events_bytes: eventsBytes,
   events_sha256: eventsHasher.digest('hex'),

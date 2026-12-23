@@ -973,7 +973,8 @@ export class AgentPodHub {
       // A residual workspace_write run that lacks both supervisor_pid and worker_pgid AND has no verified clean receipt
       // cannot be proven never-started or dead (except pure QUEUED with no temp dir/meta) -> fail closed into ACTIVE quarantine!
       const hasProcessIdentity = Boolean((supPid && supPid > 1) || (pgid && pgid > 1));
-      const cleanSignedExit = Boolean(verified.validReceipt && verified.integrityOk);
+      const supervisorCleanupFailed = Boolean(verified.validReceipt?.cleanup_failed);
+      const cleanSignedExit = Boolean(verified.validReceipt && verified.integrityOk && !supervisorCleanupFailed);
       const residualRwUnknownIdentity = Boolean(
         parentTaskRow?.write_policy === 'workspace_write' &&
         !hasProcessIdentity &&
@@ -981,7 +982,7 @@ export class AgentPodHub {
         (run.status !== 'QUEUED' || Boolean(meta) || Boolean(runTmpDir))
       );
 
-      const fenceRes = residualRwUnknownIdentity
+      let fenceRes = residualRwUnknownIdentity
         ? {
             fenced: false,
             unverifiedAlive: true,
@@ -994,6 +995,13 @@ export class AgentPodHub {
             workerLstart,
             attemptId: run.attempt_id,
           });
+      if (supervisorCleanupFailed && !fenceRes.unverifiedAlive) {
+        fenceRes = {
+          fenced: false,
+          unverifiedAlive: true,
+          reason: verified.validReceipt.cleanup_error || 'Supervisor reported unverified descendant process tree cleanup',
+        };
+      }
 
       if (fenceRes.unverifiedAlive) {
         quarantinedRunIds.add(run.run_id);
@@ -6122,12 +6130,13 @@ export class AgentPodHub {
     });
 
     const pgBefore = verifyWorkerPgidIdentity(pgid, attemptId, workerLstart);
+    const supervisorCleanupFailed = Boolean(verified.validReceipt?.cleanup_failed);
     let fenceRes = { fenced: true, unverifiedAlive: false, reason: null };
     let forcedInterruptReason = null;
     let sessionInvalidatedInDb = false;
 
     // Fence surviving worker PGID BEFORE committing terminal state or releasing mutex locks!
-    if (!verified.validReceipt || !verified.integrityOk || pgBefore.state !== 'DEAD') {
+    if (!verified.validReceipt || !verified.integrityOk || pgBefore.state !== 'DEAD' || supervisorCleanupFailed) {
       fenceRes = await fenceWorkerProcesses({
         supervisorPid: supPid,
         supervisorLstart: supLstart,
@@ -6135,6 +6144,13 @@ export class AgentPodHub {
         workerLstart,
         attemptId,
       });
+      if (supervisorCleanupFailed && !fenceRes.unverifiedAlive) {
+        fenceRes = {
+          fenced: false,
+          unverifiedAlive: true,
+          reason: verified.validReceipt.cleanup_error || 'Supervisor reported unverified descendant process tree cleanup',
+        };
+      }
 
       if (fenceRes.unverifiedAlive) {
         const currentMemberKey = this.#memberKeyForRun(current);
