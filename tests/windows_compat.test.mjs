@@ -602,4 +602,43 @@ test('P1-3 edge: unprefixed quarantine (no receipt) persists newly discovered [U
     () => hub2.clearWorkspaceQuarantine({ quarantine_id: 'quar_clr_1', force: false }),
     (err) => err?.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
   );
+
+  // 4) Concurrent clearWorkspaceQuarantine race: 1st fence fails with [UNVERIFIED_DESCENDANT_CLEANUP] after delay,
+  //    2nd sees dead PIDs -> per-quarantine lock serializes them so BOTH reject and row stays ACTIVE.
+  await hub2.stop();
+  let fenceCalls = 0;
+  const hub3 = new AgentPodHub({
+    dataDir: join(root, 'data_race'),
+    enableTestMock: true,
+    fenceWorkerProcessesAdapter: async () => {
+      const callNum = ++fenceCalls;
+      if (callNum === 1) {
+        await new Promise((r) => setTimeout(r, 60));
+        return {
+          fenced: false,
+          unverifiedAlive: true,
+          reason: '[UNVERIFIED_DESCENDANT_CLEANUP] concurrent taskkill timeout',
+        };
+      }
+      return { fenced: true, unverifiedAlive: false, reason: null };
+    },
+  });
+  await hub3.start();
+  t.after(() => hub3.stop());
+
+  hub3.db.prepare(
+    "INSERT INTO workspace_quarantines (quarantine_id, cwd, task_id, run_id, attempt_id, worker_pgid, reason, status, created_at) VALUES ('quar_race_1', ?, 'tsk_race_1', 'run_race_1', 'att_race_1', 999997, 'Initial race fence', 'ACTIVE', ?)"
+  ).run(workDir1, Date.now());
+
+  const [r1, r2] = await Promise.allSettled([
+    hub3.clearWorkspaceQuarantine({ quarantine_id: 'quar_race_1', force: false }),
+    hub3.clearWorkspaceQuarantine({ quarantine_id: 'quar_race_1', force: false }),
+  ]);
+  assert.equal(r1.status, 'rejected');
+  assert.equal(r1.reason?.code, 'WORKSPACE_QUARANTINE_STILL_ACTIVE');
+  assert.equal(r2.status, 'rejected');
+  assert.equal(r2.reason?.code, 'WORKSPACE_QUARANTINE_STILL_ACTIVE');
+  const raceRow = hub3.db.prepare("SELECT status, reason FROM workspace_quarantines WHERE quarantine_id = 'quar_race_1'").get();
+  assert.equal(raceRow?.status, 'ACTIVE');
+  assert.equal(raceRow?.reason.startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]'), true);
 });

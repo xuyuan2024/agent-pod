@@ -580,6 +580,7 @@ export class AgentPodHub {
     this.quarantinedRunTmpDirs = new Set(); // canonical runTmpDir paths pinned by active workspace quarantines
     this.pendingRunReservations = new Map(); // run_id -> { attemptId, lockKey, turnKey, workspaceWriteLockKey } before spawn
     this.runFinalizerChains = new Map(); // run_id -> Promise serialization chain preventing launch/cancel/close races (P1-R01)
+    this.quarantineLocks = new Map(); // quarantine_id -> Promise serialization chain preventing concurrent clear races
     this.gitCaptureOptions = gitCaptureOptions || {};
     const osTmpCandidate = canonicalPath(tmpdir());
     let safeTmpParent = osTmpCandidate;
@@ -1265,52 +1266,75 @@ export class AgentPodHub {
 
     const released = [];
     for (const q of targets) {
-      const hasProcessIdentity = Boolean((q.supervisor_pid && q.supervisor_pid > 1) || (q.worker_pgid && q.worker_pgid > 1));
-      let fenceRes = hasProcessIdentity
-        ? await this.fenceWorkerProcesses({
-            supervisorPid: q.supervisor_pid || null,
-            supervisorLstart: q.supervisor_lstart || null,
-            workerPgid: q.worker_pgid || null,
-            workerLstart: q.worker_lstart || null,
-            attemptId: q.attempt_id,
-          })
-        : {
+      await this.#withQuarantineLock(q.quarantine_id, async () => {
+        const freshQ = this.db.prepare('SELECT * FROM workspace_quarantines WHERE quarantine_id = ?').get(q.quarantine_id);
+        if (!freshQ || freshQ.status !== 'ACTIVE') return;
+
+        const hasProcessIdentity = Boolean((freshQ.supervisor_pid && freshQ.supervisor_pid > 1) || (freshQ.worker_pgid && freshQ.worker_pgid > 1));
+        let fenceRes = hasProcessIdentity
+          ? await this.fenceWorkerProcesses({
+              supervisorPid: freshQ.supervisor_pid || null,
+              supervisorLstart: freshQ.supervisor_lstart || null,
+              workerPgid: freshQ.worker_pgid || null,
+              workerLstart: freshQ.worker_lstart || null,
+              attemptId: freshQ.attempt_id,
+            })
+          : {
+              fenced: false,
+              unverifiedAlive: true,
+              reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN',
+            };
+        this.#persistUnverifiedCleanupReasonIfNeeded(freshQ, fenceRes);
+        if (!fenceRes.unverifiedAlive && this.#hasPersistedUnverifiedCleanup(freshQ)) {
+          fenceRes = {
             fenced: false,
             unverifiedAlive: true,
-            reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN',
+            reason: freshQ.reason || '[UNVERIFIED_DESCENDANT_CLEANUP] Unverified descendant process tree cleanup (manual admin force-clear required)',
           };
-      this.#persistUnverifiedCleanupReasonIfNeeded(q, fenceRes);
-      if (!fenceRes.unverifiedAlive && this.#hasPersistedUnverifiedCleanup(q)) {
-        fenceRes = {
-          fenced: false,
-          unverifiedAlive: true,
-          reason: q.reason || '[UNVERIFIED_DESCENDANT_CLEANUP] Unverified descendant process tree cleanup (manual admin force-clear required)',
-        };
-      }
-      if (fenceRes.unverifiedAlive && !force) {
-        throw Object.assign(
-          new Error(`WORKSPACE_QUARANTINE_STILL_ACTIVE: worker for ${q.run_id} could not be verified dead (${fenceRes.reason}); pass force=true only after manual OS process verification`),
-          { code: 'WORKSPACE_QUARANTINE_STILL_ACTIVE' }
-        );
-      }
-      const now = Date.now();
-      const releaseReason = fenceRes.unverifiedAlive ? 'admin_force_clear' : 'admin_verified_dead_clear';
-      this.db
-        .prepare("UPDATE workspace_quarantines SET status = 'RELEASED', released_at = ?, release_reason = ? WHERE quarantine_id = ?")
-        .run(now, releaseReason, q.quarantine_id);
-      const lockKeyCwd = pathCompareKey(canonicalPath(q.cwd) || q.cwd);
-      if (this.activeWorkspaceWriteLocks.get(lockKeyCwd) === q.run_id) {
-        this.activeWorkspaceWriteLocks.delete(lockKeyCwd);
-      }
-      if (q.run_tmp_dir) {
-        this.quarantinedRunTmpDirs.delete(pathCompareKey(canonicalPath(q.run_tmp_dir) || q.run_tmp_dir));
-        if (!fenceRes.unverifiedAlive) {
-          try { rmSyncSafe(q.run_tmp_dir); } catch {}
         }
-      }
-      released.push({ quarantine_id: q.quarantine_id, run_id: q.run_id, release_reason: releaseReason });
+        if (fenceRes.unverifiedAlive && !force) {
+          throw Object.assign(
+            new Error(`WORKSPACE_QUARANTINE_STILL_ACTIVE: worker for ${freshQ.run_id} could not be verified dead (${fenceRes.reason}); pass force=true only after manual OS process verification`),
+            { code: 'WORKSPACE_QUARANTINE_STILL_ACTIVE' }
+          );
+        }
+        const now = Date.now();
+        const releaseReason = fenceRes.unverifiedAlive ? 'admin_force_clear' : 'admin_verified_dead_clear';
+        const upd = this.db
+          .prepare("UPDATE workspace_quarantines SET status = 'RELEASED', released_at = ?, release_reason = ? WHERE quarantine_id = ? AND status = 'ACTIVE'")
+          .run(now, releaseReason, freshQ.quarantine_id);
+        if (upd.changes !== 1) return;
+        const lockKeyCwd = pathCompareKey(canonicalPath(freshQ.cwd) || freshQ.cwd);
+        if (this.activeWorkspaceWriteLocks.get(lockKeyCwd) === freshQ.run_id) {
+          this.activeWorkspaceWriteLocks.delete(lockKeyCwd);
+        }
+        if (freshQ.run_tmp_dir) {
+          this.quarantinedRunTmpDirs.delete(pathCompareKey(canonicalPath(freshQ.run_tmp_dir) || freshQ.run_tmp_dir));
+          if (!fenceRes.unverifiedAlive) {
+            try { rmSyncSafe(freshQ.run_tmp_dir); } catch {}
+          }
+        }
+        released.push({ quarantine_id: freshQ.quarantine_id, run_id: freshQ.run_id, release_reason: releaseReason });
+      });
     }
     return { released };
+  }
+
+  async #withQuarantineLock(quarantineId, fn) {
+    const prev = this.quarantineLocks.get(quarantineId) || Promise.resolve();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const tail = prev.then(() => gate);
+    this.quarantineLocks.set(quarantineId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.quarantineLocks.get(quarantineId) === tail) {
+        this.quarantineLocks.delete(quarantineId);
+      }
+    }
   }
 
   async #withRunFinalizerLock(runId, fn) {
