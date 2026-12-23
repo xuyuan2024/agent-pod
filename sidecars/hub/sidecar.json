@@ -1,6 +1,6 @@
 {
-  "command": "/bin/sh",
-  "args": ["../../bin/run-node.sh", "main.mjs"],
+  "command": "node",
+  "args": ["--no-warnings", "../../bin/run-node.mjs", "main.mjs"],
   "restart_policy": "always",
   "display_name": "Agent Pod Hub",
   "description": "Single-writer async task orchestrator, Thread/Session store, and external read-only CLI supervisor for Agent Pod.",

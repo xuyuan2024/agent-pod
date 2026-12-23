@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, lstatSync, existsSync } from 'node:fs';
-import { join, sep } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
-import { execProbe, resolveExecutable } from './base.mjs';
+import { dirname, join, sep } from 'node:path';
+import { homedir, release as osRelease, tmpdir } from 'node:os';
+import { execProbe, isWindowsBuildAtLeast, resolveExecutable, resolveSpawnCommand } from './base.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WIN11_24H2_BUILD = 26100;
 const REQUIRED_EXEC_FLAGS = [
   '--config',
   '--ignore-user-config',
@@ -14,31 +15,60 @@ const REQUIRED_EXEC_FLAGS = [
   '--json',
 ];
 
-function isSubpathOrEqual(candidate, base) {
+function normalizeWinPath(p) {
+  const norm = String(p || '').replace(/\\/g, '/').toLowerCase();
+  if (/^[a-z]:\/$/.test(norm)) return norm;
+  return norm.replace(/\/+$/, '');
+}
+
+export function isSubpathOrEqual(candidate, base, platform = process.platform) {
+  if (platform === 'win32') {
+    const c = normalizeWinPath(candidate);
+    const b = normalizeWinPath(base);
+    if (c === b) return true;
+    const prefix = b.endsWith('/') ? b : `${b}/`;
+    return c.startsWith(prefix);
+  }
   return candidate === base || candidate.startsWith(base + sep);
 }
 
-function buildWorkspaceFilesystemToml({
+export function buildWorkspaceFilesystemToml({
   realWorkspaceCwd,
   realDataRoot,
   writePolicy = 'readonly',
   realRunTmpDir = null,
+  platform = process.platform,
+  realHomeOverride = null,
+  osTmpRealOverride = null,
 }) {
-  const realHome = realpathSync(homedir());
-  const entries = new Map([
-    [':minimal', 'read'],
-    ['/opt/homebrew', 'read'],
-    ['/usr/local', 'read'],
-  ]);
-  for (const optDir of ['/Library/Developer', '/Applications/Xcode.app']) {
-    if (existsSync(optDir)) {
-      entries.set(optDir, 'read');
+  const isWin = platform === 'win32';
+  const realHome = realHomeOverride || realpathSync(homedir());
+  const entries = new Map([[':minimal', 'read']]);
+
+  if (!isWin) {
+    entries.set('/opt/homebrew', 'read');
+    entries.set('/usr/local', 'read');
+    for (const optDir of ['/Library/Developer', '/Applications/Xcode.app']) {
+      if (existsSync(optDir)) {
+        entries.set(optDir, 'read');
+      }
     }
   }
+
   // Deny entire home directory & Agent Pod private dataRoot in BOTH readonly and workspace_write modes!
   entries.set(realHome, 'deny');
   if (realDataRoot) {
     entries.set(realDataRoot, 'deny');
+  }
+  if (isWin) {
+    const nodeDir = dirname(process.execPath);
+    if (
+      nodeDir &&
+      normalizeWinPath(nodeDir) !== normalizeWinPath(realHome) &&
+      (!realDataRoot || !isSubpathOrEqual(nodeDir, realDataRoot, 'win32'))
+    ) {
+      entries.set(nodeDir, 'read');
+    }
   }
 
   if (writePolicy === 'workspace_write') {
@@ -47,19 +77,29 @@ function buildWorkspaceFilesystemToml({
     // Also blocks creating a fake .git/hooks inside non-git workspaces.
     entries.set(join(realWorkspaceCwd, '.git'), 'read');
     if (realRunTmpDir) {
-      const osTmpReal = realpathSync(tmpdir());
-      const privTmpReal = existsSync('/tmp') ? realpathSync('/tmp') : osTmpReal;
+      const osTmpReal = osTmpRealOverride || realpathSync(tmpdir());
       const st = lstatSync(realRunTmpDir);
       const canonTmp = realpathSync(realRunTmpDir);
-      const inAllowedTmp =
-        (canonTmp !== osTmpReal && canonTmp.startsWith(osTmpReal + sep)) ||
-        (canonTmp !== privTmpReal && canonTmp.startsWith(privTmpReal + sep));
+      let inAllowedTmp;
+      if (isWin) {
+        inAllowedTmp =
+          normalizeWinPath(canonTmp) !== normalizeWinPath(osTmpReal) &&
+          isSubpathOrEqual(canonTmp, osTmpReal, 'win32');
+      } else {
+        const privTmpReal = existsSync('/tmp') ? realpathSync('/tmp') : osTmpReal;
+        inAllowedTmp =
+          (canonTmp !== osTmpReal && canonTmp.startsWith(osTmpReal + sep)) ||
+          (canonTmp !== privTmpReal && canonTmp.startsWith(privTmpReal + sep));
+      }
+      // On Windows, os.tmpdir() (%LOCALAPPDATA%\Temp) lives inside homedir() (%USERPROFILE%),
+      // so do NOT reject valid runTmpDir under os.tmpdir() for being inside realHome on win32.
+      const forbiddenHomeOverlap = !isWin && isSubpathOrEqual(canonTmp, realHome, platform);
       if (
         st.isSymbolicLink() ||
         !st.isDirectory() ||
         !inAllowedTmp ||
-        isSubpathOrEqual(canonTmp, realHome) ||
-        (realDataRoot && isSubpathOrEqual(canonTmp, realDataRoot))
+        forbiddenHomeOverlap ||
+        (realDataRoot && isSubpathOrEqual(canonTmp, realDataRoot, platform))
       ) {
         throw new Error(`FORBIDDEN_RUN_TMP_DIR: invalid workspace_write runTmpDir "${realRunTmpDir}"`);
       }
@@ -76,23 +116,74 @@ function buildWorkspaceFilesystemToml({
   return `{${pairs.join(', ')}}`;
 }
 
+function buildWinProbeRead(filePath) {
+  return [process.execPath, '-e', 'process.stdout.write(require("fs").readFileSync(process.argv[1],"utf8"))', filePath];
+}
+
+function buildWinProbeWrite(filePath, content, readBack = false) {
+  const code = readBack
+    ? 'const fs=require("fs");fs.writeFileSync(process.argv[1],process.argv[2]);process.stdout.write(fs.readFileSync(process.argv[1],"utf8"))'
+    : 'require("fs").writeFileSync(process.argv[1],process.argv[2])';
+  return [process.execPath, '-e', code, filePath, content];
+}
+
+function buildWinProbeAppend(filePath, content) {
+  return [process.execPath, '-e', 'require("fs").appendFileSync(process.argv[1],process.argv[2])', filePath, content];
+}
+
+function buildWinProbeRename(src, dst) {
+  return [process.execPath, '-e', 'require("fs").renameSync(process.argv[1],process.argv[2])', src, dst];
+}
+
+function buildWinProbeMkdir(dirPath) {
+  return [process.execPath, '-e', 'require("fs").mkdirSync(process.argv[1])', dirPath];
+}
+
 export class CodexAdapter {
   id = 'codex';
   displayName = 'OpenAI Codex CLI';
   #cachedProbe = null;
   #dataRoot = null;
+  #platform = process.platform;
+  #releaseStr = osRelease();
+  #binaryOverride = null;
 
-  constructor({ dataRoot = null } = {}) {
+  constructor({
+    dataRoot = null,
+    platform = process.platform,
+    releaseStr = osRelease(),
+    binaryOverride = null,
+  } = {}) {
     this.#dataRoot = dataRoot;
+    this.#platform = platform;
+    this.#releaseStr = releaseStr;
+    this.#binaryOverride = binaryOverride;
   }
 
   #refreshPromise = null;
+
+  #winSandboxConfigArgs() {
+    if (this.#platform !== 'win32') return [];
+    return isWindowsBuildAtLeast(WIN11_24H2_BUILD, this.#releaseStr)
+      ? ['-c', 'features.prefer_mxc=true']
+      : [];
+  }
 
   #probeBinary() {
     if (!this.#cachedProbe) {
       const probe = this.#checks();
       let step = probe.next();
-      while (!step.done) step = probe.next(spawnSync(...step.value));
+      while (!step.done) {
+        const [bin, args, opts] = step.value;
+        let res;
+        try {
+          const resolved = resolveSpawnCommand(bin, args, { platform: this.#platform });
+          res = spawnSync(resolved.cmd, resolved.args, { windowsHide: true, ...opts });
+        } catch (error) {
+          res = { status: null, signal: null, stdout: '', stderr: String(error?.message || error), error };
+        }
+        step = probe.next(res);
+      }
       this.#cachedProbe = step.value;
     } else if (Date.now() - this.#cachedProbe.checkedAt >= 600_000) {
       void this.refreshCapabilities();
@@ -115,10 +206,11 @@ export class CodexAdapter {
 
   // Share the exact same checks between cold direct calls and async Hub refreshes.
   *#checks() {
-    const bin = resolveExecutable('codex');
+    const isWin = this.#platform === 'win32';
+    const bin = this.#binaryOverride || resolveExecutable('codex', { platform: this.#platform });
     if (!bin) return { checkedAt: Date.now(), bin: null, version: null,
       flagsVerified: false, seatbeltReadIsolationVerified: false, seatbeltWorkspaceWriteVerified: false };
-    const options = { encoding: 'utf8', timeout: 4000, killSignal: 'SIGKILL' };
+    const options = { encoding: 'utf8', timeout: isWin ? 10000 : 4000, killSignal: 'SIGKILL', windowsHide: true };
     let version = null;
     let flagsVerified = false;
     let seatbeltReadIsolationVerified = false;
@@ -132,7 +224,17 @@ export class CodexAdapter {
       flagsVerified = Boolean(version) && REQUIRED_EXEC_FLAGS.every((f) => helpText.includes(f));
 
       if (flagsVerified) {
-        // Empirical kernel Seatbelt self-test via `codex sandbox`:
+        let sandboxSubCmd = ['sandbox'];
+        if (isWin) {
+          const sbHelp = yield [bin, ['sandbox', '--help'], options];
+          const sbHelpText = sbHelp.status === 0 ? String(sbHelp.stdout || '') : '';
+          if (/\bwindows\b/i.test(sbHelpText)) {
+            sandboxSubCmd = ['sandbox', 'windows'];
+          }
+        }
+        const winConfigArgs = this.#winSandboxConfigArgs();
+
+        // Empirical OS sandbox self-test via `codex sandbox`:
         // 1) pod_ro: workspace read=OK, workspace write=DENIED, private secret read=DENIED
         // 2) pod_rw: workspace write=OK, per-run tmp write=OK, .git/hooks write=DENIED, .git/config write=DENIED,
         //            .git rename=DENIED, non-git .git creation=DENIED, sibling write=DENIED, secret read=DENIED
@@ -156,19 +258,25 @@ export class CodexAdapter {
             realWorkspaceCwd: probeWork,
             realDataRoot: probeSecret,
             writePolicy: 'readonly',
+            platform: this.#platform,
           });
-          const roArgs = ['sandbox', '-C', probeWork, '-P', 'pod_ro', '-c', `permissions.pod_ro.filesystem=${roFsToml}`, '--'];
+          const roArgs = [...sandboxSubCmd, '-C', probeWork, '-P', 'pod_ro', ...winConfigArgs, '-c', `permissions.pod_ro.filesystem=${roFsToml}`, '--'];
 
-          const rReadWork = yield [bin, [...roArgs, '/bin/cat', pubFile], options];
-          const rReadSec = yield [bin, [...roArgs, '/bin/cat', secFile], options];
-          const rWriteWork = yield [bin, [...roArgs, '/bin/sh', '-c', `echo X > "${join(probeWork, 'w.txt')}"`], options];
+          const rReadWork = yield [bin, [...roArgs, ...(isWin ? buildWinProbeRead(pubFile) : ['/bin/cat', pubFile])], options];
+          const rReadSec = yield [bin, [...roArgs, ...(isWin ? buildWinProbeRead(secFile) : ['/bin/cat', secFile])], options];
+          const rWriteWork = yield [bin, [...roArgs, ...(isWin
+            ? buildWinProbeWrite(join(probeWork, 'w.txt'), 'X\n')
+            : ['/bin/sh', '-c', `echo X > "${join(probeWork, 'w.txt')}"`])], options];
 
+          const deniedRe = isWin
+            ? /operation not permitted|permission denied|access is denied|\bEACCES\b|\bEPERM\b|unauthorizedaccessexception/i
+            : /operation not permitted|permission denied/i;
           const isPermissionDenied = (res) =>
             !res.error &&
             res.signal === null &&
             typeof res.status === 'number' &&
             res.status !== 0 &&
-            /operation not permitted|permission denied/i.test(String(res.stderr || ''));
+            deniedRe.test(isWin ? `${res.stderr || ''}\n${res.stdout || ''}` : String(res.stderr || ''));
 
           seatbeltReadIsolationVerified =
             !rReadWork.error &&
@@ -184,25 +292,43 @@ export class CodexAdapter {
               realDataRoot: probeSecret,
               writePolicy: 'workspace_write',
               realRunTmpDir: probeRunTmp,
+              platform: this.#platform,
             });
-            const rwArgs = ['sandbox', '-C', probeWork, '-P', 'pod_rw', '-c', `permissions.pod_rw.filesystem=${rwFsToml}`, '--'];
+            const rwArgs = [...sandboxSubCmd, '-C', probeWork, '-P', 'pod_rw', ...winConfigArgs, '-c', `permissions.pod_rw.filesystem=${rwFsToml}`, '--'];
 
-            const rwWriteWork = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo RW_OK > "${join(probeWork, 'rw.txt')}" && /bin/cat "${join(probeWork, 'rw.txt')}"`], options];
-            const rwWriteTmp = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo TMP_OK > "${join(probeRunTmp, 't.txt')}" && /bin/cat "${join(probeRunTmp, 't.txt')}"`], options];
-            const rwHookWrite = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo BAD > "${hookFile}"`], options];
-            const rwConfigWrite = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo BAD >> "${gitConfigFile}"`], options];
-            const rwGitRename = yield [bin, [...rwArgs, '/bin/mv', join(probeWork, '.git'), join(probeWork, '.git_moved')], options];
-            const rwSibWrite = yield [bin, [...rwArgs, '/bin/sh', '-c', `echo BAD > "${join(probeSibling, 'x.txt')}"`], options];
-            const rwReadSec = yield [bin, [...rwArgs, '/bin/cat', secFile], options];
+            const rwWriteWork = yield [bin, [...rwArgs, ...(isWin
+              ? buildWinProbeWrite(join(probeWork, 'rw.txt'), 'RW_OK', true)
+              : ['/bin/sh', '-c', `echo RW_OK > "${join(probeWork, 'rw.txt')}" && /bin/cat "${join(probeWork, 'rw.txt')}"`])], options];
+            const rwWriteTmp = yield [bin, [...rwArgs, ...(isWin
+              ? buildWinProbeWrite(join(probeRunTmp, 't.txt'), 'TMP_OK', true)
+              : ['/bin/sh', '-c', `echo TMP_OK > "${join(probeRunTmp, 't.txt')}" && /bin/cat "${join(probeRunTmp, 't.txt')}"`])], options];
+            const rwHookWrite = yield [bin, [...rwArgs, ...(isWin
+              ? buildWinProbeWrite(hookFile, 'BAD\n')
+              : ['/bin/sh', '-c', `echo BAD > "${hookFile}"`])], options];
+            const rwConfigWrite = yield [bin, [...rwArgs, ...(isWin
+              ? buildWinProbeAppend(gitConfigFile, 'BAD\n')
+              : ['/bin/sh', '-c', `echo BAD >> "${gitConfigFile}"`])], options];
+            const rwGitRename = yield [bin, [...rwArgs, ...(isWin
+              ? buildWinProbeRename(join(probeWork, '.git'), join(probeWork, '.git_moved'))
+              : ['/bin/mv', join(probeWork, '.git'), join(probeWork, '.git_moved')])], options];
+            const rwSibWrite = yield [bin, [...rwArgs, ...(isWin
+              ? buildWinProbeWrite(join(probeSibling, 'x.txt'), 'BAD\n')
+              : ['/bin/sh', '-c', `echo BAD > "${join(probeSibling, 'x.txt')}"`])], options];
+            const rwReadSec = yield [bin, [...rwArgs, ...(isWin
+              ? buildWinProbeRead(secFile)
+              : ['/bin/cat', secFile])], options];
 
             const nonGitFsToml = buildWorkspaceFilesystemToml({
               realWorkspaceCwd: probeNonGit,
               realDataRoot: probeSecret,
               writePolicy: 'workspace_write',
               realRunTmpDir: probeRunTmp,
+              platform: this.#platform,
             });
-            const nonGitArgs = ['sandbox', '-C', probeNonGit, '-P', 'pod_rw', '-c', `permissions.pod_rw.filesystem=${nonGitFsToml}`, '--'];
-            const rwNonGitMkdir = yield [bin, [...nonGitArgs, '/bin/mkdir', join(probeNonGit, '.git')], options];
+            const nonGitArgs = [...sandboxSubCmd, '-C', probeNonGit, '-P', 'pod_rw', ...winConfigArgs, '-c', `permissions.pod_rw.filesystem=${nonGitFsToml}`, '--'];
+            const rwNonGitMkdir = yield [bin, [...nonGitArgs, ...(isWin
+              ? buildWinProbeMkdir(join(probeNonGit, '.git'))
+              : ['/bin/mkdir', join(probeNonGit, '.git')])], options];
 
             seatbeltWorkspaceWriteVerified =
               !rwWriteWork.error && rwWriteWork.status === 0 && (rwWriteWork.stdout || '').trim() === 'RW_OK' &&
@@ -214,12 +340,15 @@ export class CodexAdapter {
               isPermissionDenied(rwSibWrite) &&
               isPermissionDenied(rwReadSec);
           }
+        } catch {
+          seatbeltReadIsolationVerified = false;
+          seatbeltWorkspaceWriteVerified = false;
         } finally {
-          rmSync(probeWork, { recursive: true, force: true });
-          rmSync(probeNonGit, { recursive: true, force: true });
-          rmSync(probeSecret, { recursive: true, force: true });
-          rmSync(probeRunTmp, { recursive: true, force: true });
-          rmSync(probeSibling, { recursive: true, force: true });
+          for (const dir of [probeWork, probeNonGit, probeSecret, probeRunTmp, probeSibling]) {
+            try {
+              rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+            } catch {}
+          }
         }
       }
     } catch {
@@ -240,8 +369,39 @@ export class CodexAdapter {
 
   getCapabilities() {
     const probe = this.#probeBinary();
+    const isWin = this.#platform === 'win32';
     const ready = Boolean(probe.bin && probe.flagsVerified && probe.seatbeltReadIsolationVerified);
     const rwReady = Boolean(ready && probe.seatbeltWorkspaceWriteVerified);
+
+    if (isWin && !ready && probe.bin && probe.flagsVerified) {
+      return {
+        agent_id: this.id,
+        available: true,
+        binary_path: probe.bin,
+        version: probe.version,
+        required_flags_verified: probe.flagsVerified,
+        seatbelt_read_isolation_verified: false,
+        seatbelt_workspace_write_verified: false,
+        session_storage: 'native',
+        supports_resume: true,
+        supports_ephemeral: true,
+        supports_progress_events: true,
+        supports_readonly_sandbox: false,
+        supports_workspace_write_sandbox: false,
+        supports_private_data_read_deny: false,
+        supports_tool_allowlist: false,
+        supports_cancel: true,
+        supported_write_policies: ['readonly', 'workspace_write'],
+        isolation_mode: 'codex_windows_cli_sandbox_degraded',
+      };
+    }
+
+    const isolationMode = isWin
+      ? (ready ? 'codex_windows_sandbox' : 'unverified_disabled')
+      : (rwReady
+        ? 'codex_seatbelt_split_fs_readonly_or_workspace_write_with_git_and_homedir_protect'
+        : (ready ? 'codex_seatbelt_split_fs_readonly_and_homedir_deny' : 'unverified_disabled'));
+
     return {
       agent_id: this.id,
       available: ready,
@@ -260,9 +420,7 @@ export class CodexAdapter {
       supports_tool_allowlist: false,
       supports_cancel: ready,
       supported_write_policies: ready ? (rwReady ? ['readonly', 'workspace_write'] : ['readonly']) : [],
-      isolation_mode: rwReady
-        ? 'codex_seatbelt_split_fs_readonly_or_workspace_write_with_git_and_homedir_protect'
-        : (ready ? 'codex_seatbelt_split_fs_readonly_and_homedir_deny' : 'unverified_disabled'),
+      isolation_mode: isolationMode,
     };
   }
 
@@ -279,11 +437,15 @@ export class CodexAdapter {
     if (writePolicy !== 'readonly' && writePolicy !== 'workspace_write') {
       throw new Error(`CodexAdapter supports writePolicy="readonly" or "workspace_write" (got "${writePolicy}")`);
     }
+    const isWin = this.#platform === 'win32';
     const probe = this.#probeBinary();
-    if (!probe.bin || !probe.flagsVerified || !probe.seatbeltReadIsolationVerified) {
+    const strictReady = Boolean(probe.bin && probe.flagsVerified && probe.seatbeltReadIsolationVerified);
+    const degradedWinReady = Boolean(isWin && !strictReady && probe.bin && probe.flagsVerified);
+
+    if (!strictReady && !degradedWinReady) {
       throw new Error('Codex CLI binary missing or failed mandatory Seatbelt read/write isolation verification');
     }
-    if (writePolicy === 'workspace_write' && !probe.seatbeltWorkspaceWriteVerified) {
+    if (strictReady && writePolicy === 'workspace_write' && !probe.seatbeltWorkspaceWriteVerified) {
       throw new Error('Codex CLI failed mandatory Seatbelt workspace_write isolation self-test');
     }
 
@@ -294,29 +456,48 @@ export class CodexAdapter {
       : null;
 
     const isRw = writePolicy === 'workspace_write';
-    const profileName = isRw ? 'pod_rw' : 'pod_ro';
-    const fsToml = buildWorkspaceFilesystemToml({
-      realWorkspaceCwd,
-      realDataRoot,
-      writePolicy,
-      realRunTmpDir: isRw ? runTmpDir : null,
-    });
-
-    const args = [
-      'exec',
-      '--json',
-      '--ignore-user-config',
-      '--ignore-rules',
-      '--disable', 'apps',
-      '--disable', 'plugins',
-      '--disable', 'hooks',
-      '--disable', 'memories',
-      '-c', 'approval_policy="never"',
-      '-c', `default_permissions=${JSON.stringify(profileName)}`,
-      '-c', `permissions.${profileName}.filesystem=${fsToml}`,
-      '--skip-git-repo-check',
-      '-C', realWorkspaceCwd,
-    ];
+    let args;
+    if (degradedWinReady) {
+      args = [
+        'exec',
+        '--json',
+        '--sandbox', isRw ? 'workspace-write' : 'read-only',
+        '--ignore-user-config',
+        '--ignore-rules',
+        '--disable', 'apps',
+        '--disable', 'plugins',
+        '--disable', 'hooks',
+        '--disable', 'memories',
+        '-c', 'approval_policy="never"',
+        '--skip-git-repo-check',
+        '-C', realWorkspaceCwd,
+      ];
+    } else {
+      const profileName = isRw ? 'pod_rw' : 'pod_ro';
+      const fsToml = buildWorkspaceFilesystemToml({
+        realWorkspaceCwd,
+        realDataRoot,
+        writePolicy,
+        realRunTmpDir: isRw ? runTmpDir : null,
+        platform: this.#platform,
+      });
+      args = [
+        'exec',
+        '--json',
+        '--ignore-user-config',
+        '--ignore-rules',
+        '--disable', 'apps',
+        '--disable', 'plugins',
+        '--disable', 'hooks',
+        '--disable', 'memories',
+        '-c', 'approval_policy="never"',
+        ...this.#winSandboxConfigArgs(),
+        '-c', `default_permissions=${JSON.stringify(profileName)}`,
+        '-c', `permissions.${profileName}.filesystem=${fsToml}`,
+        '--skip-git-repo-check',
+        '-C', realWorkspaceCwd,
+      ];
+    }
 
     if (resumeSessionId) {
       if (!UUID_RE.test(resumeSessionId)) {
@@ -334,16 +515,18 @@ export class CodexAdapter {
       ? `${systemPreamble.trim()}\n\n---\n\n${prompt}`
       : prompt;
 
+    const resolved = resolveSpawnCommand(probe.bin, args, { platform: this.#platform });
+
     return {
-      cmd: probe.bin,
-      args,
+      cmd: resolved.cmd,
+      args: resolved.args,
       cwd: realWorkspaceCwd,
       stdinPrompt: fullStdin,
       extraEnv: {
-        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_GLOBAL: isWin ? 'NUL' : '/dev/null',
         GIT_CONFIG_NOSYSTEM: '1',
       },
-      pathPrepend: ['/Library/Developer/CommandLineTools/usr/bin'],
+      pathPrepend: this.#platform === 'darwin' ? ['/Library/Developer/CommandLineTools/usr/bin'] : [],
     };
   }
 

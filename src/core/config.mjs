@@ -1,7 +1,17 @@
-import { mkdirSync, chmodSync, existsSync, lstatSync, realpathSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { mkdirSync, existsSync, lstatSync, realpathSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join, resolve, sep } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
+import { join, resolve, parse } from 'node:path';
+import { homedir, tmpdir, userInfo } from 'node:os';
+import {
+  IS_WIN,
+  canonicalPath,
+  pathCompareKey,
+  isSubpathOrEqual,
+  chmodSafe,
+  renameSyncWithRetry,
+} from './platform.mjs';
+
+export { isSubpathOrEqual };
 
 function assertDirNotSymlink(dirPath) {
   const st = lstatSync(dirPath);
@@ -18,7 +28,7 @@ export function resolveDataPaths(overrideDataDir) {
   );
   mkdirSync(rawDataRoot, { recursive: true });
   assertDirNotSymlink(rawDataRoot);
-  const dataRoot = realpathSync(rawDataRoot);
+  const dataRoot = canonicalPath(rawDataRoot);
 
   const runtimeDir = join(dataRoot, '.runtime');
   const locksDir = join(runtimeDir, 'locks');
@@ -37,15 +47,26 @@ export function resolveDataPaths(overrideDataDir) {
   for (const privDir of [runtimeDir, locksDir, runsDir, logsDir, tmpDir, fsTxnDir, groupFsTxnDir]) {
     mkdirSync(privDir, { recursive: true, mode: 0o700 });
     assertDirNotSymlink(privDir);
-    try { chmodSync(privDir, 0o700); } catch {}
+    chmodSafe(privDir, 0o700);
   }
 
-  const defaultSocketPath = join(runtimeDir, 'hub.sock');
-  // macOS sockaddr_un.sun_path hard limit is 104 bytes (103 + NUL). Keep ~/.runtime/hub.sock whenever it fits;
-  // for deeply nested paths (e.g. automated tests), derive a short deterministic path inside user-private tmpdir().
-  const safeDefaultSocketPath = Buffer.byteLength(defaultSocketPath, 'utf8') <= 100
-    ? defaultSocketPath
-    : join(tmpdir(), `ap-${createHash('sha256').update(runtimeDir).digest('hex').slice(0, 12)}.s`);
+  let safeDefaultSocketPath;
+  if (IS_WIN) {
+    let username = process.env.USERNAME || '';
+    try { username = userInfo().username || username; } catch {}
+    const pipeHash = createHash('sha256')
+      .update(`${username.toLowerCase()}\0${pathCompareKey(dataRoot)}`)
+      .digest('hex')
+      .slice(0, 16);
+    safeDefaultSocketPath = `\\\\.\\pipe\\agent-pod-${pipeHash}`;
+  } else {
+    const defaultSocketPath = join(runtimeDir, 'hub.sock');
+    // macOS sockaddr_un.sun_path hard limit is 104 bytes (103 + NUL). Keep ~/.runtime/hub.sock whenever it fits;
+    // for deeply nested paths (e.g. automated tests), derive a short deterministic path inside user-private tmpdir().
+    safeDefaultSocketPath = Buffer.byteLength(defaultSocketPath, 'utf8') <= 100
+      ? defaultSocketPath
+      : join(tmpdir(), `ap-${createHash('sha256').update(runtimeDir).digest('hex').slice(0, 12)}.s`);
+  }
 
   return {
     dataRoot,
@@ -72,10 +93,6 @@ export function resolveDataPaths(overrideDataDir) {
   };
 }
 
-export function isSubpathOrEqual(candidateReal, baseReal) {
-  return candidateReal === baseReal || candidateReal.startsWith(baseReal + sep);
-}
-
 /**
  * Validates that a requested task `cwd` exists and does NOT point inside sensitive
  * credential roots, system directories, or Agent Pod's own private dataRoot.
@@ -88,17 +105,23 @@ export function validateSafeWorkspaceCwd(rawCwd, dataPaths) {
   }
   let realCwd;
   try {
-    realCwd = realpathSync(resolve(rawCwd));
+    realpathSync(resolve(rawCwd));
+    realCwd = canonicalPath(resolve(rawCwd));
   } catch {
     throw Object.assign(new Error(`INVALID_WORKSPACE_CWD: directory does not exist: ${rawCwd}`), {
       code: 'FORBIDDEN_WORKSPACE_CWD',
     });
   }
 
-  const homeReal = realpathSync(homedir());
-  const dataReal = realpathSync(dataPaths.dataRoot);
+  const homeReal = canonicalPath(homedir());
+  const dataReal = canonicalPath(dataPaths.dataRoot);
+  const cwdRoot = parse(realCwd).root;
 
-  if (realCwd === '/' || realCwd === homeReal) {
+  if (
+    realCwd === '/' ||
+    (cwdRoot && pathCompareKey(realCwd) === pathCompareKey(cwdRoot)) ||
+    pathCompareKey(realCwd) === pathCompareKey(homeReal)
+  ) {
     throw Object.assign(new Error(`FORBIDDEN_WORKSPACE_CWD: refusing overly broad root directory "${realCwd}"`), {
       code: 'FORBIDDEN_WORKSPACE_CWD',
     });
@@ -122,10 +145,34 @@ export function validateSafeWorkspaceCwd(rawCwd, dataPaths) {
     '/Library',
   ];
 
+  if (IS_WIN) {
+    forbiddenPrefixes.push(
+      process.env.SystemRoot || 'C:\\Windows',
+      process.env.ProgramData || 'C:\\ProgramData',
+      process.env.ProgramFiles || 'C:\\Program Files',
+      process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
+    );
+    if (process.env.APPDATA) {
+      forbiddenPrefixes.push(
+        join(process.env.APPDATA, 'Microsoft', 'Protect'),
+        join(process.env.APPDATA, 'Microsoft', 'Credentials'),
+        join(process.env.APPDATA, 'Microsoft', 'Vault')
+      );
+    }
+    if (process.env.LOCALAPPDATA) {
+      forbiddenPrefixes.push(
+        join(process.env.LOCALAPPDATA, 'Microsoft', 'Credentials'),
+        join(process.env.LOCALAPPDATA, 'Microsoft', 'Vault'),
+        join(process.env.LOCALAPPDATA, 'Microsoft', 'Protect')
+      );
+    }
+  }
+
   for (const prefix of forbiddenPrefixes) {
+    if (!prefix) continue;
     let realPrefix = prefix;
     try {
-      if (existsSync(prefix)) realPrefix = realpathSync(prefix);
+      if (existsSync(prefix)) realPrefix = canonicalPath(prefix);
     } catch {}
     if (isSubpathOrEqual(realCwd, realPrefix)) {
       throw Object.assign(
@@ -166,11 +213,19 @@ export function saveAdminTrustedWorkspaces(dataPaths, rawRoots) {
   for (const entry of rawRoots || []) {
     safe.push(validateSafeWorkspaceCwd(entry, dataPaths));
   }
-  const unique = [...new Set(safe)];
+  const unique = [];
+  const seen = new Set();
+  for (const p of safe) {
+    const key = pathCompareKey(p);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(p);
+    }
+  }
   const tmp = `${dataPaths.trustedWorkspacesPath}.tmp.${process.pid}`;
   writeFileSync(tmp, JSON.stringify(unique, null, 2) + '\n', { mode: 0o600 });
-  renameSync(tmp, dataPaths.trustedWorkspacesPath);
-  try { chmodSync(dataPaths.trustedWorkspacesPath, 0o600); } catch {}
+  renameSyncWithRetry(tmp, dataPaths.trustedWorkspacesPath);
+  chmodSafe(dataPaths.trustedWorkspacesPath, 0o600);
   return unique;
 }
 

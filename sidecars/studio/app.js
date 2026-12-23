@@ -280,7 +280,7 @@ function renderHeader() {
   options(picker, choices, threadId);
   const cwd = workspace || state.default_cwd;
   $('#workspace').title = cwd;
-  $('#workspace span').textContent = cwd.split('/').pop();
+  $('#workspace span').textContent = cwd.replace(/[/\\]+$/, '').split(/[/\\]/).pop() || cwd;
   $('#mode').hidden = !target.group_id;
   $('#mentions').replaceChildren();
   if (target.group_id && !ownedByHost()) {

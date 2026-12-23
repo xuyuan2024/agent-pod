@@ -4,10 +4,8 @@ import {
   fstatSync,
   readSync,
   writeFileSync,
-  fchmodSync,
   fsyncSync,
   closeSync,
-  renameSync,
   unlinkSync,
   lstatSync,
   realpathSync,
@@ -15,6 +13,14 @@ import {
 import { join, resolve, relative, dirname, sep, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
+import {
+  IS_WIN,
+  canonicalPath,
+  isSubpathOrEqual,
+  fchmodSafe,
+  renameSyncWithRetry,
+  isWindowsReservedBasename,
+} from './platform.mjs';
 
 export const BOT_SLUG_RE = /^@[a-z][a-z0-9_-]{1,31}$/;
 export const BUILTIN_RESERVED_SLUGS = new Set([
@@ -59,6 +65,12 @@ export function normalizeBotSlug(rawSlug) {
       { code: 'INVALID_BOT_SLUG' }
     );
   }
+  if (isWindowsReservedBasename(normalized.slice(1))) {
+    throw Object.assign(
+      new Error(`INVALID_BOT_SLUG: "${normalized}" uses a reserved Windows device name`),
+      { code: 'INVALID_BOT_SLUG' }
+    );
+  }
   return normalized;
 }
 
@@ -87,7 +99,8 @@ export function assertPathNoSymlink(filePath) {
  */
 export function assertContainedInDir(candidatePath, baseDir) {
   const rawBase = resolve(baseDir);
-  const realBase = realpathSync(rawBase);
+  realpathSync(rawBase);
+  const realBase = canonicalPath(rawBase);
   const baseSt = lstatSync(realBase);
   if (!baseSt.isDirectory() || baseSt.isSymbolicLink()) {
     throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: invalid baseDir ${baseDir}`), {
@@ -97,9 +110,9 @@ export function assertContainedInDir(candidatePath, baseDir) {
 
   const resolvedCandidate = resolve(candidatePath);
   let rel;
-  if (resolvedCandidate === realBase || resolvedCandidate.startsWith(realBase + sep)) {
+  if (isSubpathOrEqual(resolvedCandidate, realBase)) {
     rel = relative(realBase, resolvedCandidate);
-  } else if (resolvedCandidate === rawBase || resolvedCandidate.startsWith(rawBase + sep)) {
+  } else if (isSubpathOrEqual(resolvedCandidate, rawBase)) {
     rel = relative(rawBase, resolvedCandidate);
   } else {
     throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: ${candidatePath} escapes ${realBase}`), {
@@ -107,7 +120,7 @@ export function assertContainedInDir(candidatePath, baseDir) {
     });
   }
 
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
     throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: ${candidatePath} escapes ${realBase}`), {
       code: 'PATH_TRAVERSAL_DENIED',
     });
@@ -138,7 +151,7 @@ export function assertContainedInDir(candidatePath, baseDir) {
     }
   }
 
-  if (cur !== realBase && !cur.startsWith(realBase + sep)) {
+  if (!isSubpathOrEqual(cur, realBase)) {
     throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: ${candidatePath} escapes ${realBase}`), {
       code: 'PATH_TRAVERSAL_DENIED',
     });
@@ -146,8 +159,8 @@ export function assertContainedInDir(candidatePath, baseDir) {
 
   const leafSt = lstatOrNull(cur);
   if (leafSt) {
-    const realLeaf = realpathSync(cur);
-    if (realLeaf !== realBase && !realLeaf.startsWith(realBase + sep)) {
+    const realLeaf = canonicalPath(cur);
+    if (!isSubpathOrEqual(realLeaf, realBase)) {
       throw Object.assign(new Error(`PATH_TRAVERSAL_DENIED: resolved path ${realLeaf} escapes ${realBase}`), {
         code: 'PATH_TRAVERSAL_DENIED',
       });
@@ -172,13 +185,14 @@ export function resolveBotFiles(dataPaths, slug) {
 }
 
 export function fsyncDirSafe(dirPath) {
+  if (IS_WIN) return;
   let dfd = null;
   try {
     const dirFlags = constants.O_RDONLY | (constants.O_DIRECTORY || 0) | (constants.O_NOFOLLOW || 0);
     dfd = openSync(dirPath, dirFlags);
     fsyncSync(dfd);
   } catch (err) {
-    if (!['EINVAL', 'EBADF', 'ENOTSUP', 'EROFS', 'EACCES'].includes(err?.code)) {
+    if (!['EINVAL', 'EBADF', 'ENOTSUP', 'EROFS', 'EACCES', 'EISDIR', 'EPERM'].includes(err?.code)) {
       throw err;
     }
   } finally {
@@ -210,7 +224,7 @@ export function writeFileAtomicSecure(filePath, content, baseDir) {
     fd = openSync(tmp, flags, 0o600);
     const buf = Buffer.from(String(content), 'utf8');
     writeFileSync(fd, buf);
-    fchmodSync(fd, 0o600);
+    fchmodSafe(fd, 0o600);
     try {
       fsyncSync(fd);
     } catch (syncErr) {
@@ -223,7 +237,7 @@ export function writeFileAtomicSecure(filePath, content, baseDir) {
     fd = null;
 
     assertPathNoSymlink(safePath);
-    renameSync(tmp, safePath);
+    renameSyncWithRetry(tmp, safePath);
     fsyncDirSafe(parentDir);
   } catch (err) {
     if (fd !== null) {
@@ -929,6 +943,12 @@ export function normalizeGroupSlug(raw) {
     throw Object.assign(
       new Error(`RESERVED_GROUP_SLUG: "${withAt}" is reserved and cannot be used as a Group slug`),
       { code: 'RESERVED_GROUP_SLUG' }
+    );
+  }
+  if (isWindowsReservedBasename(withAt.slice(1))) {
+    throw Object.assign(
+      new Error(`INVALID_GROUP_SLUG: "${withAt}" uses a reserved Windows device name`),
+      { code: 'INVALID_GROUP_SLUG' }
     );
   }
   return withAt;

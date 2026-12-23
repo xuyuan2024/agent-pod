@@ -8,6 +8,6 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --no-warnings --test tests/*.test.mjs"
+    "test": "node --no-warnings --test tests"
   }
 }

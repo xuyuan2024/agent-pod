@@ -1,7 +1,8 @@
-import { mkdirSync, renameSync, chmodSync, rmSync, readdirSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
+import { chmodSafe, renameSyncWithRetry, rmSyncSafe } from './platform.mjs';
 import {
   BUILTIN_RESERVED_SLUGS,
   normalizeBotSlug,
@@ -94,7 +95,7 @@ export class BotManager {
   #writeFsTxnJournal(journal) {
     const txDir = assertContainedInDir(join(this.paths.fsTxnDir, journal.tx_id), this.paths.fsTxnDir);
     mkdirSync(txDir, { recursive: false, mode: 0o700 });
-    chmodSync(txDir, 0o700);
+    chmodSafe(txDir, 0o700);
 
     const fileEntries = [];
     for (let i = 0; i < (journal.files || []).length; i++) {
@@ -138,7 +139,7 @@ export class BotManager {
   #removeFsTxnJournal(txDir) {
     if (!txDir) return;
     assertContainedInDir(txDir, this.paths.fsTxnDir);
-    rmSync(txDir, { recursive: true, force: true });
+    rmSyncSafe(txDir);
   }
 
   #recordCommittedFsTxnInTx(txId, botId, kind, now) {
@@ -270,7 +271,7 @@ export class BotManager {
       if (journal.kind === 'bot_create') {
         if (lstatOrNull(newFiles.botDir) === null) {
           mkdirSync(newFiles.botDir, { recursive: true, mode: 0o700 });
-          chmodSync(newFiles.botDir, 0o700);
+          chmodSafe(newFiles.botDir, 0o700);
         }
         if (lstatOrNull(newFiles.checksDir) === null) mkdirSync(newFiles.checksDir, { recursive: true, mode: 0o700 });
         if (lstatOrNull(newFiles.skillsDir) === null) mkdirSync(newFiles.skillsDir, { recursive: true, mode: 0o700 });
@@ -283,7 +284,7 @@ export class BotManager {
           }
           if (oldExists && !newExists) {
             assertPathNoSymlink(oldFiles.botDir);
-            renameSync(oldFiles.botDir, newFiles.botDir);
+            renameSyncWithRetry(oldFiles.botDir, newFiles.botDir);
           }
         }
         if (lstatOrNull(newFiles.botDir) === null) {
@@ -343,7 +344,7 @@ export class BotManager {
     if (journal.kind === 'bot_create') {
       if (lstatOrNull(newFiles.botDir) !== null) {
         assertPathNoSymlink(newFiles.botDir);
-        rmSync(newFiles.botDir, { recursive: true, force: true });
+        rmSyncSafe(newFiles.botDir);
       }
     } else {
       const oldExists = lstatOrNull(oldFiles.botDir) !== null;
@@ -373,7 +374,7 @@ export class BotManager {
 
       if (journal.is_rename && newExists && !oldExists) {
         assertPathNoSymlink(newFiles.botDir);
-        renameSync(newFiles.botDir, oldFiles.botDir);
+        renameSyncWithRetry(newFiles.botDir, oldFiles.botDir);
       }
     }
 
@@ -752,7 +753,7 @@ export class BotManager {
         );
 
       mkdirSync(files.botDir, { recursive: false, mode: 0o700 });
-      chmodSync(files.botDir, 0o700);
+      chmodSafe(files.botDir, 0o700);
       mkdirSync(files.checksDir, { recursive: true, mode: 0o700 });
       mkdirSync(files.skillsDir, { recursive: true, mode: 0o700 });
 
@@ -1078,7 +1079,7 @@ export class BotManager {
 
       if (isRenaming) {
         assertPathNoSymlink(oldFiles.botDir);
-        renameSync(oldFiles.botDir, targetFiles.botDir);
+        renameSyncWithRetry(oldFiles.botDir, targetFiles.botDir);
         this.db.prepare('UPDATE pinned_items SET bot_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
         this.db.prepare('UPDATE threads SET owner_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);
         this.db.prepare('UPDATE task_runs SET bot_slug = ? WHERE bot_id = ?').run(nextSlug, row.bot_id);

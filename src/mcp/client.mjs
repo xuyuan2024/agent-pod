@@ -3,6 +3,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolveDataPaths } from '../core/config.mjs';
+import { isWindowsPipePath } from '../core/platform.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -37,25 +38,28 @@ export class HubRpcClient {
     const tokenPath = this.#resolveTokenPath();
     let lastErr = null;
 
+    const isPipe = isWindowsPipePath(this.paths.socketPath);
+    const makeHubStoppedErr = () => Object.assign(
+      new Error(
+        'HUB_DISABLED_OR_STOPPED: Agent Pod Hub daemon is not running. Enable "Agent Pod Hub" in the Antigravity Sidecars/Automations panel (sidecar://dashboard) or start `bin/agent-pod.mjs hub`.'
+      ),
+      { code: 'HUB_DISABLED_OR_STOPPED' }
+    );
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (!existsSync(this.paths.socketPath) || (!this.tokenOverride && !existsSync(tokenPath))) {
-        lastErr = Object.assign(
-          new Error(
-            'HUB_DISABLED_OR_STOPPED: Agent Pod Hub daemon is not running. Enable "Agent Pod Hub" in the Antigravity Sidecars/Automations panel (sidecar://dashboard) or start `bin/agent-pod.mjs hub`.'
-          ),
-          { code: 'HUB_DISABLED_OR_STOPPED' }
-        );
+      if ((!isPipe && !existsSync(this.paths.socketPath)) || (!this.tokenOverride && !existsSync(tokenPath))) {
+        lastErr = makeHubStoppedErr();
       } else {
         try {
           const authToken = this.tokenOverride ?? readFileSync(tokenPath, 'utf8').trim();
           return await this.#sendOnce({ authToken, method, params, timeoutMs });
         } catch (err) {
-          lastErr = err;
+          lastErr = (isPipe && err?.code === 'ENOENT') ? makeHubStoppedErr() : err;
           const canRetryAfterSend = READ_ONLY_METHODS.has(method) || Boolean(params?.idempotency_key);
-          const retryableConnect = ['ENOENT', 'ECONNREFUSED'].includes(err?.code);
-          const retryablePipe = err?.code === 'EPIPE' && (!err.requestSent || canRetryAfterSend);
+          const retryableConnect = ['ENOENT', 'ECONNREFUSED', 'EBUSY', 'EACCES'].includes(err?.code);
+          const retryablePipe = ['EPIPE', 'ECONNRESET'].includes(err?.code) && (!err.requestSent || canRetryAfterSend);
           if (!retryableConnect && !retryablePipe) {
-            throw err;
+            throw lastErr;
           }
         }
       }

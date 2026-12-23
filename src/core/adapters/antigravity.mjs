@@ -1,21 +1,39 @@
+import { release as osRelease } from 'node:os';
+import { isWindowsBuildAtLeast } from './base.mjs';
 import { ReadonlyCliAdapter, isSafeSessionId } from './stream_json.mjs';
+
+const WIN11_24H2_BUILD = 26100;
+const WIN32_MAX_ARGV_PROMPT_CHARS = 20_000;
 
 export class AntigravityAdapter extends ReadonlyCliAdapter {
   id = 'antigravity';
   displayName = 'Antigravity (Gemini)';
   candidates = ['agy'];
 
+  constructor({ binaryOverride, platform = process.platform, releaseStr = osRelease() } = {}) {
+    super({ binaryOverride });
+    this._platform = platform;
+    this._releaseStr = releaseStr;
+  }
+
+  #supportsSandbox() {
+    if (this._platform !== 'win32') return true;
+    return isWindowsBuildAtLeast(WIN11_24H2_BUILD, this._releaseStr);
+  }
+
   getCapabilities() {
+    const sandboxSupported = this.#supportsSandbox();
     return {
       ...super.getCapabilities(),
       supports_ephemeral: false,
       supports_tool_allowlist: false,
-      isolation_mode: 'cli_plan_sandbox',
+      isolation_mode: sandboxSupported ? 'cli_plan_sandbox' : 'cli_plan_mode_win10',
     };
   }
 
   buildArgs() {
-    const args = ['--output-format', 'stream-json', '--mode', 'plan', '--sandbox'];
+    const args = ['--output-format', 'stream-json', '--mode', 'plan'];
+    if (this.#supportsSandbox()) args.push('--sandbox');
     const model = process.env.AGENT_POD_ANTIGRAVITY_MODEL?.trim();
     if (model) args.push('--model', model);
     return args;
@@ -24,12 +42,19 @@ export class AntigravityAdapter extends ReadonlyCliAdapter {
   resumeArgs(id) { return ['--resume', id]; }
 
   buildInvocation(params) {
-    // Reuse the read-only policy and session checks. agy takes its prompt on argv.
+    // Reuse the read-only policy and session checks. agy takes its prompt on argv,
+    // except on Windows when the prompt exceeds safe CreateProcessW command-line length.
     const invocation = super.buildInvocation({
       ...params, ephemeral: false,
       systemPreamble: ['Do not call agent-pod tools.', params.systemPreamble].filter(Boolean).join('\n\n'),
     });
-    invocation.args.push('-p', invocation.stdinPrompt);
+    const promptText = invocation.stdinPrompt;
+    if (this._platform === 'win32' && promptText.length > WIN32_MAX_ARGV_PROMPT_CHARS) {
+      invocation.args.push('--input-format', 'stream-json');
+      const ndjson = JSON.stringify({ event: 'user', message: { content: promptText } }) + '\n';
+      return { ...invocation, stdinPrompt: ndjson };
+    }
+    invocation.args.push('-p', promptText);
     return { ...invocation, stdinPrompt: '' };
   }
 

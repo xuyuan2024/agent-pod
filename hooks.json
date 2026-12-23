@@ -7,8 +7,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/bin/sh ./bin/run-node.sh ./src/hooks/pre_tool_use.mjs",
-            "timeout": 5
+            "command": "node --no-warnings ./src/hooks/pre_tool_use.mjs",
+            "timeout": 10
           }
         ]
       }

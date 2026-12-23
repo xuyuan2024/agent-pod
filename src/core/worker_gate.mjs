@@ -1,18 +1,14 @@
 import { spawn } from 'node:child_process';
-import { createReadStream } from 'node:fs';
 
 /**
  * PGID-leader startup barrier for external CLI workers (P1-05):
  * 1) Runs as detached PGID leader with `--attempt-id=<attemptId>` in argv so Hub can strictly verify identity.
- * 2) Blocks on control pipe fd 3 BEFORE launching the real provider binary.
- *    If supervisor dies before persisting `meta.json` (worker_pgid + worker_lstart), fd 3 hits EOF and this
- *    gate exits immediately without ever spawning the provider!
- * 3) Once supervisor sends `{ go: true, cmd, args, cwd }\n` on fd 3, spawns the provider in the SAME PGID,
- *    inheriting stdin/stdout/stderr directly, and remains alive as PGID leader until the provider terminates.
+ * 2) Blocks on Node native IPC channel BEFORE launching the real provider binary.
+ *    If supervisor dies before persisting `meta.json` (worker_pgid + worker_lstart), the IPC channel disconnects
+ *    and this gate exits immediately without ever spawning the provider!
+ * 3) Once supervisor sends `{ go: true, cmd, args, cwd }` over IPC, disconnects IPC, strips Node IPC env vars,
+ *    spawns the provider inheriting stdin/stdout/stderr directly, and remains alive until the provider terminates.
  */
-const controlStream = createReadStream(null, { fd: 3, encoding: 'utf8' });
-
-let controlBuf = '';
 let launched = false;
 let child = null;
 
@@ -36,32 +32,35 @@ process.on('SIGINT', () => {
     process.exit(130);
   }
 });
-
-controlStream.on('data', (chunk) => {
-  if (launched) return;
-  controlBuf += chunk;
-  const nl = controlBuf.indexOf('\n');
-  if (nl === -1) return;
-
-  const line = controlBuf.slice(0, nl).trim();
-  launched = true;
-  controlStream.destroy();
-
-  let spec;
-  try {
-    spec = JSON.parse(line);
-  } catch {
-    process.exit(126);
+process.on('SIGBREAK', () => {
+  if (child && !child.killed) {
+    try { child.kill(); } catch {}
+  } else {
+    process.exit(143);
   }
-  if (!spec || !spec.go || typeof spec.cmd !== 'string' || !Array.isArray(spec.args)) {
+});
+
+process.on('message', (spec) => {
+  if (launched) return;
+  launched = true;
+  if (process.connected) {
+    try { process.disconnect(); } catch {}
+  }
+
+  if (!spec || typeof spec !== 'object' || !spec.go || typeof spec.cmd !== 'string' || !Array.isArray(spec.args)) {
     process.exit(0);
   }
+
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_CHANNEL_FD;
+  delete childEnv.NODE_CHANNEL_SERIALIZATION_MODE;
 
   try {
     child = spawn(spec.cmd, spec.args, {
       cwd: spec.cwd || process.cwd(),
-      env: process.env,
+      env: childEnv,
       detached: false,
+      windowsHide: true,
       stdio: ['inherit', 'inherit', 'inherit'],
     });
   } catch (err) {
@@ -83,5 +82,7 @@ controlStream.on('data', (chunk) => {
   });
 });
 
-controlStream.on('end', abortWithoutLaunch);
-controlStream.on('error', abortWithoutLaunch);
+process.on('disconnect', abortWithoutLaunch);
+if (!process.connected) {
+  abortWithoutLaunch();
+}

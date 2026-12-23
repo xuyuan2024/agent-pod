@@ -2,11 +2,14 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { buildSafeChildEnv, resolveExecutable } from './adapters/base.mjs';
 import { isSubpathOrEqual, validateSafeWorkspaceCwd } from './config.mjs';
 import { normalizeBotSlug } from './memory.mjs';
+import { IS_WIN, canonicalPath, pathCompareKey } from './platform.mjs';
+
+const WIN_ALLOWED_CHECK_EXTS = new Set(['.exe', '.ps1', '.mjs', '.js', '.py']);
 
 const execute = promisify(execFile);
 const HOUR = 3600000;
@@ -139,6 +142,22 @@ function inspectScript(path, paths) {
   let stat;
   try { stat = lstatSync(path); }
   catch { fail('UNSAFE_CHECK_SCRIPT', 'Check must exist and be accessible'); }
+  if (IS_WIN) {
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      fail('UNSAFE_CHECK_SCRIPT', 'Check must be a readable regular non-symlink file');
+    }
+    const script_path = canonicalPath(path);
+    validateSafeWorkspaceCwd(dirname(script_path), paths);
+    if (isSubpathOrEqual(script_path, paths.dataRoot)) fail('UNSAFE_CHECK_SCRIPT');
+    const ext = extname(script_path).toLowerCase();
+    if (!WIN_ALLOWED_CHECK_EXTS.has(ext)) {
+      fail('UNSAFE_CHECK_SCRIPT', `Unsupported Windows check script extension "${ext || '(none)'}" (allowed: .exe, .ps1, .mjs, .js, .py)`);
+    }
+    try { accessSync(script_path, constants.R_OK); }
+    catch { fail('UNSAFE_CHECK_SCRIPT', 'Grant read permission to the check script'); }
+    const sha256 = createHash('sha256').update(readFileSync(script_path)).digest('hex');
+    return { script_path, sha256 };
+  }
   if (stat.isSymbolicLink() || !stat.isFile() || (stat.mode & 0o002) || !(stat.mode & 0o444)) {
     fail('UNSAFE_CHECK_SCRIPT', 'Check must be a readable regular file, without symlink or world-write permissions');
   }
@@ -163,8 +182,13 @@ function owner(ctx) {
 
 export async function sendConversationMessage({ conversation_id, message }) {
   const app = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
-  const binary = process.env.AGENTAPI_BIN || resolveExecutable('agentapi') || join(app, 'bin', 'agentapi');
-  await execute(binary, ['send-message', conversation_id, message], { timeout: 10000, maxBuffer: 65536 });
+  const fallbackBin = join(app, 'bin', IS_WIN ? 'agentapi.exe' : 'agentapi');
+  const binary = process.env.AGENTAPI_BIN || resolveExecutable('agentapi') || fallbackBin;
+  await execute(binary, ['send-message', conversation_id, message], {
+    timeout: 10000,
+    maxBuffer: 65536,
+    windowsHide: true,
+  });
 }
 
 function nextTime(s, now) {
@@ -550,7 +574,7 @@ export class ScheduleManager {
       callerRole: s.owner_conversation_id ? 'mcp_server' : 'local_admin',
       conversationId: s.owner_conversation_id, trustedWorkspaceRoots: [s.cwd], origin: 'scheduled_job',
     };
-    if (this.resolveCwd(s.cwd, ctx) !== s.cwd || !lstatSync(s.cwd).isDirectory()) {
+    if (pathCompareKey(this.resolveCwd(s.cwd, ctx)) !== pathCompareKey(s.cwd) || !lstatSync(s.cwd).isDirectory()) {
       fail('FORBIDDEN_WORKSPACE_CWD', 'Scheduled workspace moved or is no longer a directory');
     }
     this.#target(s, ctx);
@@ -560,13 +584,28 @@ export class ScheduleManager {
   async #precheck(s) {
     const check = this.#activeCheck(s.check_id);
     const file = inspectScript(check.script_path, this.hub.paths);
-    if (file.script_path !== check.script_path || file.sha256 !== check.sha256) {
+    if (pathCompareKey(file.script_path) !== pathCompareKey(check.script_path) || file.sha256 !== check.sha256) {
       fail('CHECK_INTEGRITY_ERROR', 'SHA-256 or path mismatch. Inspect the script before reauthorizing.');
     }
+    let execBin = file.script_path;
+    let execArgs = [];
+    if (IS_WIN) {
+      const ext = extname(file.script_path).toLowerCase();
+      if (ext === '.mjs' || ext === '.js') {
+        execBin = process.execPath;
+        execArgs = [file.script_path];
+      } else if (ext === '.ps1') {
+        execBin = 'powershell.exe';
+        execArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file.script_path];
+      } else if (ext === '.py') {
+        execBin = resolveExecutable('python') || resolveExecutable('python3') || 'python.exe';
+        execArgs = [file.script_path];
+      }
+    }
     try {
-      const { stdout } = await execute(file.script_path, [], {
+      const { stdout } = await execute(execBin, execArgs, {
         cwd: s.cwd, env: buildSafeChildEnv({}), shell: false, timeout: check.default_timeout_ms,
-        killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+        killSignal: 'SIGKILL', maxBuffer: 64 * 1024, windowsHide: true,
       });
       return { code: 0, output: stdout.slice(0, 4096) };
     } catch (error) {

@@ -1,6 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { text } from 'node:stream/consumers';
+import { fileURLToPath } from 'node:url';
 import { HubRpcClient } from '../mcp/client.mjs';
 import { computeTicketArgsHash } from '../core/crypto.mjs';
+import { pathCompareKey } from '../core/platform.mjs';
 
 function extractAgentPodTarget(toolCall) {
   const name = toolCall?.name || '';
@@ -159,9 +162,23 @@ function classifyAgentPodAction(toolName, innerArgs) {
   return { invalid: true, reason: `Tool "${toolName}" is not permitted for direct LLM invocation` };
 }
 
+function normalizeHostWorkspaceRoot(raw) {
+  if (typeof raw !== 'string') return '';
+  let value = raw.trim();
+  if (!value) return '';
+  if (value.startsWith('file://')) {
+    try {
+      value = fileURLToPath(value.replace(/^file:\/\/\/([a-zA-Z])%3[aA](?=\/|$)/, 'file:///$1:'));
+    } catch {
+      return '';
+    }
+  }
+  return resolve(value);
+}
+
 let stdinText = '';
 try {
-  stdinText = readFileSync(0, 'utf8');
+  stdinText = await text(process.stdin);
 } catch {}
 
 let payload = {};
@@ -198,15 +215,22 @@ const toolCallId = typeof payload.toolCall?.id === 'string' ? payload.toolCall.i
 
 // Extract trusted host-injected workspace roots from Antigravity PreToolUse payload (workspacePaths + cwd).
 // These cannot be forged by MCP/LLM arguments!
+const seenWorkspaceKeys = new Set();
 const trustedWorkspaceRoots = [];
+const addTrustedWorkspaceRoot = (raw) => {
+  const normalized = normalizeHostWorkspaceRoot(raw);
+  if (!normalized) return;
+  const key = pathCompareKey(normalized);
+  if (seenWorkspaceKeys.has(key)) return;
+  seenWorkspaceKeys.add(key);
+  trustedWorkspaceRoots.push(normalized);
+};
 if (Array.isArray(payload.workspacePaths)) {
   for (const p of payload.workspacePaths) {
-    if (typeof p === 'string' && p.trim()) trustedWorkspaceRoots.push(p.trim());
+    addTrustedWorkspaceRoot(p);
   }
 }
-if (typeof payload.cwd === 'string' && payload.cwd.trim()) {
-  trustedWorkspaceRoots.push(payload.cwd.trim());
-}
+addTrustedWorkspaceRoot(payload.cwd);
 
 if (!conversationId || !toolCallId) {
   process.stdout.write(
@@ -239,7 +263,7 @@ try {
       expected_action: classification.expectedAction,
       target_resource_id: classification.targetResourceId,
       args_sha256: argsSha256,
-      trusted_workspace_roots: [...new Set(trustedWorkspaceRoots)],
+      trusted_workspace_roots: trustedWorkspaceRoots,
     },
     { timeoutMs: 3000 }
   );

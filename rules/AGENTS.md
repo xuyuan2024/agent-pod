@@ -11,5 +11,5 @@ When the user asks in natural language or `@slug` to consult, review with, code 
    - If the user adds supplemental instructions while a task is running, call `pod_task(action="queue_followup", task_id=..., prompt=...)` instead of cancelling unless the user explicitly asks to stop/restart.
 3. **Write-policy boundary**:
    - Default strictly to `write_policy: "readonly"`.
-   - Pass `write_policy: "workspace_write"` **only** for `@codex` (or a Codex-backed Bot with `write_policy_max: "workspace_write"`) when the user explicitly asks Codex to edit workspace files. All other CLI engines (`@antigravity`, `@qoder`, `@codebuddy`, `@omp`, `@opencode`) are strictly read-only advisors.
+   - Pass `write_policy: "workspace_write"` **only** for `@codex` (or a Codex-backed Bot with `write_policy_max: "workspace_write"`) when the user explicitly asks Codex to edit workspace files (OS-sandboxed on macOS & Win 11 24H2+; degraded CLI sandbox on Win 10). All other CLI engines (`@antigravity`, `@qoder`, `@codebuddy`, `@omp`, `@opencode`) are strictly read-only advisors.
 4. Read the `agent-pod` skill (`skills/agent-pod/SKILL.md`) when you need full parameter or workflow details.

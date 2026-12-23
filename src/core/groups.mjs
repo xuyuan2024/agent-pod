@@ -1,10 +1,11 @@
 import {
-  mkdirSync, renameSync, chmodSync, rmSync, readdirSync,
+  mkdirSync, readdirSync,
   openSync, fstatSync, readFileSync, closeSync, constants,
 } from 'node:fs';
 import { join, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from './crypto.mjs';
+import { chmodSafe, renameSyncWithRetry, rmSyncSafe } from './platform.mjs';
 import {
   normalizeGroupSlug,
   resolveGroupFiles,
@@ -100,7 +101,7 @@ export class GroupManager {
       this.paths.groupFsTxnDir
     );
     mkdirSync(stagingDir, { recursive: false, mode: 0o700 });
-    chmodSync(stagingDir, 0o700);
+    chmodSafe(stagingDir, 0o700);
 
     try {
       const fileEntries = [];
@@ -146,11 +147,11 @@ export class GroupManager {
       fsyncDirSafe(stagingDir);
 
       // Atomic publish: journal only becomes visible to startup recovery AFTER all blobs + manifest are synced!
-      renameSync(stagingDir, txDir);
+      renameSyncWithRetry(stagingDir, txDir);
       fsyncDirSafe(this.paths.groupFsTxnDir);
       return txDir;
     } catch (err) {
-      try { rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+      try { rmSyncSafe(stagingDir); } catch {}
       throw err;
     }
   }
@@ -164,9 +165,9 @@ export class GroupManager {
       join(this.paths.groupFsTxnDir, `.retired_${basename(txDir)}_${randomUUID().slice(0, 6)}`),
       this.paths.groupFsTxnDir
     );
-    renameSync(txDir, retiredDir);
+    renameSyncWithRetry(txDir, retiredDir);
     fsyncDirSafe(this.paths.groupFsTxnDir);
-    rmSync(retiredDir, { recursive: true, force: true });
+    rmSyncSafe(retiredDir);
     fsyncDirSafe(this.paths.groupFsTxnDir);
   }
 
@@ -345,7 +346,7 @@ export class GroupManager {
       if (journal.kind === 'group_create') {
         if (lstatOrNull(newFiles.groupDir) === null) {
           mkdirSync(newFiles.groupDir, { recursive: true, mode: 0o700 });
-          chmodSync(newFiles.groupDir, 0o700);
+          chmodSafe(newFiles.groupDir, 0o700);
           fsyncDirSafe(this.paths.groupsDir);
         }
       } else {
@@ -357,7 +358,7 @@ export class GroupManager {
           }
           if (oldExists && !newExists) {
             assertPathNoSymlink(oldFiles.groupDir);
-            renameSync(oldFiles.groupDir, newFiles.groupDir);
+            renameSyncWithRetry(oldFiles.groupDir, newFiles.groupDir);
             fsyncDirSafe(this.paths.groupsDir);
           }
         }
@@ -513,7 +514,7 @@ export class GroupManager {
           }
         }
 
-        rmSync(newFiles.groupDir, { recursive: true, force: true });
+        rmSyncSafe(newFiles.groupDir);
         fsyncDirSafe(this.paths.groupsDir);
       }
     } else {
@@ -544,7 +545,7 @@ export class GroupManager {
 
       if (journal.is_rename && newExists && !oldExists) {
         assertPathNoSymlink(newFiles.groupDir);
-        renameSync(newFiles.groupDir, oldFiles.groupDir);
+        renameSyncWithRetry(newFiles.groupDir, oldFiles.groupDir);
         fsyncDirSafe(this.paths.groupsDir);
       }
     }
@@ -565,7 +566,7 @@ export class GroupManager {
         const scratchPath = assertContainedInDir(join(this.paths.groupFsTxnDir, entryName), this.paths.groupFsTxnDir);
         const st = lstatOrNull(scratchPath);
         if (st && !st.isSymbolicLink() && st.isDirectory()) {
-          rmSync(scratchPath, { recursive: true, force: true });
+          rmSyncSafe(scratchPath);
           fsyncDirSafe(this.paths.groupFsTxnDir);
           recovered.push({ tx_id: entryName, action: entryName.startsWith('.staging_') ? 'CLEANED_UNPUBLISHED_STAGING' : 'CLEANED_RETIRED_JOURNAL' });
         }
@@ -996,7 +997,7 @@ export class GroupManager {
       }
 
       mkdirSync(files.groupDir, { recursive: false, mode: 0o700 });
-      chmodSync(files.groupDir, 0o700);
+      chmodSafe(files.groupDir, 0o700);
       fsyncDirSafe(this.paths.groupsDir);
       writeFileAtomicSecure(files.rulesPath, rulesContent, this.paths.groupsDir);
       writeFileAtomicSecure(files.memoryPath, memoryContent, this.paths.groupsDir);
@@ -1182,7 +1183,7 @@ export class GroupManager {
 
       if (isRenaming) {
         assertPathNoSymlink(oldFiles.groupDir);
-        renameSync(oldFiles.groupDir, targetFiles.groupDir);
+        renameSyncWithRetry(oldFiles.groupDir, targetFiles.groupDir);
         fsyncDirSafe(this.paths.groupsDir);
         this.db.prepare("UPDATE threads SET owner_slug = ? WHERE group_id = ? AND owner_type = 'group'").run(nextSlug, row.group_id);
       }

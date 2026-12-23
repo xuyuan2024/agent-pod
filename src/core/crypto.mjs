@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, chmodSync, renameSync, lstatSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, lstatSync } from 'node:fs';
+import { IS_WIN, chmodSafe, renameSyncWithRetry } from './platform.mjs';
 
 const HEX_RE = /^[0-9a-f]+$/i;
 
@@ -10,8 +11,8 @@ export function loadOrCreateSecret(filePath, bytes = 32) {
     if (!st.isFile() || st.isSymbolicLink()) {
       throw new Error(`SECURITY_ERROR: Secret path is not a regular non-symlink file: ${filePath}`);
     }
-    if ((st.mode & 0o077) !== 0) {
-      chmodSync(filePath, 0o600);
+    if (!IS_WIN && (st.mode & 0o077) !== 0) {
+      chmodSafe(filePath, 0o600);
     }
     const existing = readFileSync(filePath, 'utf8').trim();
     if (existing.length === expectedHexLen && HEX_RE.test(existing)) {
@@ -21,8 +22,8 @@ export function loadOrCreateSecret(filePath, bytes = 32) {
   const secret = randomBytes(bytes).toString('hex');
   const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   writeFileSync(tmp, secret + '\n', { mode: 0o600 });
-  renameSync(tmp, filePath);
-  chmodSync(filePath, 0o600);
+  renameSyncWithRetry(tmp, filePath);
+  chmodSafe(filePath, 0o600);
   return secret;
 }
 

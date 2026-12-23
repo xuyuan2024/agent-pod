@@ -9,9 +9,16 @@ if (subcmd === 'hub') {
   const hub = new AgentPodHub();
   const info = await hub.start();
   console.log(JSON.stringify({ status: 'HUB_LISTENING', ...info }));
-  const stop = async () => { await hub.stop(); process.exit(0); };
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    await hub.stop();
+    process.exit(0);
+  };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
+  process.on('SIGBREAK', stop);
 } else if (subcmd === 'status') {
   const client = new HubRpcClient({ role: 'admin' });
   const res = await client.call('workbench_overview', {});

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { buildSafeChildEnv, execProbe, resolveExecutable } from './base.mjs';
+import { buildSafeChildEnv, execProbe, resolveExecutable, resolveSpawnCommand } from './base.mjs';
 
 export const SAFE_SESSION_ID_RE = /^(?!-)[A-Za-z0-9._:-]{4,128}$/;
 
@@ -26,14 +26,21 @@ export function probeCliBinary(candidates, { binaryOverride, versionArgs = ['--v
   }
   const options = {
     env: buildSafeChildEnv({ includeProxyEnv: true }), encoding: 'utf8', timeout: 3000,
-    killSignal: 'SIGKILL', maxBuffer: 65536,
+    killSignal: 'SIGKILL', maxBuffer: 65536, windowsHide: true,
   };
   const result = probe => {
     const version = probe?.status === 0 ? probe.stdout.trim() || probe.stderr.trim() || null : null;
     return { checkedAt: Date.now(), bin: bin || null, version, available: Boolean(version) };
   };
   if (!bin) return result(null);
-  return asyncProbe ? execProbe(bin, versionArgs, options).then(result) : result(spawnSync(bin, versionArgs, options));
+  if (asyncProbe) return execProbe(bin, versionArgs, options).then(result);
+  let resolved;
+  try {
+    resolved = resolveSpawnCommand(bin, versionArgs);
+  } catch (error) {
+    return result({ status: null, stdout: '', stderr: String(error?.message || error), error });
+  }
+  return result(spawnSync(resolved.cmd, resolved.args, options));
 }
 
 export class ReadonlyCliAdapter {
@@ -86,7 +93,14 @@ export class ReadonlyCliAdapter {
     const args = this.buildArgs(realCwd);
     if (resumeSessionId) args.push(...this.resumeArgs(resumeSessionId));
     else if (ephemeral) args.push(this.ephemeralFlag);
-    return { cmd: caps.binary_path, args, cwd: realCwd, includeProxyEnv: true, stdinPrompt: formatReadonlyAdvisorPrompt(systemPreamble, prompt) };
+    const resolved = resolveSpawnCommand(caps.binary_path, args);
+    return {
+      cmd: resolved.cmd,
+      args: resolved.args,
+      cwd: realCwd,
+      includeProxyEnv: true,
+      stdinPrompt: formatReadonlyAdvisorPrompt(systemPreamble, prompt),
+    };
   }
 
   ephemeralFlag = '--no-session-persistence';

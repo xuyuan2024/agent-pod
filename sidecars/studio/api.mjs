@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isSubpathOrEqual, validateSafeWorkspaceCwd } from '../../src/core/config.mjs';
+import { validateSafeWorkspaceCwd } from '../../src/core/config.mjs';
+import { canonicalPath, isSubpathOrEqual } from '../../src/core/platform.mjs';
 import { HubRpcClient } from '../../src/mcp/client.mjs';
 
 const active = task => ['RUNNING', 'QUEUED', 'SPAWNING', 'RECOVERING'].includes(task.status);
@@ -25,8 +26,8 @@ export function createStudioApi({ dataDir, defaultCwd } = {}) {
     if (typeof path !== 'string' || !isAbsolute(path)) return;
     try {
       const cwd = validateSafeWorkspaceCwd(path, client.paths);
-      const gemini = join(homedir(), '.gemini');
-      if (isSubpathOrEqual(path, gemini) || isSubpathOrEqual(cwd, existsSync(gemini) ? realpathSync(gemini) : gemini)) return;
+      const gemini = canonicalPath(join(homedir(), '.gemini'));
+      if (isSubpathOrEqual(canonicalPath(path), gemini) || isSubpathOrEqual(canonicalPath(cwd), gemini)) return;
       if (statSync(cwd).isDirectory()) return cwd;
     } catch { /* Missing or protected workspace. Try the next candidate. */ }
   }
@@ -36,7 +37,8 @@ export function createStudioApi({ dataDir, defaultCwd } = {}) {
     if (requested) return requested;
     if (hostWorkspaceUri?.startsWith?.('file://')) {
       try {
-        const host = safeDir(fileURLToPath(hostWorkspaceUri));
+        const normalizedUri = hostWorkspaceUri.replace(/^file:\/\/\/([a-zA-Z])%3[aA](?=\/|$)/, 'file:///$1:');
+        const host = safeDir(fileURLToPath(normalizedUri));
         if (host) return host;
       } catch { /* Ignore malformed host URIs. */ }
     }
@@ -46,10 +48,11 @@ export function createStudioApi({ dataDir, defaultCwd } = {}) {
       const cwd = safeDir(root);
       if (cwd) return cwd;
     }
-    const scratch = join(realpathSync(tmpdir()), 'agent-pod-studio-workspace');
+    const scratch = join(canonicalPath(tmpdir()), 'agent-pod-studio-workspace');
     mkdirSync(scratch, { recursive: true, mode: 0o700 });
-    requireParam(safeDir(scratch) === scratch, 'Unsafe Studio scratch directory');
-    return scratch;
+    const resolved = safeDir(scratch);
+    requireParam(Boolean(resolved), 'Unsafe Studio scratch directory');
+    return resolved;
   }
 
   async function state(params) {

@@ -1,8 +1,7 @@
 import readline from 'node:readline';
-import { realpathSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 import { HubRpcClient } from './client.mjs';
-import { truncateUtf8ByBytes } from '../core/hub.mjs';
+import { truncateUtf8ByBytes } from '../core/utf8.mjs';
+import { isDirectEntrypoint } from '../core/platform.mjs';
 import { TASK_CARD_URI, renderTaskCardHtml } from './ui/task_card.mjs';
 import { WORKBENCH_URI, renderWorkbenchHtml } from './ui/workbench.mjs';
 
@@ -626,10 +625,22 @@ async function handleToolCall(name, args) {
 }
 
 function startStdioServer() {
+  process.stdout.on('error', () => process.exit(0));
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let inFlight = 0;
+  let stdinClosed = false;
+  const maybeExit = () => {
+    if (stdinClosed && inFlight === 0) process.exit(0);
+  };
+  rl.on('close', () => {
+    stdinClosed = true;
+    maybeExit();
+  });
 
   rl.on('line', async (line) => {
-    if (!line.trim()) return;
+    inFlight += 1;
+    try {
+      if (!line.trim()) return;
     let msg;
     try {
       msg = JSON.parse(line);
@@ -746,22 +757,18 @@ function startStdioServer() {
       return;
     }
 
-    sendJsonRpc({
-      jsonrpc: '2.0',
-      id: idCheck.id,
-      error: { code: -32601, message: `Method not found: ${msg.method}` },
-    });
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id: idCheck.id,
+        error: { code: -32601, message: `Method not found: ${msg.method}` },
+      });
+    } finally {
+      inFlight -= 1;
+      maybeExit();
+    }
   });
 }
 
-if (process.argv[1]) {
-  let isEntrypoint = false;
-  try {
-    isEntrypoint = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
-  } catch {
-    isEntrypoint = import.meta.url === pathToFileURL(process.argv[1]).href;
-  }
-  if (isEntrypoint) {
-    startStdioServer();
-  }
+if (isDirectEntrypoint(import.meta.url, process.argv[1])) {
+  startStdioServer();
 }

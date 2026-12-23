@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "hub": {
-      "command": "/bin/sh",
-      "args": ["${PLUGIN_ROOT}/bin/run-node.sh", "${PLUGIN_ROOT}/src/mcp/server.mjs"]
+      "command": "node",
+      "args": ["--no-warnings", "${PLUGIN_ROOT}/src/mcp/server.mjs"]
     }
   }
 }

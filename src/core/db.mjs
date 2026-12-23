@@ -1,5 +1,39 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
+import { IS_WIN } from './platform.mjs';
+
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+function isRetryableWinSqliteOpenErr(err) {
+  if (!IS_WIN) return false;
+  const msg = String(err?.message || err);
+  return (
+    err?.errcode === 5 || // SQLITE_BUSY
+    err?.errcode === 10 || // SQLITE_IOERR
+    err?.errcode === 14 || // SQLITE_CANTOPEN
+    err?.code === 'EACCES' ||
+    err?.code === 'EBUSY' ||
+    msg.includes('SQLITE_BUSY') ||
+    msg.includes('SQLITE_IOERR') ||
+    msg.includes('database is locked')
+  );
+}
+
+function openDbWithWinRetry(dbPath, options) {
+  const maxAttempts = IS_WIN ? 4 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return options ? new DatabaseSync(dbPath, options) : new DatabaseSync(dbPath);
+    } catch (err) {
+      if (attempt < maxAttempts && isRetryableWinSqliteOpenErr(err)) {
+        Atomics.wait(SLEEP_ARR, 0, 0, 35 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+  return options ? new DatabaseSync(dbPath, options) : new DatabaseSync(dbPath);
+}
 
 export const SCHEMA_VERSION = 17;
 
@@ -118,7 +152,7 @@ function readAndValidateSchemaVersion(db) {
 export function openStateDb(dbPath) {
   // F-05 / P2-05: True zero-write future schema pre-check in read-only mode BEFORE opening RW or setting WAL!
   if (dbPath && dbPath !== ':memory:' && existsSync(dbPath)) {
-    const roDb = new DatabaseSync(dbPath, { readOnly: true });
+    const roDb = openDbWithWinRetry(dbPath, { readOnly: true });
     try {
       readAndValidateSchemaVersion(roDb);
     } finally {
@@ -126,7 +160,7 @@ export function openStateDb(dbPath) {
     }
   }
 
-  const db = new DatabaseSync(dbPath);
+  const db = openDbWithWinRetry(dbPath);
   let prevVersion = 0;
   try {
     prevVersion = readAndValidateSchemaVersion(db);

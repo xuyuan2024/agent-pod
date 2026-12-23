@@ -2,16 +2,37 @@ import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ScheduleManager, sendConversationMessage } from './scheduler.mjs';
 import { StringDecoder } from 'node:string_decoder';
-import { spawn, execFileSync, execFile } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  existsSync, readFileSync, writeFileSync, unlinkSync, chmodSync, mkdirSync, rmSync,
+  existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync,
   openSync, fstatSync, readSync, closeSync, realpathSync, mkdtempSync, readdirSync,
 } from 'node:fs';
 import { lstat as lstatAsync, open as openAsync, readlink as readlinkAsync } from 'node:fs/promises';
 import { join, dirname, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+
+import {
+  IS_WIN,
+  canonicalPath,
+  pathCompareKey,
+  isWindowsPipePath,
+  chmodSafe,
+  rmSyncSafe,
+} from './platform.mjs';
+import {
+  isPidAlive,
+  isPgidAlive,
+  getProcessInfo,
+  terminatePid,
+  terminateProcessTree,
+  signalWinCancelPipe,
+} from './proc.mjs';
+import { truncateUtf8ByBytes } from './utf8.mjs';
+import { resolveExecutable } from './adapters/base.mjs';
+
+export { truncateUtf8ByBytes };
 
 import {
   resolveDataPaths,
@@ -61,9 +82,18 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR_SCRIPT = join(__dirname, 'supervisor.mjs');
 
-const DEFAULT_GIT_BIN = existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
-  ? '/Library/Developer/CommandLineTools/usr/bin/git'
-  : '/usr/bin/git';
+const DEFAULT_GIT_BIN = (() => {
+  if (IS_WIN) {
+    const resolved = resolveExecutable('git');
+    if (resolved) return resolved;
+    const progGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe');
+    if (existsSync(progGit)) return progGit;
+    return 'git.exe';
+  }
+  return existsSync('/Library/Developer/CommandLineTools/usr/bin/git')
+    ? '/Library/Developer/CommandLineTools/usr/bin/git'
+    : '/usr/bin/git';
+})();
 
 const MAX_SOCKET_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_EVENTS_READ_BYTES = 9 * 1024 * 1024; // Hard 9 MiB read ceiling (above supervisor 8 MiB cap)
@@ -176,51 +206,19 @@ const MUTATING_TICKET_ACTIONS = new Set([
   'group_send',
 ]);
 
-function isPidAlive(pid) {
-  if (!pid || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-function isPgidAlive(pgid) {
-  if (!pgid || pgid <= 0) return false;
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-function getProcessPsField(pid, field) {
-  if (!pid || pid <= 0) return null;
-  try {
-    return execFileSync('/bin/ps', ['-p', String(pid), '-o', `${field}=`], {
-      encoding: 'utf8',
-      timeout: 1500,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim() || null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Fail-closed supervisor identity verification:
- * Requires exact `--attempt-id=<attemptId>` in command line AND matching `lstart` whenever expectedLstart is recorded.
+ * Requires exact `--attempt-id=<attemptId>` in command line AND matching start ID whenever expectedLstart is recorded.
  */
 function isVerifiedSupervisorProcess(pid, attemptId, expectedLstart = null) {
   if (!pid || pid <= 1 || pid === process.pid || !attemptId) return false;
   if (!isPidAlive(pid)) return false;
-  const cmdline = getProcessPsField(pid, 'command');
+  const info = getProcessInfo(pid);
+  const cmdline = info?.commandLine || null;
   if (!cmdline || !cmdline.includes('supervisor.mjs') || !cmdline.includes(`--attempt-id=${attemptId}`)) {
     return false;
   }
-  const actualLstart = getProcessPsField(pid, 'lstart');
+  const actualLstart = info?.startId || null;
   if (!actualLstart) return false;
   if (expectedLstart && actualLstart !== expectedLstart) return false;
   return true;
@@ -254,8 +252,9 @@ function verifyWorkerPgidIdentity(pgid, attemptId, expectedWorkerLstart = null) 
       reason: `PGID ${pgid} leader exited while group still exists; continuity with attempt ${attemptId} cannot be proven`,
     };
   }
-  const actualLstart = getProcessPsField(pgid, 'lstart');
-  const cmdline = getProcessPsField(pgid, 'command');
+  const info = getProcessInfo(pgid);
+  const actualLstart = info?.startId || null;
+  const cmdline = info?.commandLine || null;
   if (
     !actualLstart ||
     actualLstart !== expectedWorkerLstart ||
@@ -282,29 +281,51 @@ async function fenceWorkerProcesses({
   const pgCheck = verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart);
   const canKillPgid = pgCheck.state === 'VERIFIED_ALIVE';
 
-  if (canKillPgid) {
-    try { process.kill(-workerPgid, 'SIGTERM'); } catch {}
-  }
-  if (canKillSup) {
-    try { process.kill(supervisorPid, 'SIGTERM'); } catch {}
-  }
-
-  if (canKillPgid || canKillSup) {
-    const deadline = Date.now() + 1500;
-    while (Date.now() < deadline) {
-      const pgNow = canKillPgid ? verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart) : { state: 'DEAD' };
-      const supAlive = canKillSup ? isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart) : false;
-      if (pgNow.state === 'DEAD' && !supAlive) break;
-      await new Promise((r) => setTimeout(r, 75));
+  if (IS_WIN) {
+    if (canKillSup && attemptId) {
+      await signalWinCancelPipe(attemptId, 800);
+    }
+    if (canKillPgid || canKillSup) {
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        const pgNow = canKillPgid ? verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart) : { state: 'DEAD' };
+        const supAlive = canKillSup ? isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart) : false;
+        if (pgNow.state === 'DEAD' && !supAlive) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (canKillPgid && verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart).state === 'VERIFIED_ALIVE') {
+        await terminateProcessTree(workerPgid, 500);
+      }
+      if (canKillSup && isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart)) {
+        terminatePid(supervisorPid, 'SIGKILL');
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+  } else {
+    if (canKillPgid) {
+      try { process.kill(-workerPgid, 'SIGTERM'); } catch {}
+    }
+    if (canKillSup) {
+      try { process.kill(supervisorPid, 'SIGTERM'); } catch {}
     }
 
-    if (canKillPgid && verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart).state === 'VERIFIED_ALIVE') {
-      try { process.kill(-workerPgid, 'SIGKILL'); } catch {}
+    if (canKillPgid || canKillSup) {
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline) {
+        const pgNow = canKillPgid ? verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart) : { state: 'DEAD' };
+        const supAlive = canKillSup ? isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart) : false;
+        if (pgNow.state === 'DEAD' && !supAlive) break;
+        await new Promise((r) => setTimeout(r, 75));
+      }
+
+      if (canKillPgid && verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart).state === 'VERIFIED_ALIVE') {
+        try { process.kill(-workerPgid, 'SIGKILL'); } catch {}
+      }
+      if (canKillSup && isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart)) {
+        try { process.kill(supervisorPid, 'SIGKILL'); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 60));
     }
-    if (canKillSup && isVerifiedSupervisorProcess(supervisorPid, attemptId, supervisorLstart)) {
-      try { process.kill(supervisorPid, 'SIGKILL'); } catch {}
-    }
-    await new Promise((r) => setTimeout(r, 60));
   }
 
   const finalPg = verifyWorkerPgidIdentity(workerPgid, attemptId, workerLstart);
@@ -320,20 +341,6 @@ async function fenceWorkerProcesses({
     };
   }
   return { fenced: true, unverifiedAlive: false, reason: null };
-}
-
-export function truncateUtf8ByBytes(text, maxBytes) {
-  const str = String(text || '');
-  if (maxBytes <= 0) return { text: '', truncated: str.length > 0 };
-  if (Buffer.byteLength(str, 'utf8') <= maxBytes) {
-    return { text: str, truncated: false };
-  }
-  const buf = Buffer.from(str, 'utf8');
-  let end = maxBytes;
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
 }
 
 function execFileAsync(bin, args, opts = {}) {
@@ -560,9 +567,14 @@ export class AgentPodHub {
     this.pendingRunReservations = new Map(); // run_id -> { attemptId, lockKey, turnKey, workspaceWriteLockKey } before spawn
     this.runFinalizerChains = new Map(); // run_id -> Promise serialization chain preventing launch/cancel/close races (P1-R01)
     this.gitCaptureOptions = gitCaptureOptions || {};
-    const realHomeForTmp = realpathSync(homedir());
-    const osTmpCandidate = realpathSync(tmpdir());
-    const safeTmpParent = isSubpathOrEqual(osTmpCandidate, realHomeForTmp) ? realpathSync('/tmp') : osTmpCandidate;
+    const osTmpCandidate = canonicalPath(tmpdir());
+    let safeTmpParent = osTmpCandidate;
+    if (!IS_WIN) {
+      const realHomeForTmp = canonicalPath(homedir());
+      if (isSubpathOrEqual(osTmpCandidate, realHomeForTmp)) {
+        safeTmpParent = canonicalPath('/tmp');
+      }
+    }
     this.rwTmpRoot = rwTmpRoot || join(
       safeTmpParent,
       `agent-pod-rw-${createHash('sha256').update(this.paths.dataRoot).digest('hex').slice(0, 10)}`
@@ -609,7 +621,8 @@ export class AgentPodHub {
 
       await this.recoverInFlightTasks();
 
-      if (existsSync(this.paths.socketPath)) {
+      const isPipe = isWindowsPipePath(this.paths.socketPath);
+      if (!isPipe && existsSync(this.paths.socketPath)) {
         try { unlinkSync(this.paths.socketPath); } catch {}
       }
 
@@ -617,7 +630,7 @@ export class AgentPodHub {
       await new Promise((resolve, reject) => {
         this.server.once('error', reject);
         this.server.listen(this.paths.socketPath, () => {
-          try { chmodSync(this.paths.socketPath, 0o600); } catch {}
+          if (!isPipe) chmodSafe(this.paths.socketPath, 0o600);
           resolve();
         });
       });
@@ -664,7 +677,7 @@ export class AgentPodHub {
     }
     await this.scheduleManager.stop();
     while (this.pendingWakeups.size) await Promise.allSettled([...this.pendingWakeups]);
-    if (existsSync(this.paths.socketPath)) {
+    if (!isWindowsPipePath(this.paths.socketPath) && existsSync(this.paths.socketPath)) {
       try { unlinkSync(this.paths.socketPath); } catch {}
     }
     if (existsSync(this.paths.hubMetaPath)) {
@@ -884,11 +897,10 @@ export class AgentPodHub {
           };
       if (qFence.unverifiedAlive) {
         quarantinedRunIds.add(q.run_id);
-        let qCwd = q.cwd;
-        try { qCwd = realpathSync(q.cwd); } catch {}
-        this.activeWorkspaceWriteLocks.set(qCwd, q.run_id);
+        const qCwd = canonicalPath(q.cwd) || q.cwd;
+        this.activeWorkspaceWriteLocks.set(pathCompareKey(qCwd), q.run_id);
         if (q.run_tmp_dir) {
-          this.quarantinedRunTmpDirs.add(q.run_tmp_dir);
+          this.quarantinedRunTmpDirs.add(pathCompareKey(canonicalPath(q.run_tmp_dir) || q.run_tmp_dir));
         }
       } else {
         const relNow = Date.now();
@@ -896,8 +908,8 @@ export class AgentPodHub {
           .prepare("UPDATE workspace_quarantines SET status = 'RELEASED', released_at = ?, release_reason = 'verified_dead_on_recovery' WHERE quarantine_id = ?")
           .run(relNow, q.quarantine_id);
         if (q.run_tmp_dir) {
-          this.quarantinedRunTmpDirs.delete(q.run_tmp_dir);
-          try { rmSync(q.run_tmp_dir, { recursive: true, force: true }); } catch {}
+          this.quarantinedRunTmpDirs.delete(pathCompareKey(canonicalPath(q.run_tmp_dir) || q.run_tmp_dir));
+          try { rmSyncSafe(q.run_tmp_dir); } catch {}
         }
       }
     }
@@ -1075,9 +1087,10 @@ export class AgentPodHub {
       try {
         for (const entry of readdirSync(this.rwTmpRoot)) {
           const fullEntryPath = join(this.rwTmpRoot, entry);
-          let canonEntryPath = fullEntryPath;
-          try { canonEntryPath = realpathSync(fullEntryPath); } catch {}
-          let keepQuarantined = this.quarantinedRunTmpDirs.has(fullEntryPath) || this.quarantinedRunTmpDirs.has(canonEntryPath);
+          const canonEntryPath = canonicalPath(fullEntryPath) || fullEntryPath;
+          let keepQuarantined =
+            this.quarantinedRunTmpDirs.has(pathCompareKey(fullEntryPath)) ||
+            this.quarantinedRunTmpDirs.has(pathCompareKey(canonEntryPath));
           if (!keepQuarantined) {
             for (const qId of quarantinedRunIds) {
               if (entry.startsWith(`${qId}_`)) {
@@ -1087,7 +1100,7 @@ export class AgentPodHub {
             }
           }
           if (!keepQuarantined) {
-            try { rmSync(fullEntryPath, { recursive: true, force: true }); } catch {}
+            try { rmSyncSafe(fullEntryPath); } catch {}
           }
         }
       } catch {}
@@ -1108,12 +1121,8 @@ export class AgentPodHub {
     reason = 'Unverified live workspace_write worker',
     now = Date.now(),
   }) {
-    let canonCwd = cwd;
-    try { canonCwd = realpathSync(cwd); } catch {}
-    let canonTmp = runTmpDir || null;
-    if (canonTmp) {
-      try { canonTmp = realpathSync(canonTmp); } catch {}
-    }
+    const canonCwd = canonicalPath(cwd) || cwd;
+    const canonTmp = runTmpDir ? (canonicalPath(runTmpDir) || runTmpDir) : null;
     const quarantineId = `quar_${randomUUID().slice(0, 12)}`;
     this.db
       .prepare(`
@@ -1146,8 +1155,8 @@ export class AgentPodHub {
         String(reason || 'Unverified live worker').slice(0, 400),
         now
       );
-    this.activeWorkspaceWriteLocks.set(canonCwd, runId);
-    if (canonTmp) this.quarantinedRunTmpDirs.add(canonTmp);
+    this.activeWorkspaceWriteLocks.set(pathCompareKey(canonCwd), runId);
+    if (canonTmp) this.quarantinedRunTmpDirs.add(pathCompareKey(canonTmp));
   }
 
   listWorkspaceQuarantines({ status = null } = {}) {
@@ -1211,13 +1220,14 @@ export class AgentPodHub {
       this.db
         .prepare("UPDATE workspace_quarantines SET status = 'RELEASED', released_at = ?, release_reason = ? WHERE quarantine_id = ?")
         .run(now, releaseReason, q.quarantine_id);
-      if (this.activeWorkspaceWriteLocks.get(q.cwd) === q.run_id) {
-        this.activeWorkspaceWriteLocks.delete(q.cwd);
+      const lockKeyCwd = pathCompareKey(canonicalPath(q.cwd) || q.cwd);
+      if (this.activeWorkspaceWriteLocks.get(lockKeyCwd) === q.run_id) {
+        this.activeWorkspaceWriteLocks.delete(lockKeyCwd);
       }
       if (q.run_tmp_dir) {
-        this.quarantinedRunTmpDirs.delete(q.run_tmp_dir);
+        this.quarantinedRunTmpDirs.delete(pathCompareKey(canonicalPath(q.run_tmp_dir) || q.run_tmp_dir));
         if (!fenceRes.unverifiedAlive) {
-          try { rmSync(q.run_tmp_dir, { recursive: true, force: true }); } catch {}
+          try { rmSyncSafe(q.run_tmp_dir); } catch {}
         }
       }
       released.push({ quarantine_id: q.quarantine_id, run_id: q.run_id, release_reason: releaseReason });
@@ -1263,12 +1273,28 @@ export class AgentPodHub {
     const maxChangedPaths = Math.max(1, Number(opts.maxChangedPaths) || 100);
     const deadline = Date.now() + totalBudgetMs;
 
-    const gitEnv = {
-      PATH: '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      LANG: 'en_US.UTF-8',
-    };
+    const gitEnv = IS_WIN
+      ? {
+          PATH: [
+            join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd'),
+            join(process.env.SystemRoot || 'C:\\Windows', 'System32'),
+            process.env.SystemRoot || 'C:\\Windows',
+            process.env.PATH || process.env.Path || '',
+          ].filter(Boolean).join(';'),
+          SystemRoot: process.env.SystemRoot || 'C:\\Windows',
+          SystemDrive: process.env.SystemDrive || 'C:',
+          TEMP: process.env.TEMP || tmpdir(),
+          TMP: process.env.TMP || tmpdir(),
+          GIT_CONFIG_GLOBAL: 'NUL',
+          GIT_CONFIG_NOSYSTEM: '1',
+          LANG: 'en_US.UTF-8',
+        }
+      : {
+          PATH: '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          LANG: 'en_US.UTF-8',
+        };
 
     const dirtyBeforeVal = baseline && typeof baseline.dirty_before_run === 'boolean'
       ? baseline.dirty_before_run
@@ -1333,6 +1359,7 @@ export class AgentPodHub {
         encoding: 'utf8',
         timeout: rem,
         maxBuffer,
+        windowsHide: true,
       });
     };
 
@@ -3321,10 +3348,11 @@ export class AgentPodHub {
 
   removeTrustedWorkspace({ path: targetPath }) {
     const realTarget = validateSafeWorkspaceCwd(targetPath, this.paths);
+    const targetKey = pathCompareKey(realTarget);
     const existing = loadAdminTrustedWorkspaces(this.paths);
     const updated = saveAdminTrustedWorkspaces(
       this.paths,
-      existing.filter((p) => p !== realTarget)
+      existing.filter((p) => pathCompareKey(p) !== targetKey)
     );
     return { trusted_workspaces: updated };
   }
@@ -5596,9 +5624,10 @@ export class AgentPodHub {
           newlyReservedLockKeys.push({ key: item.lockKey, runId });
         }
         if (writePolicy === 'workspace_write') {
-          rec.workspaceWriteLockKey = cwd;
-          this.activeWorkspaceWriteLocks.set(cwd, runId);
-          newlyReservedWriteLockKeys.push({ key: cwd, runId });
+          const writeLockKey = pathCompareKey(cwd);
+          rec.workspaceWriteLockKey = writeLockKey;
+          this.activeWorkspaceWriteLocks.set(writeLockKey, runId);
+          newlyReservedWriteLockKeys.push({ key: writeLockKey, runId });
         }
         this.pendingRunReservations.set(runId, {
           attemptId,
@@ -5720,8 +5749,8 @@ export class AgentPodHub {
     if (workspaceWriteLockKey && this.activeWorkspaceWriteLocks.get(workspaceWriteLockKey) === runId) {
       this.activeWorkspaceWriteLocks.delete(workspaceWriteLockKey);
     }
-    if (runTmpDir && !preserveRunTmpDir && !this.quarantinedRunTmpDirs.has(runTmpDir)) {
-      try { rmSync(runTmpDir, { recursive: true, force: true }); } catch {}
+    if (runTmpDir && !preserveRunTmpDir && !this.quarantinedRunTmpDirs.has(pathCompareKey(canonicalPath(runTmpDir) || runTmpDir))) {
+      try { rmSyncSafe(runTmpDir); } catch {}
     }
   }
 
@@ -5786,7 +5815,7 @@ export class AgentPodHub {
 
   #failRunOnStartupError({ taskId, runId, attemptId, lockKey, turnKey, workspaceWriteLockKey = null, runTmpDir = null, sup = null, error }) {
     if (sup?.pid && isVerifiedSupervisorProcess(sup.pid, attemptId, null)) {
-      try { process.kill(sup.pid, 'SIGKILL'); } catch {}
+      terminatePid(sup.pid, 'SIGKILL');
     }
     this.#releaseRunLocks({ runId, lockKey, turnKey, workspaceWriteLockKey, runTmpDir, preserveRunTmpDir: false });
     const errorMessage = `Supervisor startup error: ${String(error?.message || error).slice(0, 400)}`;
@@ -5828,8 +5857,8 @@ export class AgentPodHub {
         // Phase 3.2.1 (P1-02): Allocate per-run temp directory INSIDE try/catch so FS errors converge cleanly via #failRunOnStartupError!
         if (writePolicy === 'workspace_write') {
           mkdirSync(this.rwTmpRoot, { recursive: true, mode: 0o700 });
-          runTmpDir = realpathSync(mkdtempSync(join(this.rwTmpRoot, `${runId}_`)));
-          try { chmodSync(runTmpDir, 0o700); } catch {}
+          runTmpDir = canonicalPath(mkdtempSync(join(this.rwTmpRoot, `${runId}_`)));
+          chmodSafe(runTmpDir, 0o700);
         } else {
           runTmpDir = join(this.paths.tmpDir, `${runId}_${attemptId}`);
         }
@@ -5840,11 +5869,13 @@ export class AgentPodHub {
           ? this.db.prepare('SELECT owner_type, group_id FROM threads WHERE thread_id = ?').get(threadId)
           : null;
         const isGroupThread = Boolean(threadRowForPreamble?.group_id || threadRowForPreamble?.owner_type === 'group');
+        const sandboxIso = IS_WIN ? 'OS sandbox isolation' : 'Seatbelt isolation';
+        const sandboxLabel = IS_WIN ? 'OS sandbox' : 'OS Seatbelt';
         const effectivePreamble = resumeSessionId
           ? (!isGroupThread && bot.write_policy_max === 'workspace_write'
               ? (writePolicy === 'workspace_write'
-                  ? '[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under Seatbelt isolation (.git, ~, dataRoot, and network remain kernel-denied).]'
-                  : '[RUNTIME TURN POLICY: write_policy="readonly" — OS Seatbelt enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]')
+                  ? `[RUNTIME TURN POLICY: write_policy="workspace_write" — Workspace edits are enabled for this turn under ${sandboxIso} (.git, ~, dataRoot, and network remain kernel-denied).]`
+                  : `[RUNTIME TURN POLICY: write_policy="readonly" — ${sandboxLabel} enforces read-only mode on this turn (workspace writes and external paths are kernel-blocked); user-requested read/diagnostic/verification commands may still be run under sandbox enforcement.]`)
               : '')
           : ((writePolicy === 'workspace_write' && bot.soul_rw) ? bot.soul_rw : bot.soul);
 
@@ -5865,6 +5896,7 @@ export class AgentPodHub {
           {
             cwd,
             detached: true,
+            windowsHide: true,
             stdio: ['pipe', 'ignore', 'ignore'],
           }
         );
@@ -5910,7 +5942,7 @@ export class AgentPodHub {
               }
             } catch (finErr) {
               if (writePolicy === 'workspace_write' && runTmpDir) {
-                this.quarantinedRunTmpDirs.add(runTmpDir);
+                this.quarantinedRunTmpDirs.add(pathCompareKey(canonicalPath(runTmpDir) || runTmpDir));
               }
               const errMeta = this.#readRunMeta(metaPath, attemptId);
               let dbPidRow = null;
@@ -5971,7 +6003,7 @@ export class AgentPodHub {
         if (startUpd.changes !== 1) {
           settled = true;
           if (sup?.pid) {
-            try { process.kill(sup.pid, 'SIGKILL'); } catch {}
+            terminatePid(sup.pid, 'SIGKILL');
           }
           this.#releaseRunLocks({
             runId,
@@ -6103,7 +6135,7 @@ export class AgentPodHub {
             }
           : null;
         if (quarantineSpec?.runTmpDir) {
-          this.quarantinedRunTmpDirs.add(quarantineSpec.runTmpDir);
+          this.quarantinedRunTmpDirs.add(pathCompareKey(canonicalPath(quarantineSpec.runTmpDir) || quarantineSpec.runTmpDir));
         }
         try {
           // Atomically invalidate ACTIVE session + persist workspace quarantine BEFORE committing INTERRUPTED!
@@ -6296,7 +6328,7 @@ export class AgentPodHub {
           if (!fenceRes.unverifiedAlive && freshTaskRow?.write_policy === 'workspace_write' && freshTaskRow.cwd) {
             cancelChanges = await this.#captureGitWorkspaceChangesAsync(freshTaskRow.cwd, cancelBaseline);
           } else if (fenceRes.unverifiedAlive && freshTaskRow?.write_policy === 'workspace_write' && runTmpDir) {
-            this.quarantinedRunTmpDirs.add(runTmpDir);
+            this.quarantinedRunTmpDirs.add(pathCompareKey(canonicalPath(runTmpDir) || runTmpDir));
           }
 
           const now = Date.now();
