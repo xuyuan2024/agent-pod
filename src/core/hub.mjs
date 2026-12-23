@@ -339,7 +339,7 @@ async function fenceWorkerProcesses({
     return {
       fenced: false,
       unverifiedAlive: true,
-      reason: treeKillFailure,
+      reason: `[UNVERIFIED_DESCENDANT_CLEANUP] ${treeKillFailure}`,
     };
   }
   if (finalPg.state === 'UNVERIFIED_ALIVE') {
@@ -894,7 +894,7 @@ export class AgentPodHub {
     const quarantinedRunIds = new Set();
     for (const q of persistedQuarantines) {
       const hasProcessIdentity = Boolean((q.supervisor_pid && q.supervisor_pid > 1) || (q.worker_pgid && q.worker_pgid > 1));
-      const qFence = hasProcessIdentity
+      let qFence = hasProcessIdentity
         ? await fenceWorkerProcesses({
             supervisorPid: q.supervisor_pid || null,
             supervisorLstart: q.supervisor_lstart || null,
@@ -907,6 +907,13 @@ export class AgentPodHub {
             unverifiedAlive: true,
             reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN (manual admin verification required)',
           };
+      if (!qFence.unverifiedAlive && this.#hasPersistedUnverifiedCleanup(q)) {
+        qFence = {
+          fenced: false,
+          unverifiedAlive: true,
+          reason: q.reason || '[UNVERIFIED_DESCENDANT_CLEANUP] Unverified descendant process tree cleanup (manual admin force-clear required)',
+        };
+      }
       if (qFence.unverifiedAlive) {
         quarantinedRunIds.add(q.run_id);
         const qCwd = canonicalPath(q.cwd) || q.cwd;
@@ -999,7 +1006,7 @@ export class AgentPodHub {
         fenceRes = {
           fenced: false,
           unverifiedAlive: true,
-          reason: verified.validReceipt.cleanup_error || 'Supervisor reported unverified descendant process tree cleanup',
+          reason: `[UNVERIFIED_DESCENDANT_CLEANUP] ${verified.validReceipt.cleanup_error || 'Supervisor reported unverified descendant process tree cleanup'}`,
         };
       }
 
@@ -1179,6 +1186,31 @@ export class AgentPodHub {
     if (canonTmp) this.quarantinedRunTmpDirs.add(pathCompareKey(canonTmp));
   }
 
+  #hasPersistedUnverifiedCleanup(q) {
+    if (!q) return false;
+    if (String(q.reason || '').startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]')) {
+      return true;
+    }
+    if (!this.db || !q.run_id || !q.attempt_id) return false;
+    try {
+      const runRow = this.db
+        .prepare('SELECT receipt_path, events_path, task_id, provider FROM task_runs WHERE run_id = ? AND attempt_id = ?')
+        .get(q.run_id, q.attempt_id);
+      if (!runRow?.receipt_path) return false;
+      const verified = this.#verifyAndParseRunArtifacts({
+        providerId: runRow.provider,
+        receiptPath: runRow.receipt_path,
+        eventsPath: runRow.events_path,
+        taskId: runRow.task_id,
+        runId: q.run_id,
+        attemptId: q.attempt_id,
+      });
+      return Boolean(verified.validReceipt?.cleanup_failed);
+    } catch {
+      return false;
+    }
+  }
+
   listWorkspaceQuarantines({ status = null } = {}) {
     const rows = status
       ? this.db
@@ -1216,7 +1248,7 @@ export class AgentPodHub {
     const released = [];
     for (const q of targets) {
       const hasProcessIdentity = Boolean((q.supervisor_pid && q.supervisor_pid > 1) || (q.worker_pgid && q.worker_pgid > 1));
-      const fenceRes = hasProcessIdentity
+      let fenceRes = hasProcessIdentity
         ? await fenceWorkerProcesses({
             supervisorPid: q.supervisor_pid || null,
             supervisorLstart: q.supervisor_lstart || null,
@@ -1229,6 +1261,13 @@ export class AgentPodHub {
             unverifiedAlive: true,
             reason: 'Missing persisted supervisor_pid and worker_pgid; process state is UNKNOWN',
           };
+      if (!fenceRes.unverifiedAlive && this.#hasPersistedUnverifiedCleanup(q)) {
+        fenceRes = {
+          fenced: false,
+          unverifiedAlive: true,
+          reason: q.reason || '[UNVERIFIED_DESCENDANT_CLEANUP] Unverified descendant process tree cleanup (manual admin force-clear required)',
+        };
+      }
       if (fenceRes.unverifiedAlive && !force) {
         throw Object.assign(
           new Error(`WORKSPACE_QUARANTINE_STILL_ACTIVE: worker for ${q.run_id} could not be verified dead (${fenceRes.reason}); pass force=true only after manual OS process verification`),
@@ -6148,7 +6187,7 @@ export class AgentPodHub {
         fenceRes = {
           fenced: false,
           unverifiedAlive: true,
-          reason: verified.validReceipt.cleanup_error || 'Supervisor reported unverified descendant process tree cleanup',
+          reason: `[UNVERIFIED_DESCENDANT_CLEANUP] ${verified.validReceipt.cleanup_error || 'Supervisor reported unverified descendant process tree cleanup'}`,
         };
       }
 

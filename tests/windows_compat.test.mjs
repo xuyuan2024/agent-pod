@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   IS_WIN,
+  pathCompareKey,
   isSubpathOrEqual,
   isWindowsPipePath,
   isWindowsReservedBasename,
@@ -456,7 +457,8 @@ test('P1-3: signed receipt with cleanup_failed=true interrupts workspace_write r
 
   const hub = new AgentPodHub({ dataDir, enableTestMock: true });
   await hub.start();
-  t.after(() => hub.stop());
+  let hubStopped = false;
+  t.after(async () => { if (!hubStopped) await hub.stop(); });
 
   const runDir = join(hub.paths.runsDir, 'run_p13_cleanup');
   mkdirSync(runDir, { recursive: true });
@@ -506,7 +508,30 @@ test('P1-3: signed receipt with cleanup_failed=true interrupts workspace_write r
   const sessRow = hub.db.prepare("SELECT status FROM provider_sessions WHERE binding_id = 'bnd_p13'").get();
   assert.equal(sessRow?.status, 'INVALIDATED');
 
-  const quarRow = hub.db.prepare("SELECT status, reason FROM workspace_quarantines WHERE run_id = 'run_p13_cleanup'").get();
+  const quarRow = hub.db.prepare("SELECT quarantine_id, status, reason FROM workspace_quarantines WHERE run_id = 'run_p13_cleanup'").get();
   assert.equal(quarRow?.status, 'ACTIVE');
   assert.match(String(quarRow?.reason || ''), /taskkill failed \(exit 1\)/);
+
+  // 2nd Hub restart must keep quarantine ACTIVE and re-populate activeWorkspaceWriteLocks
+  await hub.stop();
+  hubStopped = true;
+
+  const hub2 = new AgentPodHub({ dataDir, enableTestMock: true });
+  await hub2.start();
+  t.after(() => hub2.stop());
+
+  const quarAfterRestart = hub2.db.prepare("SELECT quarantine_id, status, reason FROM workspace_quarantines WHERE quarantine_id = ?").get(quarRow.quarantine_id);
+  assert.equal(quarAfterRestart?.status, 'ACTIVE');
+  assert.equal(hub2.activeWorkspaceWriteLocks.get(pathCompareKey(workDir)), 'run_p13_cleanup');
+
+  await assert.rejects(
+    () => hub2.clearWorkspaceQuarantine({ quarantine_id: quarRow.quarantine_id, force: false }),
+    (err) => err?.code === 'WORKSPACE_QUARANTINE_STILL_ACTIVE'
+  );
+
+  await hub2.clearWorkspaceQuarantine({ quarantine_id: quarRow.quarantine_id, force: true });
+  const quarCleared = hub2.db.prepare("SELECT status, release_reason FROM workspace_quarantines WHERE quarantine_id = ?").get(quarRow.quarantine_id);
+  assert.equal(quarCleared?.status, 'RELEASED');
+  assert.equal(quarCleared?.release_reason, 'admin_force_clear');
+  assert.equal(hub2.activeWorkspaceWriteLocks.size, 0);
 });
