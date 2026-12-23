@@ -64,10 +64,21 @@ function collectNodeCandidates() {
   return unique;
 }
 
+function buildCleanNodeEnv() {
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  if (typeof env.NODE_OPTIONS === 'string' && env.NODE_OPTIONS.includes('sidecar_sdk')) {
+    delete env.NODE_OPTIONS;
+  }
+  return env;
+}
+
 function findSupportedNode() {
+  const probeEnv = buildCleanNodeEnv();
   for (const candidate of collectNodeCandidates()) {
-    const res = spawnSync(candidate, ['-p', 'process.versions.node'], {
+    const res = spawnSync(candidate, ['-p', 'process.versions.electron ? "" : process.versions.node'], {
       encoding: 'utf8',
+      env: probeEnv,
       timeout: 3000,
       windowsHide: true,
     });
@@ -85,42 +96,48 @@ if (!targetArg) {
 }
 
 const resolvedTarget = resolve(targetArg);
+const isElectronHost = Boolean(process.versions.electron || process.env.ELECTRON_RUN_AS_NODE);
 
-if (isSupportedVersion(process.versions.node)) {
+if (!isElectronHost && isSupportedVersion(process.versions.node)) {
   process.argv = [process.execPath, resolvedTarget, ...restArgs];
   await import(pathToFileURL(resolvedTarget).href);
 } else {
   const nodeBin = findSupportedNode();
-  if (!nodeBin) {
+  if (!nodeBin && isSupportedVersion(process.versions.node)) {
+    // Fallback when no standalone Node >= 22.5 is installed but bundled Electron Node meets the version requirement.
+    process.argv = [process.execPath, resolvedTarget, ...restArgs];
+    await import(pathToFileURL(resolvedTarget).href);
+  } else if (!nodeBin) {
     console.error(
       `agent-pod: Node.js >= ${MIN_MAJOR}.${MIN_MINOR}.0 (required for built-in node:sqlite) not found (running ${process.versions.node}).`
     );
     process.exit(1);
-  }
+  } else {
+    const child = spawn(nodeBin, ['--no-warnings', resolvedTarget, ...restArgs], {
+      env: buildCleanNodeEnv(),
+      stdio: 'inherit',
+      windowsHide: true,
+    });
 
-  const child = spawn(nodeBin, ['--no-warnings', resolvedTarget, ...restArgs], {
-    stdio: 'inherit',
-    windowsHide: true,
-  });
-
-  const forward = (sig) => {
-    try { child.kill(sig); } catch {}
-  };
-  process.on('SIGINT', () => forward('SIGINT'));
-  process.on('SIGTERM', () => forward('SIGTERM'));
-  if (process.platform === 'win32') {
-    process.on('SIGBREAK', () => forward('SIGBREAK'));
-  }
-
-  child.on('error', (err) => {
-    console.error(`agent-pod: failed to launch ${nodeBin}: ${err.message}`);
-    process.exit(1);
-  });
-  child.on('exit', (code, signal) => {
-    if (signal) {
-      try { process.kill(process.pid, signal); } catch { process.exit(1); }
-      return;
+    const forward = (sig) => {
+      try { child.kill(sig); } catch {}
+    };
+    process.on('SIGINT', () => forward('SIGINT'));
+    process.on('SIGTERM', () => forward('SIGTERM'));
+    if (process.platform === 'win32') {
+      process.on('SIGBREAK', () => forward('SIGBREAK'));
     }
-    process.exit(code ?? 1);
-  });
+
+    child.on('error', (err) => {
+      console.error(`agent-pod: failed to launch ${nodeBin}: ${err.message}`);
+      process.exit(1);
+    });
+    child.on('exit', (code, signal) => {
+      if (signal) {
+        try { process.kill(process.pid, signal); } catch { process.exit(1); }
+        return;
+      }
+      process.exit(code ?? 1);
+    });
+  }
 }

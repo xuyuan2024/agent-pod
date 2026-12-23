@@ -54,6 +54,7 @@ process.on('message', (spec) => {
   const childEnv = { ...process.env };
   delete childEnv.NODE_CHANNEL_FD;
   delete childEnv.NODE_CHANNEL_SERIALIZATION_MODE;
+  delete childEnv.ELECTRON_RUN_AS_NODE;
 
   try {
     child = spawn(spec.cmd, spec.args, {

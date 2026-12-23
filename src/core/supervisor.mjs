@@ -120,12 +120,15 @@ try {
   // Spawn detached PGID-leader startup barrier (Node native IPC channel):
   // Real provider binary CANNOT start until supervisor persists worker_pgid + worker_lstart to meta.json
   // and explicitly sends the GO command over IPC!
+  const gateEnv = (process.versions.electron || process.env.ELECTRON_RUN_AS_NODE)
+    ? { ...safeEnv, ELECTRON_RUN_AS_NODE: '1' }
+    : safeEnv;
   gate = spawn(
     process.execPath,
     ['--no-warnings', WORKER_GATE_SCRIPT, `--attempt-id=${attemptId}`],
     {
       cwd,
-      env: safeEnv,
+      env: gateEnv,
       detached: true,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
