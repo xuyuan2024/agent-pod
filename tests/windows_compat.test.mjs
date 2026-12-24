@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,6 +17,7 @@ import {
 } from '../src/core/platform.mjs';
 import {
   buildSafeChildEnv,
+  getStandardBinDirs,
   resolveExecutable,
   resolveNodeRuntime,
   resolveSpawnCommand,
@@ -24,9 +25,10 @@ import {
 import {
   CodexAdapter,
   buildWorkspaceFilesystemToml,
+  resolveWinProbeNodePath,
 } from '../src/core/adapters/codex.mjs';
 import { AntigravityAdapter, estimateWinCommandLineLength } from '../src/core/adapters/antigravity.mjs';
-import { terminateProcessTree, isPidAlive } from '../src/core/proc.mjs';
+import { terminateProcessTree, isPidAlive, getWinPowerShellPath, getWinTaskkillPath } from '../src/core/proc.mjs';
 import { normalizeBotSlug, normalizeGroupSlug } from '../src/core/memory.mjs';
 import { signSupervisorReceipt, sha256Hex } from '../src/core/crypto.mjs';
 import { AgentPodHub } from '../src/core/hub.mjs';
@@ -641,4 +643,80 @@ test('P1-3 edge: unprefixed quarantine (no receipt) persists newly discovered [U
   const raceRow = hub3.db.prepare("SELECT status, reason FROM workspace_quarantines WHERE quarantine_id = 'quar_race_1'").get();
   assert.equal(raceRow?.status, 'ACTIVE');
   assert.equal(raceRow?.reason.startsWith('[UNVERIFIED_DESCENDANT_CLEANUP]'), true);
+});
+
+test('Win32 standard bin dirs, System32 absolute paths, and Scoop/symlink Node sandbox read grants', (t) => {
+  const dirs = getStandardBinDirs({
+    platform: 'win32',
+    env: {
+      USERPROFILE: 'C:\\Users\\Alice',
+      APPDATA: 'C:\\Users\\Alice\\AppData\\Roaming',
+      LOCALAPPDATA: 'C:\\Users\\Alice\\AppData\\Local',
+      NVM_SYMLINK: 'C:\\nvm4w\\nodejs',
+      VOLTA_HOME: 'C:\\Volta',
+      PNPM_HOME: 'C:\\pnpm',
+      'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+      SystemRoot: 'C:\\Windows',
+    },
+    homedirFn: () => 'C:\\Users\\Alice',
+  });
+  const lower = new Set(dirs.map((d) => d.toLowerCase()));
+  for (const expected of [
+    'c:\\nvm4w\\nodejs',
+    'c:\\volta\\bin',
+    'c:\\pnpm',
+    'c:\\users\\alice\\appdata\\local\\pnpm',
+    'c:\\users\\alice\\appdata\\local\\programs\\nodejs',
+    'c:\\users\\alice\\.cargo\\bin',
+    'c:\\program files (x86)\\git\\cmd',
+  ]) {
+    assert.equal(lower.has(expected), true, `missing expected Win32 bin dir: ${expected}`);
+  }
+
+  assert.equal(
+    getWinPowerShellPath({ platform: 'win32', env: { SystemRoot: 'D:\\Windows' }, existsSyncFn: () => true }),
+    'D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+  );
+  assert.equal(
+    getWinPowerShellPath({ platform: 'win32', env: { SystemRoot: 'D:\\Windows' }, existsSyncFn: () => false }),
+    'powershell.exe'
+  );
+  assert.equal(
+    getWinTaskkillPath({ platform: 'win32', env: { SystemRoot: 'D:\\Windows' }, existsSyncFn: () => true }),
+    'D:\\Windows\\System32\\taskkill.exe'
+  );
+  assert.equal(
+    getWinTaskkillPath({ platform: 'win32', env: { SystemRoot: 'D:\\Windows' }, existsSyncFn: () => false }),
+    'taskkill'
+  );
+
+  // Scoop shim & symlinked node.exe resolve to canonical target dir and receive read grant under denied realHome
+  const root = makeTempDir(t, 'pod-win-scoop-');
+  const fakeHome = join(root, 'UserHome');
+  const shimDir = join(fakeHome, 'scoop', 'shims');
+  const realNodeDir = join(fakeHome, 'scoop', 'apps', 'nodejs', '22.14.0');
+  const currentLink = join(fakeHome, 'scoop', 'apps', 'nodejs', 'current');
+  const workDir = join(root, 'work');
+  const dataDir = join(fakeHome, 'PersonalBots');
+  for (const d of [shimDir, realNodeDir, workDir, dataDir]) mkdirSync(d, { recursive: true });
+  const realNodeExe = join(realNodeDir, 'node.exe');
+  writeFileSync(realNodeExe, 'MZ', 'utf8');
+  symlinkSync(realNodeDir, currentLink, 'dir');
+  const shimExe = join(shimDir, 'node.exe');
+  writeFileSync(shimExe, 'MZ', 'utf8');
+  writeFileSync(join(shimDir, 'node.shim'), `path = "${join(currentLink, 'node.exe')}"\r\n`, 'utf8');
+
+  const resolvedNode = resolveWinProbeNodePath({ platform: 'win32', nodeExecPathOverride: shimExe });
+  assert.equal(resolvedNode, realNodeExe);
+
+  const toml = buildWorkspaceFilesystemToml({
+    realWorkspaceCwd: workDir,
+    realDataRoot: dataDir,
+    writePolicy: 'readonly',
+    platform: 'win32',
+    realHomeOverride: fakeHome,
+    nodeExecPathOverride: shimExe,
+  });
+  assert.equal(toml.includes(`${JSON.stringify(realNodeDir)}="read"`), true);
+  assert.equal(toml.includes(`${JSON.stringify(shimDir)}="read"`), true);
 });

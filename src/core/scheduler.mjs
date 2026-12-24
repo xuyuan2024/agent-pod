@@ -4,10 +4,11 @@ import { accessSync, constants, lstatSync, readFileSync, realpathSync } from 'no
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { buildSafeChildEnv, resolveExecutable } from './adapters/base.mjs';
+import { buildSafeChildEnv, resolveExecutable, resolveNodeRuntime } from './adapters/base.mjs';
 import { isSubpathOrEqual, validateSafeWorkspaceCwd } from './config.mjs';
 import { normalizeBotSlug } from './memory.mjs';
 import { IS_WIN, canonicalPath, pathCompareKey } from './platform.mjs';
+import { getWinPowerShellPath } from './proc.mjs';
 
 const WIN_ALLOWED_CHECK_EXTS = new Set(['.exe', '.ps1', '.mjs', '.js', '.py']);
 
@@ -589,22 +590,26 @@ export class ScheduleManager {
     }
     let execBin = file.script_path;
     let execArgs = [];
+    const precheckEnv = buildSafeChildEnv({});
     if (IS_WIN) {
       const ext = extname(file.script_path).toLowerCase();
       if (ext === '.mjs' || ext === '.js') {
-        execBin = process.execPath;
+        execBin = resolveNodeRuntime();
+        if (Boolean(process.versions?.electron) && pathCompareKey(execBin) === pathCompareKey(process.execPath)) {
+          precheckEnv.ELECTRON_RUN_AS_NODE = '1';
+        }
         execArgs = [file.script_path];
       } else if (ext === '.ps1') {
-        execBin = 'powershell.exe';
+        execBin = getWinPowerShellPath();
         execArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file.script_path];
       } else if (ext === '.py') {
-        execBin = resolveExecutable('python') || resolveExecutable('python3') || 'python.exe';
+        execBin = resolveExecutable('python') || resolveExecutable('python3') || resolveExecutable('py') || 'python.exe';
         execArgs = [file.script_path];
       }
     }
     try {
       const { stdout } = await execute(execBin, execArgs, {
-        cwd: s.cwd, env: buildSafeChildEnv({}), shell: false, timeout: check.default_timeout_ms,
+        cwd: s.cwd, env: precheckEnv, shell: false, timeout: check.default_timeout_ms,
         killSignal: 'SIGKILL', maxBuffer: 64 * 1024, windowsHide: true,
       });
       return { code: 0, output: stdout.slice(0, 4096) };

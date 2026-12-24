@@ -96,18 +96,29 @@ export function getStandardBinDirs({
   const localAppData = getEnvValue(env, 'LOCALAPPDATA', true) || pjoin(userProfile, 'AppData', 'Local');
   const programData = getEnvValue(env, 'ProgramData', true) || 'C:\\ProgramData';
   const programFiles = getEnvValue(env, 'ProgramFiles', true) || 'C:\\Program Files';
+  const programFiles86 = getEnvValue(env, 'ProgramFiles(x86)', true) || 'C:\\Program Files (x86)';
   const systemRoot = getEnvValue(env, 'SystemRoot', true) || getEnvValue(env, 'WINDIR', true) || 'C:\\Windows';
+  const nvmSymlink = getEnvValue(env, 'NVM_SYMLINK', true);
+  const voltaHome = getEnvValue(env, 'VOLTA_HOME', true) || pjoin(localAppData, 'Volta');
+  const pnpmHome = getEnvValue(env, 'PNPM_HOME', true);
 
   const rawDirs = [
     pjoin(appData, 'npm'),
+    ...(pnpmHome ? [pnpmHome] : []),
+    pjoin(localAppData, 'pnpm'),
     pjoin(localAppData, 'agy', 'bin'),
     pjoin(localAppData, 'omp'),
     pjoin(userProfile, '.local', 'bin'),
     pjoin(userProfile, '.bun', 'bin'),
+    pjoin(userProfile, '.cargo', 'bin'),
     pjoin(userProfile, 'scoop', 'shims'),
+    pjoin(voltaHome, 'bin'),
+    ...(nvmSymlink ? [nvmSymlink] : []),
+    pjoin(localAppData, 'Programs', 'nodejs'),
     pjoin(programData, 'chocolatey', 'bin'),
     pjoin(programFiles, 'nodejs'),
     pjoin(programFiles, 'Git', 'cmd'),
+    pjoin(programFiles86, 'Git', 'cmd'),
     pjoin(systemRoot, 'System32'),
     systemRoot,
     pjoin(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0'),

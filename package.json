@@ -5,9 +5,9 @@
   "type": "module",
   "private": true,
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
-    "test": "node --no-warnings --test tests"
+    "test": "node --no-warnings --test --test-concurrency=4 \"tests/*.test.mjs\""
   }
 }

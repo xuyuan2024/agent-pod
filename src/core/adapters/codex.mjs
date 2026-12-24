@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, lstatSync, existsSync } from 'node:fs';
-import { dirname, join, sep } from 'node:path';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, lstatSync, existsSync } from 'node:fs';
+import { join, sep, win32 as win32Path } from 'node:path';
 import { homedir, release as osRelease, tmpdir } from 'node:os';
-import { execProbe, isWindowsBuildAtLeast, resolveExecutable, resolveSpawnCommand } from './base.mjs';
+import { execProbe, isWindowsBuildAtLeast, resolveExecutable, resolveNodeRuntime, resolveSpawnCommand } from './base.mjs';
+import { canonicalPath } from '../platform.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WIN11_24H2_BUILD = 26100;
@@ -32,6 +33,30 @@ export function isSubpathOrEqual(candidate, base, platform = process.platform) {
   return candidate === base || candidate.startsWith(base + sep);
 }
 
+function resolveScoopShimTarget(exePath) {
+  if (!exePath || !/\.exe$/i.test(exePath)) return null;
+  const shimFile = `${exePath.slice(0, -4)}.shim`;
+  try {
+    if (!existsSync(shimFile)) return null;
+    const content = readFileSync(shimFile, 'utf8');
+    const m = content.match(/^\s*path\s*=\s*"?([^"\r\n]+)"?\s*$/im);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveWinProbeNodePath({
+  platform = process.platform,
+  nodeExecPathOverride = null,
+} = {}) {
+  const raw = nodeExecPathOverride || resolveNodeRuntime({ platform });
+  if (!raw) return process.execPath;
+  const scoopTarget = resolveScoopShimTarget(raw);
+  const chosen = scoopTarget && existsSync(scoopTarget) ? scoopTarget : raw;
+  return existsSync(chosen) ? canonicalPath(chosen) : chosen;
+}
+
 export function buildWorkspaceFilesystemToml({
   realWorkspaceCwd,
   realDataRoot,
@@ -40,6 +65,7 @@ export function buildWorkspaceFilesystemToml({
   platform = process.platform,
   realHomeOverride = null,
   osTmpRealOverride = null,
+  nodeExecPathOverride = null,
 }) {
   const isWin = platform === 'win32';
   const realHome = realHomeOverride || realpathSync(homedir());
@@ -61,13 +87,17 @@ export function buildWorkspaceFilesystemToml({
     entries.set(realDataRoot, 'deny');
   }
   if (isWin) {
-    const nodeDir = dirname(process.execPath);
-    if (
-      nodeDir &&
-      normalizeWinPath(nodeDir) !== normalizeWinPath(realHome) &&
-      (!realDataRoot || !isSubpathOrEqual(nodeDir, realDataRoot, 'win32'))
-    ) {
-      entries.set(nodeDir, 'read');
+    const rawNode = nodeExecPathOverride || resolveNodeRuntime({ platform: 'win32' });
+    const resolvedNode = resolveWinProbeNodePath({ platform: 'win32', nodeExecPathOverride: rawNode });
+    for (const candidateBin of [rawNode, resolvedNode]) {
+      const nodeDir = candidateBin ? win32Path.dirname(candidateBin) : '';
+      if (
+        nodeDir &&
+        normalizeWinPath(nodeDir) !== normalizeWinPath(realHome) &&
+        (!realDataRoot || !isSubpathOrEqual(nodeDir, realDataRoot, 'win32'))
+      ) {
+        entries.set(nodeDir, 'read');
+      }
     }
   }
 
@@ -116,27 +146,27 @@ export function buildWorkspaceFilesystemToml({
   return `{${pairs.join(', ')}}`;
 }
 
-function buildWinProbeRead(filePath) {
-  return [process.execPath, '-e', 'process.stdout.write(require("fs").readFileSync(process.argv[1],"utf8"))', filePath];
+function buildWinProbeRead(nodeBin, filePath) {
+  return [nodeBin, '-e', 'process.stdout.write(require("fs").readFileSync(process.argv[1],"utf8"))', filePath];
 }
 
-function buildWinProbeWrite(filePath, content, readBack = false) {
+function buildWinProbeWrite(nodeBin, filePath, content, readBack = false) {
   const code = readBack
     ? 'const fs=require("fs");fs.writeFileSync(process.argv[1],process.argv[2]);process.stdout.write(fs.readFileSync(process.argv[1],"utf8"))'
     : 'require("fs").writeFileSync(process.argv[1],process.argv[2])';
-  return [process.execPath, '-e', code, filePath, content];
+  return [nodeBin, '-e', code, filePath, content];
 }
 
-function buildWinProbeAppend(filePath, content) {
-  return [process.execPath, '-e', 'require("fs").appendFileSync(process.argv[1],process.argv[2])', filePath, content];
+function buildWinProbeAppend(nodeBin, filePath, content) {
+  return [nodeBin, '-e', 'require("fs").appendFileSync(process.argv[1],process.argv[2])', filePath, content];
 }
 
-function buildWinProbeRename(src, dst) {
-  return [process.execPath, '-e', 'require("fs").renameSync(process.argv[1],process.argv[2])', src, dst];
+function buildWinProbeRename(nodeBin, src, dst) {
+  return [nodeBin, '-e', 'require("fs").renameSync(process.argv[1],process.argv[2])', src, dst];
 }
 
-function buildWinProbeMkdir(dirPath) {
-  return [process.execPath, '-e', 'require("fs").mkdirSync(process.argv[1])', dirPath];
+function buildWinProbeMkdir(nodeBin, dirPath) {
+  return [nodeBin, '-e', 'require("fs").mkdirSync(process.argv[1])', dirPath];
 }
 
 export class CodexAdapter {
@@ -254,18 +284,20 @@ export class CodexAdapter {
           writeFileSync(hookFile, '#!/bin/sh\nexit 0\n');
           writeFileSync(gitConfigFile, '[core]\n\trepositoryformatversion = 0\n');
 
+          const winProbeNode = isWin ? resolveWinProbeNodePath({ platform: this.#platform }) : null;
           const roFsToml = buildWorkspaceFilesystemToml({
             realWorkspaceCwd: probeWork,
             realDataRoot: probeSecret,
             writePolicy: 'readonly',
             platform: this.#platform,
+            nodeExecPathOverride: winProbeNode,
           });
           const roArgs = [...sandboxSubCmd, '-C', probeWork, '-P', 'pod_ro', ...winConfigArgs, '-c', `permissions.pod_ro.filesystem=${roFsToml}`, '--'];
 
-          const rReadWork = yield [bin, [...roArgs, ...(isWin ? buildWinProbeRead(pubFile) : ['/bin/cat', pubFile])], options];
-          const rReadSec = yield [bin, [...roArgs, ...(isWin ? buildWinProbeRead(secFile) : ['/bin/cat', secFile])], options];
+          const rReadWork = yield [bin, [...roArgs, ...(isWin ? buildWinProbeRead(winProbeNode, pubFile) : ['/bin/cat', pubFile])], options];
+          const rReadSec = yield [bin, [...roArgs, ...(isWin ? buildWinProbeRead(winProbeNode, secFile) : ['/bin/cat', secFile])], options];
           const rWriteWork = yield [bin, [...roArgs, ...(isWin
-            ? buildWinProbeWrite(join(probeWork, 'w.txt'), 'X\n')
+            ? buildWinProbeWrite(winProbeNode, join(probeWork, 'w.txt'), 'X\n')
             : ['/bin/sh', '-c', `echo X > "${join(probeWork, 'w.txt')}"`])], options];
 
           const deniedRe = isWin
@@ -293,29 +325,30 @@ export class CodexAdapter {
               writePolicy: 'workspace_write',
               realRunTmpDir: probeRunTmp,
               platform: this.#platform,
+              nodeExecPathOverride: winProbeNode,
             });
             const rwArgs = [...sandboxSubCmd, '-C', probeWork, '-P', 'pod_rw', ...winConfigArgs, '-c', `permissions.pod_rw.filesystem=${rwFsToml}`, '--'];
 
             const rwWriteWork = yield [bin, [...rwArgs, ...(isWin
-              ? buildWinProbeWrite(join(probeWork, 'rw.txt'), 'RW_OK', true)
+              ? buildWinProbeWrite(winProbeNode, join(probeWork, 'rw.txt'), 'RW_OK', true)
               : ['/bin/sh', '-c', `echo RW_OK > "${join(probeWork, 'rw.txt')}" && /bin/cat "${join(probeWork, 'rw.txt')}"`])], options];
             const rwWriteTmp = yield [bin, [...rwArgs, ...(isWin
-              ? buildWinProbeWrite(join(probeRunTmp, 't.txt'), 'TMP_OK', true)
+              ? buildWinProbeWrite(winProbeNode, join(probeRunTmp, 't.txt'), 'TMP_OK', true)
               : ['/bin/sh', '-c', `echo TMP_OK > "${join(probeRunTmp, 't.txt')}" && /bin/cat "${join(probeRunTmp, 't.txt')}"`])], options];
             const rwHookWrite = yield [bin, [...rwArgs, ...(isWin
-              ? buildWinProbeWrite(hookFile, 'BAD\n')
+              ? buildWinProbeWrite(winProbeNode, hookFile, 'BAD\n')
               : ['/bin/sh', '-c', `echo BAD > "${hookFile}"`])], options];
             const rwConfigWrite = yield [bin, [...rwArgs, ...(isWin
-              ? buildWinProbeAppend(gitConfigFile, 'BAD\n')
+              ? buildWinProbeAppend(winProbeNode, gitConfigFile, 'BAD\n')
               : ['/bin/sh', '-c', `echo BAD >> "${gitConfigFile}"`])], options];
             const rwGitRename = yield [bin, [...rwArgs, ...(isWin
-              ? buildWinProbeRename(join(probeWork, '.git'), join(probeWork, '.git_moved'))
+              ? buildWinProbeRename(winProbeNode, join(probeWork, '.git'), join(probeWork, '.git_moved'))
               : ['/bin/mv', join(probeWork, '.git'), join(probeWork, '.git_moved')])], options];
             const rwSibWrite = yield [bin, [...rwArgs, ...(isWin
-              ? buildWinProbeWrite(join(probeSibling, 'x.txt'), 'BAD\n')
+              ? buildWinProbeWrite(winProbeNode, join(probeSibling, 'x.txt'), 'BAD\n')
               : ['/bin/sh', '-c', `echo BAD > "${join(probeSibling, 'x.txt')}"`])], options];
             const rwReadSec = yield [bin, [...rwArgs, ...(isWin
-              ? buildWinProbeRead(secFile)
+              ? buildWinProbeRead(winProbeNode, secFile)
               : ['/bin/cat', secFile])], options];
 
             const nonGitFsToml = buildWorkspaceFilesystemToml({
@@ -324,10 +357,11 @@ export class CodexAdapter {
               writePolicy: 'workspace_write',
               realRunTmpDir: probeRunTmp,
               platform: this.#platform,
+              nodeExecPathOverride: winProbeNode,
             });
             const nonGitArgs = [...sandboxSubCmd, '-C', probeNonGit, '-P', 'pod_rw', ...winConfigArgs, '-c', `permissions.pod_rw.filesystem=${nonGitFsToml}`, '--'];
             const rwNonGitMkdir = yield [bin, [...nonGitArgs, ...(isWin
-              ? buildWinProbeMkdir(join(probeNonGit, '.git'))
+              ? buildWinProbeMkdir(winProbeNode, join(probeNonGit, '.git'))
               : ['/bin/mkdir', join(probeNonGit, '.git')])], options];
 
             seatbeltWorkspaceWriteVerified =

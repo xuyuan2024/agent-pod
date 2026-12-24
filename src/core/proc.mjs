@@ -1,6 +1,32 @@
 import net from 'node:net';
 import { execFile, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join, win32 as win32Path } from 'node:path';
 import { IS_WIN } from './platform.mjs';
+
+function getWinSystemRoot(env = process.env) {
+  return env?.SystemRoot || env?.SYSTEMROOT || env?.WINDIR || env?.windir || 'C:\\Windows';
+}
+
+export function getWinPowerShellPath({
+  platform = process.platform,
+  env = process.env,
+  existsSyncFn = existsSync,
+} = {}) {
+  const pjoin = platform === 'win32' && process.platform !== 'win32' ? win32Path.join : join;
+  const candidate = pjoin(getWinSystemRoot(env), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return existsSyncFn(candidate) ? candidate : 'powershell.exe';
+}
+
+export function getWinTaskkillPath({
+  platform = process.platform,
+  env = process.env,
+  existsSyncFn = existsSync,
+} = {}) {
+  const pjoin = platform === 'win32' && process.platform !== 'win32' ? win32Path.join : join;
+  const candidate = pjoin(getWinSystemRoot(env), 'System32', 'taskkill.exe');
+  return existsSyncFn(candidate) ? candidate : 'taskkill';
+}
 
 export function isPidAlive(pid) {
   if (!pid || pid <= 0) return false;
@@ -48,9 +74,10 @@ function getWin32ProcessInfo(pid) {
     '  "$d`t$c"',
     '}',
   ].join('; ');
+  const psBin = getWinPowerShellPath();
   try {
     const out = execFileSync(
-      'powershell.exe',
+      psBin,
       ['-NoProfile', '-NonInteractive', '-Command', psScript],
       {
         encoding: 'utf8',
@@ -72,7 +99,7 @@ function getWin32ProcessInfo(pid) {
   // Fast fallback via Get-Process StartTime if CIM/WMI is unavailable
   try {
     const out = execFileSync(
-      'powershell.exe',
+      psBin,
       [
         '-NoProfile',
         '-NonInteractive',
@@ -128,9 +155,10 @@ export function terminatePid(pid, signal = 'SIGTERM') {
 export async function terminateProcessTree(pidOrPgid, graceMs = 1500) {
   if (!Number.isInteger(pidOrPgid) || pidOrPgid <= 0) return { ok: true };
   if (IS_WIN) {
+    const taskkillBin = getWinTaskkillPath();
     const taskkillRes = await new Promise((resolve) => {
       execFile(
-        'taskkill',
+        taskkillBin,
         ['/PID', String(pidOrPgid), '/T', '/F'],
         { timeout: Math.max(3000, graceMs), windowsHide: true },
         (err, stdout, stderr) => resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') })
