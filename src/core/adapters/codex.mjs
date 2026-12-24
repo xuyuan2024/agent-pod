@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, lstatSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, lstatSync, statSync, existsSync } from 'node:fs';
 import { join, sep, win32 as win32Path } from 'node:path';
 import { homedir, release as osRelease, tmpdir } from 'node:os';
 import { execProbe, isWindowsBuildAtLeast, resolveExecutable, resolveNodeRuntime, resolveSpawnCommand } from './base.mjs';
@@ -33,14 +33,30 @@ export function isSubpathOrEqual(candidate, base, platform = process.platform) {
   return candidate === base || candidate.startsWith(base + sep);
 }
 
+function isAbsoluteShimTarget(p) {
+  if (typeof p !== 'string' || !p) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(p)) return true;
+  return process.platform !== 'win32' && p.startsWith('/');
+}
+
+function isBroadRootDir(dirPath) {
+  const norm = normalizeWinPath(dirPath);
+  return !norm || norm === '/' || /^[a-z]:\/$/.test(norm);
+}
+
 function resolveScoopShimTarget(exePath) {
-  if (!exePath || !/\.exe$/i.test(exePath)) return null;
+  if (!exePath || win32Path.basename(exePath).toLowerCase() !== 'node.exe') return null;
   const shimFile = `${exePath.slice(0, -4)}.shim`;
   try {
     if (!existsSync(shimFile)) return null;
     const content = readFileSync(shimFile, 'utf8');
     const m = content.match(/^\s*path\s*=\s*"?([^"\r\n]+)"?\s*$/im);
-    return m ? m[1].trim() : null;
+    const target = m ? m[1].trim() : null;
+    if (!target || !isAbsoluteShimTarget(target) || !existsSync(target)) return null;
+    if (!statSync(target).isFile()) return null;
+    const canon = canonicalPath(target);
+    if (win32Path.basename(canon).toLowerCase() !== 'node.exe') return null;
+    return canon;
   } catch {
     return null;
   }
@@ -53,8 +69,8 @@ export function resolveWinProbeNodePath({
   const raw = nodeExecPathOverride || resolveNodeRuntime({ platform });
   if (!raw) return process.execPath;
   const scoopTarget = resolveScoopShimTarget(raw);
-  const chosen = scoopTarget && existsSync(scoopTarget) ? scoopTarget : raw;
-  return existsSync(chosen) ? canonicalPath(chosen) : chosen;
+  if (scoopTarget) return scoopTarget;
+  return existsSync(raw) ? canonicalPath(raw) : raw;
 }
 
 export function buildWorkspaceFilesystemToml({
@@ -93,6 +109,7 @@ export function buildWorkspaceFilesystemToml({
       const nodeDir = candidateBin ? win32Path.dirname(candidateBin) : '';
       if (
         nodeDir &&
+        !isBroadRootDir(nodeDir) &&
         normalizeWinPath(nodeDir) !== normalizeWinPath(realHome) &&
         (!realDataRoot || !isSubpathOrEqual(nodeDir, realDataRoot, 'win32'))
       ) {
@@ -284,13 +301,16 @@ export class CodexAdapter {
           writeFileSync(hookFile, '#!/bin/sh\nexit 0\n');
           writeFileSync(gitConfigFile, '[core]\n\trepositoryformatversion = 0\n');
 
-          const winProbeNode = isWin ? resolveWinProbeNodePath({ platform: this.#platform }) : null;
+          const rawWinNode = isWin ? resolveNodeRuntime({ platform: this.#platform }) : null;
+          const winProbeNode = isWin
+            ? resolveWinProbeNodePath({ platform: this.#platform, nodeExecPathOverride: rawWinNode })
+            : null;
           const roFsToml = buildWorkspaceFilesystemToml({
             realWorkspaceCwd: probeWork,
             realDataRoot: probeSecret,
             writePolicy: 'readonly',
             platform: this.#platform,
-            nodeExecPathOverride: winProbeNode,
+            nodeExecPathOverride: rawWinNode,
           });
           const roArgs = [...sandboxSubCmd, '-C', probeWork, '-P', 'pod_ro', ...winConfigArgs, '-c', `permissions.pod_ro.filesystem=${roFsToml}`, '--'];
 
@@ -325,7 +345,7 @@ export class CodexAdapter {
               writePolicy: 'workspace_write',
               realRunTmpDir: probeRunTmp,
               platform: this.#platform,
-              nodeExecPathOverride: winProbeNode,
+              nodeExecPathOverride: rawWinNode,
             });
             const rwArgs = [...sandboxSubCmd, '-C', probeWork, '-P', 'pod_rw', ...winConfigArgs, '-c', `permissions.pod_rw.filesystem=${rwFsToml}`, '--'];
 
@@ -357,7 +377,7 @@ export class CodexAdapter {
               writePolicy: 'workspace_write',
               realRunTmpDir: probeRunTmp,
               platform: this.#platform,
-              nodeExecPathOverride: winProbeNode,
+              nodeExecPathOverride: rawWinNode,
             });
             const nonGitArgs = [...sandboxSubCmd, '-C', probeNonGit, '-P', 'pod_rw', ...winConfigArgs, '-c', `permissions.pod_rw.filesystem=${nonGitFsToml}`, '--'];
             const rwNonGitMkdir = yield [bin, [...nonGitArgs, ...(isWin

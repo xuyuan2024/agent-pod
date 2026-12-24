@@ -701,7 +701,7 @@ test('Win32 standard bin dirs, System32 absolute paths, and Scoop/symlink Node s
   for (const d of [shimDir, realNodeDir, workDir, dataDir]) mkdirSync(d, { recursive: true });
   const realNodeExe = join(realNodeDir, 'node.exe');
   writeFileSync(realNodeExe, 'MZ', 'utf8');
-  symlinkSync(realNodeDir, currentLink, 'dir');
+  symlinkSync(realNodeDir, currentLink, process.platform === 'win32' ? 'junction' : 'dir');
   const shimExe = join(shimDir, 'node.exe');
   writeFileSync(shimExe, 'MZ', 'utf8');
   writeFileSync(join(shimDir, 'node.shim'), `path = "${join(currentLink, 'node.exe')}"\r\n`, 'utf8');
@@ -719,4 +719,50 @@ test('Win32 standard bin dirs, System32 absolute paths, and Scoop/symlink Node s
   });
   assert.equal(toml.includes(`${JSON.stringify(realNodeDir)}="read"`), true);
   assert.equal(toml.includes(`${JSON.stringify(shimDir)}="read"`), true);
+
+  // P1 hardening: reject non-node.exe targets, directories, relative targets, non-node shims, and drive roots
+  const sshDir = join(fakeHome, '.ssh');
+  mkdirSync(sshDir, { recursive: true });
+  const sshCfg = join(sshDir, 'config');
+  writeFileSync(sshCfg, 'Host *\n', 'utf8');
+
+  // 1) node.shim pointing to .ssh/config must be ignored
+  const badShimDir = join(fakeHome, 'bad_shim');
+  mkdirSync(badShimDir, { recursive: true });
+  const badShimExe = join(badShimDir, 'node.exe');
+  writeFileSync(badShimExe, 'MZ', 'utf8');
+  writeFileSync(join(badShimDir, 'node.shim'), `path = "${sshCfg}"\r\n`, 'utf8');
+  assert.equal(resolveWinProbeNodePath({ platform: 'win32', nodeExecPathOverride: badShimExe }), badShimExe);
+  const badToml = buildWorkspaceFilesystemToml({
+    realWorkspaceCwd: workDir,
+    realDataRoot: dataDir,
+    writePolicy: 'readonly',
+    platform: 'win32',
+    realHomeOverride: fakeHome,
+    nodeExecPathOverride: badShimExe,
+  });
+  assert.equal(badToml.includes(JSON.stringify(sshDir)), false);
+
+  // 2) node.shim pointing to a directory or relative path must be ignored
+  writeFileSync(join(badShimDir, 'node.shim'), `path = "${sshDir}"\r\n`, 'utf8');
+  assert.equal(resolveWinProbeNodePath({ platform: 'win32', nodeExecPathOverride: badShimExe }), badShimExe);
+  writeFileSync(join(badShimDir, 'node.shim'), 'path = "relative/node.exe"\r\n', 'utf8');
+  assert.equal(resolveWinProbeNodePath({ platform: 'win32', nodeExecPathOverride: badShimExe }), badShimExe);
+
+  // 3) non-node.exe (e.g. Electron binary) must never parse a sibling .shim
+  const helperExe = join(badShimDir, 'Antigravity.exe');
+  writeFileSync(helperExe, 'MZ', 'utf8');
+  writeFileSync(join(badShimDir, 'Antigravity.shim'), `path = "${realNodeExe}"\r\n`, 'utf8');
+  assert.equal(resolveWinProbeNodePath({ platform: 'win32', nodeExecPathOverride: helperExe }), helperExe);
+
+  // 4) drive root must never receive a read grant
+  const rootToml = buildWorkspaceFilesystemToml({
+    realWorkspaceCwd: workDir,
+    realDataRoot: dataDir,
+    writePolicy: 'readonly',
+    platform: 'win32',
+    realHomeOverride: fakeHome,
+    nodeExecPathOverride: 'C:\\node.exe',
+  });
+  assert.equal(rootToml.includes('"C:\\\\"="read"'), false);
 });

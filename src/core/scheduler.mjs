@@ -603,7 +603,10 @@ export class ScheduleManager {
         execBin = getWinPowerShellPath();
         execArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file.script_path];
       } else if (ext === '.py') {
-        execBin = resolveExecutable('python') || resolveExecutable('python3') || resolveExecutable('py') || 'python.exe';
+        execBin = resolveExecutable('python.exe')
+          || resolveExecutable('python3.exe')
+          || resolveExecutable('py.exe')
+          || 'python.exe';
         execArgs = [file.script_path];
       }
     }
