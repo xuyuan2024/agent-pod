@@ -755,14 +755,23 @@ test('Win32 standard bin dirs, System32 absolute paths, and Scoop/symlink Node s
   writeFileSync(join(badShimDir, 'Antigravity.shim'), `path = "${realNodeExe}"\r\n`, 'utf8');
   assert.equal(resolveWinProbeNodePath({ platform: 'win32', nodeExecPathOverride: helperExe }), helperExe);
 
-  // 4) drive root must never receive a read grant
-  const rootToml = buildWorkspaceFilesystemToml({
-    realWorkspaceCwd: workDir,
-    realDataRoot: dataDir,
-    writePolicy: 'readonly',
-    platform: 'win32',
-    realHomeOverride: fakeHome,
-    nodeExecPathOverride: 'C:\\node.exe',
-  });
-  assert.equal(rootToml.includes('"C:\\\\"="read"'), false);
+  // 4) drive root, extended-path drive root, UNC share root, and extended realHome must never receive a read grant
+  for (const [candidate, forbiddenDir] of [
+    ['C:\\node.exe', 'C:\\'],
+    ['\\\\?\\C:\\node.exe', '\\\\?\\C:\\'],
+    ['\\\\server\\share\\node.exe', '\\\\server\\share'],
+    ['\\\\?\\UNC\\server\\share\\node.exe', '\\\\?\\UNC\\server\\share'],
+    ['\\\\?\\C:\\Users\\Alice\\node.exe', '\\\\?\\C:\\Users\\Alice'],
+  ]) {
+    const rootToml = buildWorkspaceFilesystemToml({
+      realWorkspaceCwd: workDir,
+      realDataRoot: dataDir,
+      writePolicy: 'readonly',
+      platform: 'win32',
+      realHomeOverride: 'C:\\Users\\Alice',
+      nodeExecPathOverride: candidate,
+    });
+    assert.equal(rootToml.includes(`${JSON.stringify(forbiddenDir)}="read"`), false, `unexpected read grant for ${candidate}`);
+    assert.equal(rootToml.includes(`${JSON.stringify(forbiddenDir + '\\')}="read"`), false, `unexpected trailing-slash read grant for ${candidate}`);
+  }
 });

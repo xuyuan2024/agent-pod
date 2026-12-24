@@ -17,7 +17,12 @@ const REQUIRED_EXEC_FLAGS = [
 ];
 
 function normalizeWinPath(p) {
-  const norm = String(p || '').replace(/\\/g, '/').toLowerCase();
+  let norm = String(p || '').replace(/\\/g, '/').toLowerCase();
+  if (norm.startsWith('//?/unc/')) {
+    norm = '//' + norm.slice(8);
+  } else if (norm.startsWith('//?/')) {
+    norm = norm.slice(4);
+  }
   if (/^[a-z]:\/$/.test(norm)) return norm;
   return norm.replace(/\/+$/, '');
 }
@@ -41,7 +46,7 @@ function isAbsoluteShimTarget(p) {
 
 function isBroadRootDir(dirPath) {
   const norm = normalizeWinPath(dirPath);
-  return !norm || norm === '/' || /^[a-z]:\/$/.test(norm);
+  return !norm || norm === '/' || /^[a-z]:\/?$/.test(norm) || /^\/\/[^/]+(?:\/[^/]+)?$/.test(norm);
 }
 
 function resolveScoopShimTarget(exePath) {
